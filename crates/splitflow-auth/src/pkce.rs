@@ -95,6 +95,7 @@ pub fn generate_random_hex_32() -> String {
 #[derive(Debug, Clone)]
 pub struct PendingConsentChallenge {
     pub csrf_nonce: String,
+    pub browser_session_id: String,
     pub client_id: String,
     pub client_redirect_uri: String,
     pub client_state: Option<String>,
@@ -105,6 +106,7 @@ pub struct PendingConsentChallenge {
 /// Stage 2 ephemeral record: pending upstream GitHub OAuth callback state.
 #[derive(Debug, Clone)]
 pub struct PendingUpstreamAuth {
+    pub browser_session_id: String,
     pub client_id: String,
     pub client_redirect_uri: String,
     pub client_state: Option<String>,

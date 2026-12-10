@@ -32,10 +32,16 @@ pub struct AuthorizeRequest {
 }
 
 /// One-time consent prompt returned by `begin_authorization` before redirecting to GitHub (`DD-3`).
+///
+/// The HTTP layer must bind `browser_session_id` to an `HttpOnly; Secure; SameSite=Lax` cookie
+/// on the user's browser and pass that cookie value into both `approve_authorization` and
+/// `complete_github_callback` so a malicious client cannot pre-approve and replay the GitHub URL
+/// in a victim's browser session.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ConsentPrompt {
     pub consent_token: String,
     pub csrf_nonce: String,
+    pub browser_session_id: String,
     pub client_id: String,
     pub redirect_uri: String,
 }
@@ -178,9 +184,11 @@ impl SplitFlowAuthGuard {
         let now = self.clock.now_unix_secs();
         let consent_token = generate_random_hex_32();
         let csrf_nonce = generate_random_hex_32();
+        let browser_session_id = generate_random_hex_32();
 
         let record = PendingConsentChallenge {
             csrf_nonce: csrf_nonce.clone(),
+            browser_session_id: browser_session_id.clone(),
             client_id: req.client_id.clone(),
             client_redirect_uri: req.redirect_uri.clone(),
             client_state: req.state,
@@ -194,17 +202,20 @@ impl SplitFlowAuthGuard {
         Ok(ConsentPrompt {
             consent_token,
             csrf_nonce,
+            browser_session_id,
             client_id: req.client_id,
             redirect_uri: req.redirect_uri,
         })
     }
 
-    /// Step 2 (`DD-3`): Atomically consume `PendingConsentChallenge`, verify `csrf_nonce` in
-    /// constant time, mint `PendingUpstreamAuth`, and return the GitHub authorize redirect URL.
+    /// Step 2 (`DD-3`): Atomically consume `PendingConsentChallenge`, verify `csrf_nonce` and
+    /// `browser_session_id` in constant time, mint `PendingUpstreamAuth` bound to the same
+    /// browser session, and return the GitHub authorize redirect URL.
     pub fn approve_authorization(
         &self,
         consent_token: &str,
         csrf_nonce: &str,
+        browser_session_id: &str,
     ) -> SplitFlowResult<String> {
         let gh = self.require_github_oauth()?;
         let now = self.clock.now_unix_secs();
@@ -221,8 +232,21 @@ impl SplitFlowAuthGuard {
             ));
         }
 
+        let session_matches: bool = !browser_session_id.is_empty()
+            && bool::from(
+                browser_session_id
+                    .as_bytes()
+                    .ct_eq(challenge.browser_session_id.as_bytes()),
+            );
+        if !session_matches {
+            return Err(SplitFlowError::Unauthorized(
+                "browser session binding mismatch on consent approval".into(),
+            ));
+        }
+
         let upstream_state = generate_random_hex_32();
         let upstream = PendingUpstreamAuth {
+            browser_session_id: challenge.browser_session_id,
             client_id: challenge.client_id,
             client_redirect_uri: challenge.client_redirect_uri,
             client_state: challenge.client_state,
@@ -247,12 +271,14 @@ impl SplitFlowAuthGuard {
         Ok(github_url.to_string())
     }
 
-    /// Step 3 (`DD-3`): Atomically consume `PendingUpstreamAuth`, exchange `github_code` via
-    /// `GitHubOAuthClient`, enforce `SPLITFLOW_ALLOWED_GITHUB_USERS`, and mint one-time `mcp_code`.
+    /// Step 3 (`DD-3`): Atomically consume `PendingUpstreamAuth`, verify `browser_session_id`
+    /// in constant time (preventing cross-session confused-deputy replay), exchange `github_code`
+    /// via `GitHubOAuthClient`, enforce `SPLITFLOW_ALLOWED_GITHUB_USERS`, and mint one-time `mcp_code`.
     pub async fn complete_github_callback(
         &self,
         github_code: &str,
         upstream_state: &str,
+        browser_session_id: &str,
     ) -> SplitFlowResult<CallbackRedirect> {
         let gh = self.require_github_oauth()?;
 
@@ -264,6 +290,18 @@ impl SplitFlowAuthGuard {
 
         let now = self.clock.now_unix_secs();
         let pending = self.pending_upstream.take(upstream_state, now)?;
+
+        let session_matches: bool = !browser_session_id.is_empty()
+            && bool::from(
+                browser_session_id
+                    .as_bytes()
+                    .ct_eq(pending.browser_session_id.as_bytes()),
+            );
+        if !session_matches {
+            return Err(SplitFlowError::Unauthorized(
+                "browser session binding mismatch on GitHub callback".into(),
+            ));
+        }
 
         let client = self.github_client.as_ref().ok_or_else(|| {
             SplitFlowError::Unauthorized("GitHub OAuth client unavailable".into())

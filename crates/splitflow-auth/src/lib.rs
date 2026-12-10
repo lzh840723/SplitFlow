@@ -172,13 +172,17 @@ mod tests {
             .expect("begin_authorization should succeed");
 
         let github_redirect = guard
-            .approve_authorization(&prompt.consent_token, &prompt.csrf_nonce)
+            .approve_authorization(
+                &prompt.consent_token,
+                &prompt.csrf_nonce,
+                &prompt.browser_session_id,
+            )
             .expect("approve_authorization should succeed");
         let upstream_state =
             extract_query_param(&github_redirect, "state").expect("upstream state present");
 
         let cb = guard
-            .complete_github_callback("gh-temp-code", &upstream_state)
+            .complete_github_callback("gh-temp-code", &upstream_state, &prompt.browser_session_id)
             .await
             .expect("allowlisted user must pass callback");
         assert_eq!(cb.state.as_deref(), Some("client-state-42"));
@@ -231,13 +235,17 @@ mod tests {
             .expect("begin_authorization should succeed");
 
         let github_redirect = guard
-            .approve_authorization(&prompt.consent_token, &prompt.csrf_nonce)
+            .approve_authorization(
+                &prompt.consent_token,
+                &prompt.csrf_nonce,
+                &prompt.browser_session_id,
+            )
             .expect("approve_authorization should succeed");
         let upstream_state =
             extract_query_param(&github_redirect, "state").expect("upstream state present");
 
         let err = guard
-            .complete_github_callback("gh-code", &upstream_state)
+            .complete_github_callback("gh-code", &upstream_state, &prompt.browser_session_id)
             .await
             .expect_err("non-allowlisted user must be rejected");
         assert!(matches!(err, SplitFlowError::Unauthorized(_)));
@@ -283,11 +291,15 @@ mod tests {
                 })
                 .expect("begin_authorization");
             let gh_url = guard
-                .approve_authorization(&prompt.consent_token, &prompt.csrf_nonce)
+                .approve_authorization(
+                    &prompt.consent_token,
+                    &prompt.csrf_nonce,
+                    &prompt.browser_session_id,
+                )
                 .expect("approve");
             let state = extract_query_param(&gh_url, "state").expect("state");
             guard
-                .complete_github_callback("gh-code", &state)
+                .complete_github_callback("gh-code", &state, &prompt.browser_session_id)
                 .await
                 .expect("callback")
                 .mcp_code
@@ -760,7 +772,11 @@ mod tests {
             })
             .expect("begin_authorization");
         let err_csrf = guard
-            .approve_authorization(&prompt1.consent_token, "forged-csrf-nonce")
+            .approve_authorization(
+                &prompt1.consent_token,
+                "forged-csrf-nonce",
+                &prompt1.browser_session_id,
+            )
             .expect_err("forged csrf_nonce must fail closed");
         assert!(matches!(err_csrf, SplitFlowError::Unauthorized(_)));
 
@@ -776,10 +792,18 @@ mod tests {
             })
             .expect("begin_authorization");
         guard
-            .approve_authorization(&prompt2.consent_token, &prompt2.csrf_nonce)
+            .approve_authorization(
+                &prompt2.consent_token,
+                &prompt2.csrf_nonce,
+                &prompt2.browser_session_id,
+            )
             .expect("first approval succeeds");
         let err_replay = guard
-            .approve_authorization(&prompt2.consent_token, &prompt2.csrf_nonce)
+            .approve_authorization(
+                &prompt2.consent_token,
+                &prompt2.csrf_nonce,
+                &prompt2.browser_session_id,
+            )
             .expect_err("replayed consent_token must fail closed");
         assert!(matches!(err_replay, SplitFlowError::Unauthorized(_)));
 
@@ -795,10 +819,53 @@ mod tests {
             })
             .expect("begin_authorization");
         let err_skip = guard
-            .complete_github_callback("gh-code", &prompt3.consent_token)
+            .complete_github_callback("gh-code", &prompt3.consent_token, &prompt3.browser_session_id)
             .await
             .expect_err("consent_token must not be accepted as upstream_state");
         assert!(matches!(err_skip, SplitFlowError::Unauthorized(_)));
+
+        // (b4) Cross-session confused-deputy: malicious client self-approves consent and sends
+        // resulting GitHub URL to victim's browser (which lacks the initiator's browser_session_id).
+        let prompt4 = guard
+            .begin_authorization(AuthorizeRequest {
+                response_type: "code".into(),
+                client_id: TEST_CLIENT_ID.into(),
+                redirect_uri: TEST_REDIRECT_URI.into(),
+                code_challenge: RFC7636_CHALLENGE.into(),
+                code_challenge_method: "S256".into(),
+                state: None,
+            })
+            .expect("begin_authorization");
+        let attacker_gh_url = guard
+            .approve_authorization(
+                &prompt4.consent_token,
+                &prompt4.csrf_nonce,
+                &prompt4.browser_session_id,
+            )
+            .expect("attacker self-approval in attacker session");
+        let attacker_state =
+            extract_query_param(&attacker_gh_url, "state").expect("upstream state");
+        let err_victim_session = guard
+            .complete_github_callback("gh-code", &attacker_state, "different-victim-browser-session")
+            .await
+            .expect_err("victim browser without initiator session cookie must fail closed");
+        assert!(matches!(err_victim_session, SplitFlowError::Unauthorized(_)));
+
+        // (b5) Mismatched browser_session_id on approve_authorization fails closed.
+        let prompt5 = guard
+            .begin_authorization(AuthorizeRequest {
+                response_type: "code".into(),
+                client_id: TEST_CLIENT_ID.into(),
+                redirect_uri: TEST_REDIRECT_URI.into(),
+                code_challenge: RFC7636_CHALLENGE.into(),
+                code_challenge_method: "S256".into(),
+                state: None,
+            })
+            .expect("begin_authorization");
+        let err_approve_session = guard
+            .approve_authorization(&prompt5.consent_token, &prompt5.csrf_nonce, "")
+            .expect_err("empty/mismatched browser_session_id on approve must fail closed");
+        assert!(matches!(err_approve_session, SplitFlowError::Unauthorized(_)));
         assert_eq!(guard.issued_codes_len(), 0);
     }
 }
