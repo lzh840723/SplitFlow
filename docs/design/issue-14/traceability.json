@@ -1,0 +1,77 @@
+{
+  "issue": 14,
+  "repository": "lzh840723/SplitFlow",
+  "crate": "splitflow-verifier-cdp",
+  "baseline_commit": "01aedf3c84963bd02e26cf7aaaa5b775df441b31",
+  "requirements": [
+    {
+      "id": "REQ-1",
+      "title": "Four-runtime real-host launcher (Electron + CDP anti-spoofing, Headless Web, BackendService, Cli), WHATWG-parsed loopback-only URL/route SSRF protection, and Unsupported Track B boundary",
+      "design_decisions": [
+        "DD-1",
+        "DD-2"
+      ],
+      "test_cases": [
+        "TC-01",
+        "TC-02",
+        "TC-03",
+        "TC-05"
+      ]
+    },
+    {
+      "id": "REQ-2",
+      "title": "CDP Runtime.exceptionThrown, console.error / Log.entryAdded, cross-document & same-document (omitted loaderId + navigatedWithinDocument) navigation, merged host stdout/stderr, and PNG screenshots isolated in SPLITFLOW_STATE_DIR/<job_id>/",
+      "design_decisions": [
+        "DD-1",
+        "DD-3"
+      ],
+      "test_cases": [
+        "TC-02",
+        "TC-03",
+        "TC-04"
+      ]
+    },
+    {
+      "id": "REQ-3",
+      "title": "Fail-closed terminal status evaluation on non-zero/early host exit, timeout, navigation/HTTP errors, uncaught_exceptions, console_errors, or worktree pollution",
+      "design_decisions": [
+        "DD-3",
+        "DD-4"
+      ],
+      "test_cases": [
+        "TC-03",
+        "TC-04",
+        "TC-05",
+        "TC-06"
+      ]
+    },
+    {
+      "id": "REQ-4",
+      "title": "Zero-orphan Unix process-group (pgid) Drop & kernel-pinned WNOWAIT teardown guard preserving 100% clean target git worktree",
+      "design_decisions": [
+        "DD-1",
+        "DD-4"
+      ],
+      "test_cases": [
+        "TC-02",
+        "TC-05",
+        "TC-06"
+      ]
+    },
+    {
+      "id": "REQ-5",
+      "title": "Decoupled StandaloneProbeSupervisor (JobSupervisor) and offline Mock CDP WebSocket + real Unix process-group integration test suite",
+      "design_decisions": [
+        "DD-5",
+        "DD-6"
+      ],
+      "test_cases": [
+        "TC-02",
+        "TC-03",
+        "TC-04",
+        "TC-05",
+        "TC-06"
+      ]
+    }
+  ]
+}
