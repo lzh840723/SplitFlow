@@ -1,0 +1,77 @@
+{
+  "issue": 12,
+  "repository": "lzh840723/SplitFlow",
+  "crate": "splitflow-supervisor",
+  "baseline_commit": "bdba6c05ee5495a927647f8490fcd34a915e0b3b",
+  "requirements": [
+    {
+      "id": "REQ-1",
+      "title": "Non-blocking process-group spawning with SPLITFLOW_STATE_DIR/<job_id>/{snapshot.json, output.log} persistence, QUEUED -> RUNNING lifecycle, and job_id/symlink traversal defense",
+      "design_decisions": [
+        "DD-1",
+        "DD-2",
+        "DD-3"
+      ],
+      "test_cases": [
+        "TC-01",
+        "TC-02",
+        "TC-08"
+      ]
+    },
+    {
+      "id": "REQ-2",
+      "title": "Unix process_group(0) isolation and -pgid SIGTERM -> grace -> SIGKILL cascade kill on stop() and max_runtime timeout with zero orphan grandchildren and PID-reuse lockout",
+      "design_decisions": [
+        "DD-3"
+      ],
+      "test_cases": [
+        "TC-03",
+        "TC-04",
+        "TC-05"
+      ]
+    },
+    {
+      "id": "REQ-3",
+      "title": "Non-blocking poll(job_id, tail_lines) with race-free pre-terminal PostExitHook enrichment, bounded <= 200-line log tail, restart reconciliation, and JobNotFound mapping",
+      "design_decisions": [
+        "DD-1",
+        "DD-2",
+        "DD-4"
+      ],
+      "test_cases": [
+        "TC-01",
+        "TC-02",
+        "TC-06",
+        "TC-08",
+        "TC-09"
+      ]
+    },
+    {
+      "id": "REQ-4",
+      "title": "Pluggable NotificationHookAdapter with NoopNotificationHook and failure-isolated async HTTP WebhookNotificationHook (Generic JSON, LINE Messaging API, Telegram Bot)",
+      "design_decisions": [
+        "DD-5"
+      ],
+      "test_cases": [
+        "TC-01",
+        "TC-07"
+      ]
+    },
+    {
+      "id": "REQ-5",
+      "title": "Workspace crate isolation and real multi-level Unix grandchild process-group integration test suite",
+      "design_decisions": [
+        "DD-6"
+      ],
+      "test_cases": [
+        "TC-02",
+        "TC-03",
+        "TC-04",
+        "TC-05",
+        "TC-06",
+        "TC-07",
+        "TC-09"
+      ]
+    }
+  ]
+}
