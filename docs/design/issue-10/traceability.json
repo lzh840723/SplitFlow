@@ -8,7 +8,7 @@
       "id": "REQ-1",
       "title": "Typed fail-closed configuration loader covering .env.example with loopback enforcement and secret redaction",
       "design_decisions": ["DD-1"],
-      "test_cases": ["TC-01", "TC-02"]
+      "test_cases": ["TC-01", "TC-02", "TC-11"]
     },
     {
       "id": "REQ-2",
@@ -18,9 +18,9 @@
     },
     {
       "id": "REQ-3",
-      "title": "RFC 9728 Protected Resource Metadata routes, Origin guard, Bearer token 401 middleware, and Mcp-Session-Id principal binding",
+      "title": "RFC 9728 Protected Resource Metadata routes (canonicalized to configured mcp_path), Origin guard, Bearer token 401 middleware, and Mcp-Session-Id principal binding",
       "design_decisions": ["DD-4"],
-      "test_cases": ["TC-03", "TC-04", "TC-05"]
+      "test_cases": ["TC-03", "TC-04", "TC-05", "TC-11"]
     },
     {
       "id": "REQ-4",
@@ -32,7 +32,7 @@
       "id": "REQ-5",
       "title": "In-memory Mock adapter unit and HTTP wire integration test suite for splitflowd",
       "design_decisions": ["DD-2", "DD-3", "DD-4", "DD-5"],
-      "test_cases": ["TC-06", "TC-07", "TC-08", "TC-09", "TC-10"]
+      "test_cases": ["TC-06", "TC-07", "TC-08", "TC-09", "TC-10", "TC-11"]
     }
   ]
 }

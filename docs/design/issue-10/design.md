@@ -35,9 +35,9 @@
 | :--- | :--- | :--- |
 | `REQ-1` | AC-1 | Thread-safe typed configuration loader (`config.rs`) covering `.env.example`, secret redaction, and fail-closed `IpAddr::is_loopback()` (`127.0.0.1` / `::1`) + public-ingress guardrails. |
 | `REQ-2` | AC-2 | `axum` + `rmcp` Streamable HTTP (`/mcp`) router registering all 8 three-channel MCP tools with strict schema and parameter parity against `contracts/mcp-tools.schema.json`. |
-| `REQ-3` | AC-3 | RFC 9728 Protected Resource Metadata endpoints, anti-rebinding `Origin` guard, Bearer token verification middleware (`401 Unauthorized` + `WWW-Authenticate`), and `Mcp-Session-Id` principal binding. |
+| `REQ-3` | AC-3 | RFC 9728 Protected Resource Metadata endpoints (with canonical `config.mcp_path` resource alignment), anti-rebinding `Origin` guard, Bearer token verification middleware (`401 Unauthorized` + `WWW-Authenticate`), and `Mcp-Session-Id` principal binding. |
 | `REQ-4` | AC-4 | Graceful shutdown coordinator (`SIGINT` / `SIGTERM`) draining HTTP requests, reclaiming active tracked jobs via `JobSupervisor::stop(job_id, "daemon_shutdown")`, and executing optional shutdown hooks. |
-| `REQ-5` | AC-5 | Deterministic in-memory unit and HTTP wire tests with Mock adapters verifying all 8 MCP tools, schema alignment, `CoderTaskSpec::validate_contract()` rejection, `401` interception, and shutdown cleanup (`cargo test -p splitflowd`). |
+| `REQ-5` | AC-5 | Deterministic in-memory unit and HTTP wire tests with Mock adapters verifying all 8 MCP tools, schema alignment, `CoderTaskSpec::validate_contract()` rejection, `401` interception, custom `mcp_path` discovery parity, and shutdown cleanup (`cargo test -p splitflowd`). |
 
 ---
 
@@ -111,9 +111,13 @@
 - **MCP Transport Wiring**:
   - Use `rmcp` (`features = ["server", "transport-streamable-http-server", "macros"]`) implementing `ServerHandler` + `#[tool_router]` (or equivalent `rmcp` `ServerHandler` `list_tools` / `call_tool` implementation) backed by `StreamableHttpService` and `LocalSessionManager`, mounted at `config.mcp_path` inside `axum::Router`.
   - Align `axum` crate version in root `Cargo.toml` directly with `rmcp`'s `axum`/`http 1.x` dependency tree so `StreamableHttpService` nests cleanly without duplicate `http_body` trait mismatches.
-- **Unauthenticated RFC 9728 Metadata Routes**:
-  - Mount `GET /.well-known/oauth-protected-resource` AND path-suffixed `GET /.well-known/oauth-protected-resource{mcp_path}` (per RFC 9728 Section 3.1 when `mcp_path` is e.g. `/mcp`).
-  - Both return `200 OK` (`application/json`) containing `auth_guard.oauth_protected_resource_metadata(&config.public_base_url)`.
+- **Unauthenticated RFC 9728 Metadata Routes & Canonical `resource` Alignment**:
+  - Mount `GET /.well-known/oauth-protected-resource` AND path-suffixed `GET /.well-known/oauth-protected-resource{mcp_path}` (per RFC 9728 Section 3.1, e.g. `/.well-known/oauth-protected-resource/mcp` or `/.well-known/oauth-protected-resource/v1/mcp`).
+  - Because `splitflow_core::AuthGuardAdapter::oauth_protected_resource_metadata(&self, public_base_url: &str)` accepts only `public_base_url` (and adapters such as `splitflow-auth` default `"resource"` to `"<base>/mcp"`), the gateway metadata handler MUST canonicalize the payload against `config.mcp_path` before responding:
+    1. Call `let mut meta = auth_guard.oauth_protected_resource_metadata(&config.public_base_url);`.
+    2. Require `meta` to be `serde_json::Value::Object(ref mut map)` (if the adapter returns a non-object value, fail closed with HTTP `500 Internal Server Error`).
+    3. Overwrite `map.insert("resource".to_string(), serde_json::Value::String(format!("{}{}", config.public_base_url, config.mcp_path)));` so the advertised RFC 9728 `resource` identifier always equals `<public_base_url><mcp_path>` and matches the mounted MCP route and `WWW-Authenticate` challenge URL verbatim, even when `SPLITFLOW_MCP_PATH` is customized.
+  - Both routes return `200 OK` (`application/json`) with this canonicalized JSON object.
 - **Layered Security Middleware on `config.mcp_path` (applies to `POST`, `GET`, `DELETE`)**:
   1. **`Origin` Anti-Rebinding Check**:
      - Requests without an `Origin` header (standard server-to-server Cloud MCP clients) pass through.

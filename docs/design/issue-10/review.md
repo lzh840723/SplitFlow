@@ -10,6 +10,9 @@
   - `contracts/mcp-tools.schema.json` (`c7ad01cc`)
   - `.env.example` (`6f979724`)
   - `crates/splitflowd/src/main.rs` (`d690c4b7`)
+  - `docs/design/issue-9/design.md` (`c2cd9b88`)
+- **Inline PR Review Resolutions (PR #18)**:
+  - **P2 Canonical Protected-Resource Metadata for Custom `SPLITFLOW_MCP_PATH` (`discussion_r4868938186`)**: Addressed in `DD-4` and `TC-11`. Because `AuthGuardAdapter::oauth_protected_resource_metadata` only accepts `public_base_url` (and `splitflow-auth` defaults `"resource"` to `"<base>/mcp"`), `splitflowd` explicitly validates that the returned value is a JSON Object (failing closed with `500` otherwise) and overwrites `"resource"` with `format!("{}{}", config.public_base_url, config.mcp_path)`, keeping discovery metadata, `WWW-Authenticate` challenges, and the mounted MCP endpoint 100% consistent across custom paths without altering `splitflow-core`.
 - **Verdict**: **APPROVED**
 
 ---
@@ -27,8 +30,8 @@
 1. **Loopback & DNS-Rebinding / Cross-Origin Defense (`PASS`)**:
    - `DD-1` rejects non-loopback IPs and hostnames (`"localhost"`) at config load time (`TC-02`).
    - `DD-4` inspects any browser-supplied `Origin` header on `/mcp` and rejects cross-origin or `"null"` origins with `403 Forbidden` before MCP execution (`TC-05`).
-2. **RFC 9728 Path-Aware Discovery & Token Redaction (`PASS`)**:
-   - Exposing both `/.well-known/oauth-protected-resource` and `/.well-known/oauth-protected-resource{mcp_path}` satisfies strict RFC 9728 Section 3.1 clients as well as root discovery clients (`TC-03`).
+2. **RFC 9728 Path-Aware Discovery, Canonical `resource` Override & Token Redaction (`PASS`)**:
+   - Exposing both `/.well-known/oauth-protected-resource` and `/.well-known/oauth-protected-resource{mcp_path}` with gateway-enforced `"resource": "<public_base_url><mcp_path>"` guarantees consistency across default and custom `SPLITFLOW_MCP_PATH` settings (`TC-03`, `TC-11`).
    - `401 Unauthorized` responses attach the matching `WWW-Authenticate` header without echoing invalid tokens, and config `Debug` redacts secrets (`TC-01`, `TC-04`).
 3. **Streamable HTTP `Mcp-Session-Id` Principal Binding (`PASS`)**:
    - `DD-4` binds every issued `Mcp-Session-Id` to the verified `principal_id` and blocks cross-principal session reuse with `403 Forbidden` (`TC-05`).
@@ -38,4 +41,4 @@
 ## 3. Lifecycle & Independent Oracle Check
 
 - `DD-5` and `TC-10` verify active `job_id` tracking and `JobSupervisor::stop(job_id, "daemon_shutdown")` reclamation upon shutdown without stopping already-completed jobs.
-- `REQ-1`..`REQ-5` map cleanly to `DD-1`..`DD-5` and `TC-01`..`TC-10`, anchored directly to `contracts/mcp-tools.schema.json` on disk and literal wire expectations. Ready for PR submission.
+- `REQ-1`..`REQ-5` map cleanly to `DD-1`..`DD-5` and `TC-01`..`TC-11`, anchored directly to `contracts/mcp-tools.schema.json` on disk and literal wire expectations. Ready for merge and `dtask` handoff.
