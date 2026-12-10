@@ -46,11 +46,11 @@
 
 | REQ ID | Source AC | Summary |
 | :--- | :--- | :--- |
-| `REQ-1` | AC-1 | `clap`-based CLI (`splitflowd serve`, `doctor`, `print-launchd`, defaulting bare `splitflowd` to `serve`), wiring all real sibling adapters (`SplitFlowAuthGuard`, `GitWorkspaceManager`, `UnixProcessSupervisor`, `HeadlessCoderAdapter`, `CdpProbeVerifier`, `MacOsGeminiGuiVerifier`, `NotificationHookAdapter`, `CompositeJobSupervisor`) and mounting OAuth 2.1 + RFC 8414/9728 + `/healthz` + RMCP `/mcp` endpoints on `127.0.0.1:8765`. |
+| `REQ-1` | AC-1 | `clap`-based CLI (`splitflowd serve`, `doctor`, `print-launchd`, defaulting bare `splitflowd` to `serve`), wiring all real sibling adapters (`SplitFlowAuthGuard`, `GitWorkspaceManager`, `UnixProcessSupervisor`, `HeadlessCoderAdapter`, `CdpProbeVerifier`, `MacOsGeminiGuiVerifier`, `NotificationHookAdapter`) with per-channel state-dir isolation & ownership-aware `CompositeJobSupervisor` routing, and mounting OAuth 2.1 + RFC 8414/9728 + `/healthz` + RMCP `/mcp` endpoints on `127.0.0.1:8765`. |
 | `REQ-2` | AC-2 | Structured `splitflowd doctor` self-diagnostic (`--json`, `--offline`, `--env-file`) auditing loopback/ingress security invariants, `SPLITFLOW_REPO_ROOTS` & `SPLITFLOW_STATE_DIR` read/write readiness, local binaries (`git`, coding CLI, optional `tailscale`/`cloudflared`), OAuth config validity (with zero secret leakage), and optional public HTTPS reachability. |
 | `REQ-3` | AC-3 & Out-of-Scope | XML-escaped `launchd` plist generator (`splitflowd print-launchd` with optional `--caffeinate` `caffeinate -s` wrapper and explicit `--output` path; stdout by default, never touching `/Library/LaunchDaemons` or `~/Library/LaunchAgents` automatically) plus `deploy/launchd/com.splitflow.daemon.plist.example`. |
 | `REQ-4` | AC-4 & Out-of-Scope | Loopback-only (`127.0.0.1:8765`) tunnel deployment templates under `deploy/tunnels/` for **Tailscale Funnel** (`tailscale-funnel.sh`) and **Cloudflare Named Tunnel** (`cloudflared-config.yml.example`), without modifying system Tailscale/Cloudflare configs automatically. |
-| `REQ-5` | AC-5 | End-to-end adapter assembly, OAuth + MCP handshake, `doctor` diagnostics, XML `plist` validation, and full-workspace green test suite (`cargo test --workspace`). |
+| `REQ-5` | AC-5 | End-to-end adapter assembly, OAuth + MCP handshake, active coder/probe `stop_job` & shutdown reclamation, `doctor` diagnostics, XML `plist` validation, and full-workspace green test suite (`cargo test --workspace`). |
 
 ---
 
@@ -78,7 +78,13 @@
     - `notify_line_to: Option<String>` (`SPLITFLOW_NOTIFY_LINE_TO`)
     - `notify_telegram_chat_id: Option<String>` (`SPLITFLOW_NOTIFY_TELEGRAM_CHAT_ID`)
 
-### `DD-2`: Real Adapter Graph Assembly & Unified `CompositeJobSupervisor` (`assembly.rs`)
+### `DD-2`: Per-Channel State Partitioning, Real Adapter Graph & Ownership-Aware `CompositeJobSupervisor` (`assembly.rs`)
+- **Isolated Per-Channel State Subdirectories (Preventing Cross-Supervisor Disk-Fallback Hijacking)**:
+  - Because `StandaloneProbeSupervisor` (`splitflow-verifier-cdp`), `GuiJobSupervisor` (`splitflow-verifier-macos`), and `UnixProcessSupervisor` (`splitflow-supervisor`) each implement a disk fallback reading `<their_state_dir>/<job_id>/snapshot.json` when a `job_id` is absent from their own in-memory table, sharing a single flat `state_dir` would cause `StandaloneProbeSupervisor::stop` / `poll` to read a running coder job's `snapshot.json` off disk without signaling its Unix process group or running stale-job reconciliation!
+  - Therefore, `build_production_adapters(&DaemonConfig)` partitions `config.state_dir` into **three disjoint `0o700` channel subdirectories** (verifying none is a symlink):
+    - `coder_state_dir = config.state_dir.join("coder")` -> passed exclusively to `UnixProcessSupervisor`
+    - `cdp_state_dir = config.state_dir.join("cdp")` -> passed exclusively to `CdpProbeVerifier`
+    - `gui_state_dir = config.state_dir.join("gui")` -> passed exclusively to `MacOsGeminiGuiVerifier`
 - **`build_production_adapters(&DaemonConfig) -> SplitFlowResult<(GatewayAdapters, Option<Arc<SplitFlowAuthGuard>>)>`**:
   1. **Notification Hook (`NotificationHookAdapter`)**:
      - `NotifyProviderKind::None` -> `Arc::new(NoopNotificationHook)`
@@ -89,19 +95,29 @@
   3. **Channel 1 Workspace Manager (`GitWorkspaceManager`)**:
      - Builds `WorkspaceConfig { repo_roots, worktree_prefix, workflow_checker_bin, command_timeout: Duration::from_secs(300) }` -> `Arc::new(GitWorkspaceManager::new(ws_cfg)?)`.
   4. **Process Supervisor & Channel 3 Coding Engines (`UnixProcessSupervisor` + `HeadlessCoderAdapter`)**:
-     - Builds `process_supervisor = Arc::new(UnixProcessSupervisor::new(SupervisorConfig::with_state_dir(&config.state_dir), Arc::clone(&notification_hook))?)`.
-     - Bridges `CoderProcessSpawner` via `SupervisorCoderSpawner(Arc<UnixProcessSupervisor>)`:
-       - Maps `CoderSpawnRequest` -> `splitflow_supervisor::SpawnJobRequest` (`channel: "coder"`, `engine: format!("{:?}", req.engine).to_ascii_lowercase()`, `line_transform: Some(req.line_filter)`, and `post_exit_hook` converting `PostRunAuditOutcome { passed, modified_files, violations }` into `PostExitOutcome { override_failed: !passed, modified_files, extra_metadata: boundary_violations, .. }`).
-     - Registers `HeadlessCoderAdapter` instances in `coder_engines` for `Agy`, `Claude`, `Codex`, and (when `custom_coder_bin.is_some()`) `Custom`, sharing `CoderConfig { agy_bin, claude_bin, codex_bin, custom_bin, require_frozen_spec, .. }`.
-  5. **Channel 2 Dual-Track Verifiers (`CdpProbeVerifier` & `MacOsGeminiGuiVerifier`)**:
-     - Track A: `cdp_verifier = Arc::new(CdpProbeVerifier::new(CdpVerifierConfig::with_state_dir(config.state_dir.clone())?))` (with `default_timeout = Duration::from_secs(config.probe_timeout_seconds)`).
-     - Track B: `gui_verifier = Arc::new(MacOsGeminiGuiVerifier::with_system_defaults(MacOsGuiVerifierConfig { enabled: config.enable_macos_gemini_bridge, app_name: config.macos_gemini_app_name.clone(), state_dir: config.state_dir.clone(), .. })?)`.
-  6. **Unified `CompositeJobSupervisor` & `ShutdownHook` Reclamation**:
-     - Implements `splitflow_core::JobSupervisor`:
-       - Validates `job_id` syntax via `splitflow_supervisor::validate_job_id(job_id)?` (`ContractViolation` on malformed/traversal IDs).
-       - Routes `poll` and `stop` across `cdp_verifier.supervisor()` -> `gui_verifier.supervisor()` -> `process_supervisor` (returning `JobNotFound` only if all three return `JobNotFound`, while `process_supervisor` also provides disk fallback & stale `RUNNING` crash reconciliation across `config.state_dir`).
-       - Fires `notification_hook.notify_job_completed(&snap)` once (tracked via a bounded terminal-notified `Mutex<VecDeque<String>>` set of 512 IDs) whenever a CDP or GUI job first observes a terminal state (`UnixProcessSupervisor` already fires `notification_hook` internally for coder jobs, avoiding duplicate notifications!).
-     - Implements `ShutdownHook`: on graceful daemon shutdown (`SIGINT`/`SIGTERM`), `CompositeShutdownHook` delegates to `CompositeJobSupervisor::stop(job_id, "daemon_shutdown")` for every active job drained from `GatewayState`.
+     - Builds `process_supervisor = Arc::new(UnixProcessSupervisor::new(SupervisorConfig::with_state_dir(&coder_state_dir), Arc::clone(&notification_hook))?)`.
+     - Shared ownership table `job_owners: Arc<RwLock<HashMap<String, JobChannelOwner>>>` (`JobChannelOwner::{Coder, CdpProbe, MacOsGui}`).
+     - Bridges `CoderProcessSpawner` via `SupervisorCoderSpawner { supervisor: Arc<UnixProcessSupervisor>, job_owners }`:
+       - Maps `CoderSpawnRequest` -> `splitflow_supervisor::SpawnJobRequest` (`channel: "coder"`, `engine: format!("{:?}", req.engine).to_ascii_lowercase()`, `line_transform: Some(req.line_filter)`, and `post_exit_hook` converting `PostRunAuditOutcome { passed, modified_files, violations }` into `PostExitOutcome { override_failed: !passed, modified_files, extra_metadata: boundary_violations, .. }`), spawns via `UnixProcessSupervisor`, records `(job_id, JobChannelOwner::Coder)` in `job_owners`, and returns `job_id`.
+     - Registers `HeadlessCoderAdapter` instances in `coder_engines` for `Agy`, `Claude`, `Codex`, and (when `custom_coder_bin.is_some()`) `Custom`.
+  5. **Channel 2 Dual-Track Verifiers (`OwnedVerifierWrapper`)**:
+     - Track A: constructs `CdpProbeVerifier` over `cdp_state_dir`, wrapped in `OwnedVerifierWrapper` (implementing `LocalVerifierAdapter`) which records `(job_id, JobChannelOwner::CdpProbe)` in `job_owners` immediately upon `dispatch_probe` success.
+     - Track B: constructs `MacOsGeminiGuiVerifier` over `gui_state_dir`, wrapped in `OwnedVerifierWrapper` recording `(job_id, JobChannelOwner::MacOsGui)` upon `dispatch_gui_playbook` success.
+  6. **Ownership-Aware `CompositeJobSupervisor` & `ShutdownHook` Reclamation**:
+     - Implements `splitflow_core::JobSupervisor` (`poll` & `stop`):
+       1. Validate `job_id` syntax upfront via `splitflow_supervisor::validate_job_id(job_id)?` (`ContractViolation` on malformed/traversal IDs).
+       2. **Step 1 — In-Memory Ownership Fast Path**: look up `job_id` in `job_owners`:
+          - `Some(JobChannelOwner::Coder)` -> delegate **directly** to `process_supervisor.poll` / `process_supervisor.stop` (guaranteeing live coder `-pgid` process groups receive `SIGTERM -> SIGKILL` on `stop_job` and daemon shutdown!).
+          - `Some(JobChannelOwner::CdpProbe)` -> delegate **directly** to `cdp_supervisor.poll` / `cdp_supervisor.stop`.
+          - `Some(JobChannelOwner::MacOsGui)` -> delegate **directly** to `gui_supervisor.poll` / `gui_supervisor.stop`.
+       3. **Step 2 — Post-Restart Per-Channel Disk Discovery & Stale Reconciliation** (only when `job_id` is absent from in-memory `job_owners`, e.g. querying a job from a previous daemon lifetime):
+          - Check which disjoint subdirectory contains `<subdir>/<job_id>/snapshot.json` (rejecting symlinks via `symlink_metadata`):
+            - Found in `coder_state_dir`: delegate to `process_supervisor` (which reconciles orphaned `Queued`/`Running` disk snapshots fail-closed to `JobStatus::Failed` with `metadata["reconciled_after_restart"] = true`).
+            - Found in `cdp_state_dir` or `gui_state_dir`: because `job_id` is absent from `job_owners` (orphaned across a daemon restart), if the on-disk `snapshot.json` still has `status` in `{Queued, Running}`, atomically reconcile it fail-closed on disk to `JobStatus::Failed` (`finished_at = Some(now)`, `metadata["reconciled_after_restart"] = true`) before delegating `poll` / `stop` to `cdp_supervisor` / `gui_supervisor`.
+            - Absent from all three subdirectories: return `Err(SplitFlowError::JobNotFound(job_id.to_string()))`.
+       4. **Deduplicated Terminal Notification**: for `CdpProbe` and `MacOsGui` jobs reaching a terminal state, fire `notification_hook.notify_job_completed(&snap)` asynchronously at most once per `job_id` (`Coder` jobs are already notified by `UnixProcessSupervisor`).
+     - **Graceful Shutdown Reclamation (`CompositeShutdownHook`)**:
+       - Implements `ShutdownHook`: on `SIGINT`/`SIGTERM`, iterates active job IDs drained from `GatewayState` and invokes `CompositeJobSupervisor::stop(job_id, "daemon_shutdown")`, routing each job by `JobChannelOwner` directly to its live process-group supervisor.
 
 ### `DD-3`: OAuth 2.1 HTTP Endpoints, Hardened Consent UI & `/healthz` (`oauth_routes.rs`, `mcp_router.rs`)
 - **Backward-Compatible Router Construction**:
@@ -162,4 +178,4 @@
   - Add `clap = { version = "4.5", features = ["derive"] }` and workspace path entries `splitflow-auth`, `splitflow-workspace`, `splitflow-supervisor`, `splitflow-coder`, `splitflow-verifier-cdp`, `splitflow-verifier-macos` to `[workspace.dependencies]`.
 - `crates/splitflowd/Cargo.toml`:
   - Add `[dependencies]`: `clap.workspace = true`, `splitflow-auth.workspace = true`, `splitflow-workspace.workspace = true`, `splitflow-supervisor.workspace = true`, `splitflow-coder.workspace = true`, `splitflow-verifier-cdp.workspace = true`, `splitflow-verifier-macos.workspace = true`.
-  - Add `[dev-dependencies]`: `jsonwebtoken.workspace = true`, `tempfile.workspace = true`.
+  - Add `[dev-dependencies]`: `jsonwebtoken.workspace = true`, `libc.workspace = true`, `tempfile.workspace = true`.

@@ -6,7 +6,7 @@
   "requirements": [
     {
       "id": "REQ-1",
-      "title": "clap CLI subcommands (serve, doctor, print-launchd), full real-adapter dependency injection, CompositeJobSupervisor routing, and OAuth 2.1 + RMCP HTTP endpoints on 127.0.0.1:8765",
+      "title": "clap CLI subcommands (serve, doctor, print-launchd), full real-adapter dependency injection, per-channel state partitioning & ownership-aware CompositeJobSupervisor routing, and OAuth 2.1 + RMCP HTTP endpoints on 127.0.0.1:8765",
       "design_decisions": [
         "DD-1",
         "DD-2",
@@ -57,7 +57,7 @@
     },
     {
       "id": "REQ-5",
-      "title": "End-to-end OAuth + MCP assembly tests, plist/template validation, and full cargo test --workspace green gate",
+      "title": "End-to-end OAuth + MCP assembly tests, live coder stop_job/shutdown reclamation tests, plist/template validation, and full cargo test --workspace green gate",
       "design_decisions": [
         "DD-2",
         "DD-3",
