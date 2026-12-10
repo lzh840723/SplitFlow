@@ -1,0 +1,78 @@
+{
+  "issue": 16,
+  "repository": "lzh840723/SplitFlow",
+  "crate": "splitflowd",
+  "baseline_commit": "7671497d0b3828607e275b4668e2d6d188f59c28",
+  "requirements": [
+    {
+      "id": "REQ-1",
+      "title": "clap CLI subcommands (serve, doctor, print-launchd), full real-adapter dependency injection, per-channel state partitioning & ownership-aware CompositeJobSupervisor routing, and OAuth 2.1 + RMCP HTTP endpoints on 127.0.0.1:8765",
+      "design_decisions": [
+        "DD-1",
+        "DD-2",
+        "DD-3",
+        "DD-6"
+      ],
+      "test_cases": [
+        "TC-01",
+        "TC-02",
+        "TC-03",
+        "TC-04"
+      ]
+    },
+    {
+      "id": "REQ-2",
+      "title": "splitflowd doctor structured self-check across loopback/ingress security, allowlisted repo roots, local CLI/tunnel binaries, and secret-redacted OAuth & HTTPS readiness",
+      "design_decisions": [
+        "DD-1",
+        "DD-4"
+      ],
+      "test_cases": [
+        "TC-01",
+        "TC-05"
+      ]
+    },
+    {
+      "id": "REQ-3",
+      "title": "XML-escaped macOS launchd plist generation (splitflowd print-launchd with optional caffeinate -s wrapper and stdout default) and deploy/launchd template",
+      "design_decisions": [
+        "DD-1",
+        "DD-5"
+      ],
+      "test_cases": [
+        "TC-01",
+        "TC-06",
+        "TC-07"
+      ]
+    },
+    {
+      "id": "REQ-4",
+      "title": "Non-destructive loopback-only (127.0.0.1:8765) Tailscale Funnel and Cloudflare Named Tunnel deployment templates under deploy/tunnels/",
+      "design_decisions": [
+        "DD-5"
+      ],
+      "test_cases": [
+        "TC-07"
+      ]
+    },
+    {
+      "id": "REQ-5",
+      "title": "End-to-end OAuth + MCP assembly tests, live coder stop_job/shutdown reclamation tests, plist/template validation, and full cargo test --workspace green gate",
+      "design_decisions": [
+        "DD-2",
+        "DD-3",
+        "DD-4",
+        "DD-5",
+        "DD-6"
+      ],
+      "test_cases": [
+        "TC-02",
+        "TC-04",
+        "TC-05",
+        "TC-06",
+        "TC-07",
+        "TC-08"
+      ]
+    }
+  ]
+}
