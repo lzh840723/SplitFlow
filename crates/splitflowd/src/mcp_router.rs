@@ -1,0 +1,109 @@
+use std::sync::Arc;
+
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::middleware;
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
+use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
+use serde_json::{json, Value};
+use tokio_util::sync::CancellationToken;
+use url::Url;
+
+use crate::auth_middleware::mcp_security_middleware;
+use crate::config::DaemonConfig;
+use crate::state::GatewayState;
+use crate::tools::SplitFlowMcpHandler;
+
+/// RFC 9728 Protected Resource Metadata handler with canonical `resource` override (`DD-4`).
+///
+/// Ensures `"resource"` always equals `<public_base_url><mcp_path>` even when
+/// `SPLITFLOW_MCP_PATH` is customized, failing closed with `500` if the adapter
+/// returns a non-object JSON value.
+async fn protected_resource_metadata_handler(State(state): State<Arc<GatewayState>>) -> Response {
+    let mut meta = state
+        .adapters
+        .auth_guard
+        .oauth_protected_resource_metadata(&state.config.public_base_url);
+
+    let Some(map) = meta.as_object_mut() else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "invalid_protected_resource_metadata" })),
+        )
+            .into_response();
+    };
+
+    map.insert(
+        "resource".to_owned(),
+        Value::String(state.config.canonical_resource_url()),
+    );
+
+    (StatusCode::OK, Json(meta)).into_response()
+}
+
+fn build_allowed_hosts(config: &DaemonConfig) -> Vec<String> {
+    let mut hosts = vec![
+        "localhost".to_owned(),
+        "127.0.0.1".to_owned(),
+        "::1".to_owned(),
+    ];
+    if let Ok(parsed) = Url::parse(&config.public_base_url) {
+        if let Some(host_str) = parsed.host_str() {
+            let host_owned = host_str.to_owned();
+            if !hosts.iter().any(|h| h.eq_ignore_ascii_case(&host_owned)) {
+                hosts.push(host_owned);
+            }
+            if let Some(port) = parsed.port() {
+                let with_port = format!("{host_str}:{port}");
+                if !hosts.iter().any(|h| h.eq_ignore_ascii_case(&with_port)) {
+                    hosts.push(with_port);
+                }
+            }
+        }
+    }
+    hosts
+}
+
+/// Assemble the Axum router mounting:
+/// - `GET /.well-known/oauth-protected-resource` (unauthenticated)
+/// - `GET /.well-known/oauth-protected-resource{mcp_path}` (unauthenticated)
+/// - `{mcp_path}` backed by RMCP `StreamableHttpService` + `LocalSessionManager`,
+///   protected by `mcp_security_middleware` (`Origin` -> Bearer `401` -> `Mcp-Session-Id`).
+pub fn build_router(state: Arc<GatewayState>, cancellation_token: CancellationToken) -> Router {
+    let mcp_path = state.config.mcp_path.clone();
+    let suffixed_metadata_path = format!("/.well-known/oauth-protected-resource{mcp_path}");
+
+    let mut http_config = StreamableHttpServerConfig::default();
+    http_config.cancellation_token = cancellation_token;
+    http_config.allowed_hosts = build_allowed_hosts(&state.config);
+    http_config.allowed_origins.clear();
+
+    let state_for_factory = Arc::clone(&state);
+    let mcp_service = StreamableHttpService::new(
+        move || Ok(SplitFlowMcpHandler::new(Arc::clone(&state_for_factory))),
+        Arc::new(LocalSessionManager::default()),
+        http_config,
+    );
+
+    let protected_mcp_router = Router::new()
+        .route_service(&mcp_path, mcp_service)
+        .route_layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            mcp_security_middleware,
+        ));
+
+    Router::new()
+        .route(
+            "/.well-known/oauth-protected-resource",
+            get(protected_resource_metadata_handler),
+        )
+        .route(
+            &suffixed_metadata_path,
+            get(protected_resource_metadata_handler),
+        )
+        .with_state(state)
+        .merge(protected_mcp_router)
+}
