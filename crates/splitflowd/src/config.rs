@@ -1,0 +1,579 @@
+use std::fmt;
+use std::net::IpAddr;
+use std::path::PathBuf;
+
+use splitflow_core::{CoderEngineKind, SplitFlowError, SplitFlowResult};
+use url::{Host, Url};
+
+/// Secret wrapper whose `Debug` output is always redacted to `"[REDACTED]"`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RedactedSecret(String);
+
+impl RedactedSecret {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for RedactedSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("\"[REDACTED]\"")
+    }
+}
+
+/// Optional ingress mode from `.env.example` Section 2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IngressMode {
+    Tailscale,
+    Cloudflare,
+    VpsRelay,
+    Local,
+}
+
+impl IngressMode {
+    fn parse(raw: &str) -> SplitFlowResult<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "tailscale" => Ok(Self::Tailscale),
+            "cloudflare" => Ok(Self::Cloudflare),
+            "vps_relay" => Ok(Self::VpsRelay),
+            "local" => Ok(Self::Local),
+            other => Err(SplitFlowError::ContractViolation(format!(
+                "unsupported SPLITFLOW_INGRESS_MODE '{other}'; expected one of: tailscale, cloudflare, vps_relay, local"
+            ))),
+        }
+    }
+}
+
+/// Authentication provider kind from `.env.example` Section 3.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthProviderKind {
+    GitHubOAuth,
+    Oidc,
+    LocalBearerDevOnly,
+}
+
+impl AuthProviderKind {
+    fn parse(raw: &str) -> SplitFlowResult<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "github_oauth" => Ok(Self::GitHubOAuth),
+            "oidc" => Ok(Self::Oidc),
+            "local_bearer_dev_only" => Ok(Self::LocalBearerDevOnly),
+            other => Err(SplitFlowError::ContractViolation(format!(
+                "unsupported SPLITFLOW_AUTH_PROVIDER '{other}'; expected one of: github_oauth, oidc, local_bearer_dev_only"
+            ))),
+        }
+    }
+}
+
+/// Default verification track from `.env.example` Section 5.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DefaultVerifierKind {
+    CdpProbe,
+    MacosGeminiGui,
+}
+
+impl DefaultVerifierKind {
+    fn parse(raw: &str) -> SplitFlowResult<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "cdp_probe" => Ok(Self::CdpProbe),
+            "macos_gemini_gui" => Ok(Self::MacosGeminiGui),
+            other => Err(SplitFlowError::ContractViolation(format!(
+                "unsupported SPLITFLOW_DEFAULT_VERIFIER '{other}'; expected one of: cdp_probe, macos_gemini_gui"
+            ))),
+        }
+    }
+}
+
+/// Async job completion notification provider from `.env.example` Section 7.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotifyProviderKind {
+    None,
+    Webhook,
+    LineMessagingApi,
+    Telegram,
+}
+
+impl NotifyProviderKind {
+    fn parse(raw: &str) -> SplitFlowResult<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "none" => Ok(Self::None),
+            "webhook" => Ok(Self::Webhook),
+            "line_messaging_api" => Ok(Self::LineMessagingApi),
+            "telegram" => Ok(Self::Telegram),
+            other => Err(SplitFlowError::ContractViolation(format!(
+                "unsupported SPLITFLOW_NOTIFY_PROVIDER '{other}'; expected one of: none, webhook, line_messaging_api, telegram"
+            ))),
+        }
+    }
+}
+
+/// Typed, fail-closed daemon configuration covering all 21 keys in `.env.example`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DaemonConfig {
+    // Section 1: MCP Server Binding
+    pub bind_ip: IpAddr,
+    pub port: u16,
+    pub mcp_path: String,
+    pub state_dir: PathBuf,
+
+    // Section 2: Ingress Mode
+    pub ingress_mode: IngressMode,
+    pub public_base_url: String,
+
+    // Section 3: Authentication Guard
+    pub auth_provider: AuthProviderKind,
+    pub github_oauth_client_id: Option<String>,
+    pub github_oauth_client_secret: Option<RedactedSecret>,
+    pub allowed_github_users: Vec<String>,
+    pub jwt_signing_secret: Option<RedactedSecret>,
+
+    // Section 4: Workspace & Git Worktree Isolation
+    pub repo_roots: Vec<PathBuf>,
+    pub worktree_prefix: String,
+    pub workflow_checker_bin: Option<PathBuf>,
+
+    // Section 5: Local Integration Verification & Gemini GUI Bridge
+    pub default_verifier: DefaultVerifierKind,
+    pub probe_timeout_seconds: u64,
+    pub enable_macos_gemini_bridge: bool,
+    pub macos_gemini_app_name: String,
+
+    // Section 6: Focused Coding Engine
+    pub default_coder_engine: CoderEngineKind,
+    pub agy_bin: PathBuf,
+    pub coder_max_runtime_seconds: u64,
+    pub require_frozen_spec: bool,
+
+    // Section 7: Async Job Completion Notification Hook
+    pub notify_provider: NotifyProviderKind,
+    pub notify_webhook_url: Option<String>,
+}
+
+impl DaemonConfig {
+    /// Load configuration from process environment variables.
+    pub fn from_env() -> SplitFlowResult<Self> {
+        Self::from_lookup(|key| std::env::var(key).ok())
+    }
+
+    /// Pure, thread-safe configuration parser that never mutates global process state.
+    pub fn from_lookup<F>(get: F) -> SplitFlowResult<Self>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        // Section 1: Gateway Binding
+        let host_raw = get_nonempty(&get, "SPLITFLOW_HOST").unwrap_or_else(|| "127.0.0.1".into());
+        let bind_ip = parse_loopback_ip(&host_raw)?;
+
+        let port = match get_nonempty(&get, "SPLITFLOW_PORT") {
+            Some(raw) => {
+                let parsed: u16 = raw.parse().map_err(|_| {
+                    SplitFlowError::ContractViolation(format!(
+                        "SPLITFLOW_PORT '{raw}' must be a valid integer in 1..=65535"
+                    ))
+                })?;
+                if parsed == 0 {
+                    return Err(SplitFlowError::ContractViolation(
+                        "SPLITFLOW_PORT cannot be 0 in daemon configuration".into(),
+                    ));
+                }
+                parsed
+            }
+            None => 8765,
+        };
+
+        let mcp_path = get_nonempty(&get, "SPLITFLOW_MCP_PATH").unwrap_or_else(|| "/mcp".into());
+        validate_mcp_path(&mcp_path)?;
+
+        let state_dir_raw =
+            get_nonempty(&get, "SPLITFLOW_STATE_DIR").unwrap_or_else(|| "~/.splitflow/jobs".into());
+        let state_dir = expand_tilde_path(&state_dir_raw, "SPLITFLOW_STATE_DIR", &get)?;
+
+        // Section 2: Ingress Mode & Public Base URL
+        let ingress_mode = match get_nonempty(&get, "SPLITFLOW_INGRESS_MODE") {
+            Some(raw) => IngressMode::parse(&raw)?,
+            None => IngressMode::Tailscale,
+        };
+
+        let public_base_url = parse_public_base_url(
+            get_nonempty(&get, "SPLITFLOW_PUBLIC_BASE_URL").as_deref(),
+            ingress_mode,
+            bind_ip,
+            port,
+        )?;
+
+        // Section 3: Auth Provider & Secrets
+        let auth_provider = match get_nonempty(&get, "SPLITFLOW_AUTH_PROVIDER") {
+            Some(raw) => AuthProviderKind::parse(&raw)?,
+            None => AuthProviderKind::GitHubOAuth,
+        };
+
+        if auth_provider == AuthProviderKind::LocalBearerDevOnly
+            && ingress_mode != IngressMode::Local
+        {
+            return Err(SplitFlowError::ContractViolation(format!(
+                "SPLITFLOW_AUTH_PROVIDER=local_bearer_dev_only is forbidden when SPLITFLOW_INGRESS_MODE={ingress_mode:?}"
+            )));
+        }
+
+        let github_oauth_client_id = get_nonempty(&get, "GITHUB_OAUTH_CLIENT_ID");
+        let github_oauth_client_secret =
+            get_nonempty(&get, "GITHUB_OAUTH_CLIENT_SECRET").map(RedactedSecret::new);
+        let allowed_github_users = get_nonempty(&get, "SPLITFLOW_ALLOWED_GITHUB_USERS")
+            .map(|raw| {
+                raw.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let jwt_signing_secret =
+            get_nonempty(&get, "SPLITFLOW_JWT_SIGNING_SECRET").map(RedactedSecret::new);
+
+        // Section 4: Workspace & Git Worktree Isolation
+        let repo_roots_raw = get_nonempty(&get, "SPLITFLOW_REPO_ROOTS")
+            .unwrap_or_else(|| "~/Projects,~/Workspace".into());
+        let mut repo_roots = Vec::new();
+        for entry in repo_roots_raw.split(',') {
+            let trimmed = entry.trim();
+            if !trimmed.is_empty() {
+                repo_roots.push(expand_tilde_path(trimmed, "SPLITFLOW_REPO_ROOTS", &get)?);
+            }
+        }
+        if repo_roots.is_empty() {
+            return Err(SplitFlowError::ContractViolation(
+                "SPLITFLOW_REPO_ROOTS must resolve to at least one non-empty path".into(),
+            ));
+        }
+
+        let worktree_prefix = get_nonempty(&get, "SPLITFLOW_WORKTREE_PREFIX")
+            .unwrap_or_else(|| "../{repo}-wt-{issue}".into());
+        if !worktree_prefix.contains("{repo}") || !worktree_prefix.contains("{issue}") {
+            return Err(SplitFlowError::ContractViolation(format!(
+                "SPLITFLOW_WORKTREE_PREFIX '{worktree_prefix}' must contain both '{{repo}}' and '{{issue}}'"
+            )));
+        }
+
+        let workflow_checker_bin = match get_nonempty(&get, "SPLITFLOW_WORKFLOW_CHECKER_BIN") {
+            Some(raw) => Some(expand_tilde_path(
+                &raw,
+                "SPLITFLOW_WORKFLOW_CHECKER_BIN",
+                &get,
+            )?),
+            None => None,
+        };
+
+        // Section 5: Local Integration Verification & Gemini GUI Bridge
+        let default_verifier = match get_nonempty(&get, "SPLITFLOW_DEFAULT_VERIFIER") {
+            Some(raw) => DefaultVerifierKind::parse(&raw)?,
+            None => DefaultVerifierKind::CdpProbe,
+        };
+
+        let probe_timeout_seconds = parse_u64_range(
+            get_nonempty(&get, "SPLITFLOW_PROBE_TIMEOUT_SECONDS").as_deref(),
+            "SPLITFLOW_PROBE_TIMEOUT_SECONDS",
+            180,
+            1,
+            3600,
+        )?;
+
+        let enable_macos_gemini_bridge = parse_bool(
+            get_nonempty(&get, "SPLITFLOW_ENABLE_MACOS_GEMINI_BRIDGE").as_deref(),
+            "SPLITFLOW_ENABLE_MACOS_GEMINI_BRIDGE",
+            false,
+        )?;
+
+        let macos_gemini_app_name =
+            get_nonempty(&get, "SPLITFLOW_MACOS_GEMINI_APP_NAME").unwrap_or_else(|| "Gemini".into());
+
+        // Section 6: Focused Coding Engine
+        let default_coder_engine = match get_nonempty(&get, "SPLITFLOW_CODER_ENGINE") {
+            Some(raw) => parse_coder_engine(&raw)?,
+            None => CoderEngineKind::Agy,
+        };
+
+        let agy_bin_raw =
+            get_nonempty(&get, "SPLITFLOW_AGY_BIN").unwrap_or_else(|| "/usr/local/bin/agy".into());
+        let agy_bin = expand_tilde_path(&agy_bin_raw, "SPLITFLOW_AGY_BIN", &get)?;
+
+        let coder_max_runtime_seconds = parse_u64_range(
+            get_nonempty(&get, "SPLITFLOW_CODER_MAX_RUNTIME_SECONDS").as_deref(),
+            "SPLITFLOW_CODER_MAX_RUNTIME_SECONDS",
+            900,
+            1,
+            7200,
+        )?;
+
+        let require_frozen_spec = parse_bool(
+            get_nonempty(&get, "SPLITFLOW_REQUIRE_FROZEN_SPEC").as_deref(),
+            "SPLITFLOW_REQUIRE_FROZEN_SPEC",
+            true,
+        )?;
+        if ingress_mode != IngressMode::Local && !require_frozen_spec {
+            return Err(SplitFlowError::ContractViolation(format!(
+                "SPLITFLOW_REQUIRE_FROZEN_SPEC must be true when SPLITFLOW_INGRESS_MODE={ingress_mode:?}"
+            )));
+        }
+
+        // Section 7: Notifications
+        let notify_provider = match get_nonempty(&get, "SPLITFLOW_NOTIFY_PROVIDER") {
+            Some(raw) => NotifyProviderKind::parse(&raw)?,
+            None => NotifyProviderKind::None,
+        };
+
+        let notify_webhook_url = get_nonempty(&get, "SPLITFLOW_NOTIFY_WEBHOOK_URL");
+        if notify_provider == NotifyProviderKind::Webhook {
+            let url_str = notify_webhook_url.as_deref().ok_or_else(|| {
+                SplitFlowError::ContractViolation(
+                    "SPLITFLOW_NOTIFY_WEBHOOK_URL is required when SPLITFLOW_NOTIFY_PROVIDER=webhook"
+                        .into(),
+                )
+            })?;
+            let parsed = Url::parse(url_str).map_err(|err| {
+                SplitFlowError::ContractViolation(format!(
+                    "invalid SPLITFLOW_NOTIFY_WEBHOOK_URL '{url_str}': {err}"
+                ))
+            })?;
+            if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+                return Err(SplitFlowError::ContractViolation(format!(
+                    "SPLITFLOW_NOTIFY_WEBHOOK_URL '{url_str}' must be a valid http(s):// URL"
+                )));
+            }
+        }
+
+        Ok(Self {
+            bind_ip,
+            port,
+            mcp_path,
+            state_dir,
+            ingress_mode,
+            public_base_url,
+            auth_provider,
+            github_oauth_client_id,
+            github_oauth_client_secret,
+            allowed_github_users,
+            jwt_signing_secret,
+            repo_roots,
+            worktree_prefix,
+            workflow_checker_bin,
+            default_verifier,
+            probe_timeout_seconds,
+            enable_macos_gemini_bridge,
+            macos_gemini_app_name,
+            default_coder_engine,
+            agy_bin,
+            coder_max_runtime_seconds,
+            require_frozen_spec,
+            notify_provider,
+            notify_webhook_url,
+        })
+    }
+
+    /// Canonical RFC 9728 protected resource identifier: `<public_base_url><mcp_path>`.
+    pub fn canonical_resource_url(&self) -> String {
+        format!("{}{}", self.public_base_url, self.mcp_path)
+    }
+
+    /// Canonical RFC 9728 path-suffixed metadata URL:
+    /// `<public_base_url>/.well-known/oauth-protected-resource<mcp_path>`.
+    pub fn resource_metadata_url(&self) -> String {
+        format!(
+            "{}/.well-known/oauth-protected-resource{}",
+            self.public_base_url, self.mcp_path
+        )
+    }
+}
+
+fn get_nonempty<F>(get: &F, key: &str) -> Option<String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    get(key)
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+}
+
+fn parse_loopback_ip(raw: &str) -> SplitFlowResult<IpAddr> {
+    let ip: IpAddr = raw
+        .parse()
+        .map_err(|_| SplitFlowError::NonLoopbackBindForbidden(raw.to_owned()))?;
+    if !ip.is_loopback() {
+        return Err(SplitFlowError::NonLoopbackBindForbidden(raw.to_owned()));
+    }
+    Ok(ip)
+}
+
+fn validate_mcp_path(path: &str) -> SplitFlowResult<()> {
+    if !path.starts_with('/') || path.len() <= 1 {
+        return Err(SplitFlowError::ContractViolation(format!(
+            "SPLITFLOW_MCP_PATH '{path}' must start with '/' and be longer than 1 character"
+        )));
+    }
+    if path.ends_with('/') {
+        return Err(SplitFlowError::ContractViolation(format!(
+            "SPLITFLOW_MCP_PATH '{path}' must not end with '/'"
+        )));
+    }
+    if path
+        .chars()
+        .any(|c| c.is_whitespace() || c == '?' || c == '#')
+    {
+        return Err(SplitFlowError::ContractViolation(format!(
+            "SPLITFLOW_MCP_PATH '{path}' must not contain whitespace, '?', or '#'"
+        )));
+    }
+    if path.starts_with("/.well-known") {
+        return Err(SplitFlowError::ContractViolation(format!(
+            "SPLITFLOW_MCP_PATH '{path}' must not start with '/.well-known'"
+        )));
+    }
+    Ok(())
+}
+
+fn expand_tilde_path<F>(raw: &str, field_name: &str, get: &F) -> SplitFlowResult<PathBuf>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if let Some(rest) = raw.strip_prefix("~/") {
+        let home = get_nonempty(get, "HOME").ok_or_else(|| {
+            SplitFlowError::ContractViolation(format!(
+                "{field_name} uses '~/' expansion ('{raw}') but HOME is unset or empty"
+            ))
+        })?;
+        Ok(PathBuf::from(home).join(rest))
+    } else if raw == "~" {
+        let home = get_nonempty(get, "HOME").ok_or_else(|| {
+            SplitFlowError::ContractViolation(format!(
+                "{field_name} uses '~' expansion but HOME is unset or empty"
+            ))
+        })?;
+        Ok(PathBuf::from(home))
+    } else {
+        Ok(PathBuf::from(raw))
+    }
+}
+
+fn format_bind_ip_for_url(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => format!("[{v6}]"),
+    }
+}
+
+fn parse_public_base_url(
+    raw: Option<&str>,
+    ingress_mode: IngressMode,
+    bind_ip: IpAddr,
+    port: u16,
+) -> SplitFlowResult<String> {
+    let value = match raw {
+        Some(v) => v.trim().trim_end_matches('/').to_owned(),
+        None if ingress_mode == IngressMode::Local => {
+            format!("http://{}:{port}", format_bind_ip_for_url(bind_ip))
+        }
+        None => {
+            return Err(SplitFlowError::ContractViolation(format!(
+                "SPLITFLOW_PUBLIC_BASE_URL is required when SPLITFLOW_INGRESS_MODE={ingress_mode:?}"
+            )));
+        }
+    };
+
+    let parsed = Url::parse(&value).map_err(|err| {
+        SplitFlowError::ContractViolation(format!(
+            "invalid SPLITFLOW_PUBLIC_BASE_URL '{value}': {err}"
+        ))
+    })?;
+
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(SplitFlowError::ContractViolation(format!(
+            "SPLITFLOW_PUBLIC_BASE_URL '{value}' must not contain query or fragment"
+        )));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(SplitFlowError::ContractViolation(format!(
+            "SPLITFLOW_PUBLIC_BASE_URL '{value}' must not contain user-info"
+        )));
+    }
+
+    match parsed.scheme() {
+        "https" => {}
+        "http" if ingress_mode == IngressMode::Local => {
+            let is_loopback_host = match parsed.host() {
+                Some(Host::Ipv4(ip)) => ip.is_loopback(),
+                Some(Host::Ipv6(ip)) => ip.is_loopback(),
+                Some(Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+                None => false,
+            };
+            if !is_loopback_host {
+                return Err(SplitFlowError::ContractViolation(format!(
+                    "SPLITFLOW_PUBLIC_BASE_URL '{value}' with http:// must target loopback in local mode"
+                )));
+            }
+        }
+        scheme => {
+            return Err(SplitFlowError::ContractViolation(format!(
+                "SPLITFLOW_PUBLIC_BASE_URL '{value}' has disallowed scheme '{scheme}' for ingress mode {ingress_mode:?}"
+            )));
+        }
+    }
+
+    if parsed.host().is_none() {
+        return Err(SplitFlowError::ContractViolation(format!(
+            "SPLITFLOW_PUBLIC_BASE_URL '{value}' must contain a host"
+        )));
+    }
+
+    Ok(value)
+}
+
+fn parse_u64_range(
+    raw: Option<&str>,
+    field_name: &str,
+    default_val: u64,
+    min: u64,
+    max: u64,
+) -> SplitFlowResult<u64> {
+    let Some(raw) = raw else {
+        return Ok(default_val);
+    };
+    let parsed: u64 = raw.parse().map_err(|_| {
+        SplitFlowError::ContractViolation(format!(
+            "{field_name} '{raw}' must be an integer in {min}..={max}"
+        ))
+    })?;
+    if !(min..=max).contains(&parsed) {
+        return Err(SplitFlowError::ContractViolation(format!(
+            "{field_name} {parsed} out of allowed range {min}..={max}"
+        )));
+    }
+    Ok(parsed)
+}
+
+fn parse_bool(raw: Option<&str>, field_name: &str, default_val: bool) -> SplitFlowResult<bool> {
+    let Some(raw) = raw else {
+        return Ok(default_val);
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        other => Err(SplitFlowError::ContractViolation(format!(
+            "{field_name} '{other}' must be 'true' or 'false'"
+        ))),
+    }
+}
+
+fn parse_coder_engine(raw: &str) -> SplitFlowResult<CoderEngineKind> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "agy" => Ok(CoderEngineKind::Agy),
+        "claude" => Ok(CoderEngineKind::Claude),
+        "codex" => Ok(CoderEngineKind::Codex),
+        "custom" => Ok(CoderEngineKind::Custom),
+        other => Err(SplitFlowError::ContractViolation(format!(
+            "unsupported SPLITFLOW_CODER_ENGINE '{other}'; expected one of: agy, claude, codex, custom"
+        ))),
+    }
+}

@@ -1,0 +1,1604 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, ORIGIN};
+use reqwest::{Client, Response};
+use serde_json::{json, Value};
+use splitflow_core::{
+    AppRuntimeKind, AuthGuardAdapter, CoderEngineAdapter, CoderEngineKind, CoderTaskSpec,
+    GuiPlaybookSpec, IntegrationProbeSpec, JobSnapshot, JobStatus, JobSupervisor,
+    LocalVerifierAdapter, NotificationHookAdapter, SplitFlowError, SplitFlowResult,
+    WorkspaceInspection, WorkspaceManagerAdapter, WorktreeContext,
+};
+use splitflowd::{
+    serve_gateway_with_shutdown, CoderEngineKey, DaemonConfig, GatewayAdapters, ShutdownHook,
+};
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+
+// ---------------------------------------------------------------------------
+// Deterministic In-Memory Mock Adapters
+// ---------------------------------------------------------------------------
+
+struct MockAuthGuard {
+    tokens: BTreeMap<String, String>,
+    hardcoded_resource_url: Option<String>,
+}
+
+impl MockAuthGuard {
+    fn default_users() -> Self {
+        let mut tokens = BTreeMap::new();
+        tokens.insert("tok-lzh".into(), "lzh840723".into());
+        tokens.insert("tok-alice".into(), "alice".into());
+        Self {
+            tokens,
+            hardcoded_resource_url: None,
+        }
+    }
+
+    fn with_hardcoded_resource(mut self, resource: impl Into<String>) -> Self {
+        self.hardcoded_resource_url = Some(resource.into());
+        self
+    }
+}
+
+#[async_trait]
+impl AuthGuardAdapter for MockAuthGuard {
+    async fn verify_bearer_token(&self, token: &str) -> SplitFlowResult<String> {
+        self.tokens
+            .get(token)
+            .cloned()
+            .ok_or_else(|| SplitFlowError::Unauthorized("invalid bearer token".into()))
+    }
+
+    fn oauth_protected_resource_metadata(&self, public_base_url: &str) -> Value {
+        let base = public_base_url.trim_end_matches('/');
+        let resource = self
+            .hardcoded_resource_url
+            .clone()
+            .unwrap_or_else(|| format!("{base}/mcp"));
+        json!({
+            "resource": resource,
+            "authorization_servers": [base],
+            "bearer_methods_supported": ["header"],
+            "scopes_supported": ["mcp:tools"]
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PrepareCall {
+    repo: String,
+    issue_number: u64,
+    branch: String,
+    install_deps: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InspectCall {
+    repo: String,
+    issue_number: Option<u64>,
+    log_relpath: Option<String>,
+    tail_lines: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CleanupCall {
+    repo: String,
+    issue_number: u64,
+    sync_main: bool,
+}
+
+#[derive(Default)]
+struct MockWorkspaceManager {
+    prepare_calls: Mutex<Vec<PrepareCall>>,
+    inspect_calls: Mutex<Vec<InspectCall>>,
+    cleanup_calls: Mutex<Vec<CleanupCall>>,
+}
+
+#[async_trait]
+impl WorkspaceManagerAdapter for MockWorkspaceManager {
+    async fn prepare(
+        &self,
+        repo_name: &str,
+        issue_number: u64,
+        branch_name: &str,
+        install_deps: bool,
+    ) -> SplitFlowResult<WorktreeContext> {
+        self.prepare_calls.lock().unwrap().push(PrepareCall {
+            repo: repo_name.to_owned(),
+            issue_number,
+            branch: branch_name.to_owned(),
+            install_deps,
+        });
+        Ok(WorktreeContext {
+            repo_name: repo_name.to_owned(),
+            issue_number,
+            branch_name: branch_name.to_owned(),
+            worktree_path: PathBuf::from(format!("/tmp/{repo_name}-wt-{issue_number}")),
+            base_commit: "07f5b07cb6d9ee5f77e0c2bacfb61613cdf1899d".into(),
+            head_commit: "07f5b07cb6d9ee5f77e0c2bacfb61613cdf1899d".into(),
+        })
+    }
+
+    async fn inspect(
+        &self,
+        repo_name: &str,
+        issue_number: Option<u64>,
+        log_relpath: Option<&str>,
+        tail_lines: usize,
+    ) -> SplitFlowResult<WorkspaceInspection> {
+        self.inspect_calls.lock().unwrap().push(InspectCall {
+            repo: repo_name.to_owned(),
+            issue_number,
+            log_relpath: log_relpath.map(ToOwned::to_owned),
+            tail_lines,
+        });
+        Ok(WorkspaceInspection {
+            repo_name: repo_name.to_owned(),
+            issue_number,
+            active_worktrees: vec![format!("/tmp/{repo_name}-wt-10")],
+            head_commit: Some("07f5b07cb6d9ee5f77e0c2bacfb61613cdf1899d".into()),
+            diff_stat: Some("0 files changed".into()),
+            log_tail: vec!["ok".into()],
+        })
+    }
+
+    async fn cleanup(
+        &self,
+        repo_name: &str,
+        issue_number: u64,
+        sync_main: bool,
+    ) -> SplitFlowResult<Value> {
+        self.cleanup_calls.lock().unwrap().push(CleanupCall {
+            repo: repo_name.to_owned(),
+            issue_number,
+            sync_main,
+        });
+        Ok(json!({
+            "cleaned": true,
+            "repo": repo_name,
+            "issue_number": issue_number,
+            "sync_main": sync_main
+        }))
+    }
+}
+
+struct MockVerifier {
+    name: &'static str,
+    next_job_ids: Mutex<Vec<String>>,
+    probe_calls: Mutex<Vec<IntegrationProbeSpec>>,
+    gui_calls: Mutex<Vec<GuiPlaybookSpec>>,
+}
+
+impl MockVerifier {
+    fn new(name: &'static str, job_ids: Vec<&str>) -> Self {
+        let mut ids: Vec<String> = job_ids.into_iter().map(ToOwned::to_owned).collect();
+        ids.reverse();
+        Self {
+            name,
+            next_job_ids: Mutex::new(ids),
+            probe_calls: Mutex::new(Vec::new()),
+            gui_calls: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn next_id(&self, fallback: &str) -> String {
+        self.next_job_ids
+            .lock()
+            .unwrap()
+            .pop()
+            .unwrap_or_else(|| fallback.to_owned())
+    }
+}
+
+#[async_trait]
+impl LocalVerifierAdapter for MockVerifier {
+    fn verifier_name(&self) -> &'static str {
+        self.name
+    }
+
+    async fn dispatch_probe(&self, spec: IntegrationProbeSpec) -> SplitFlowResult<String> {
+        self.probe_calls.lock().unwrap().push(spec);
+        Ok(self.next_id("probe-job-1"))
+    }
+
+    async fn dispatch_gui_playbook(&self, spec: GuiPlaybookSpec) -> SplitFlowResult<String> {
+        self.gui_calls.lock().unwrap().push(spec);
+        Ok(self.next_id("gui-job-1"))
+    }
+}
+
+struct MockCoderEngine {
+    kind: CoderEngineKind,
+    calls: Mutex<Vec<CoderTaskSpec>>,
+    next_job_ids: Mutex<Vec<String>>,
+}
+
+impl MockCoderEngine {
+    fn new(kind: CoderEngineKind, job_ids: Vec<&str>) -> Self {
+        let mut ids: Vec<String> = job_ids.into_iter().map(ToOwned::to_owned).collect();
+        ids.reverse();
+        Self {
+            kind,
+            calls: Mutex::new(Vec::new()),
+            next_job_ids: Mutex::new(ids),
+        }
+    }
+}
+
+#[async_trait]
+impl CoderEngineAdapter for MockCoderEngine {
+    fn engine_kind(&self) -> CoderEngineKind {
+        self.kind
+    }
+
+    async fn dispatch_coding(&self, spec: CoderTaskSpec) -> SplitFlowResult<String> {
+        self.calls.lock().unwrap().push(spec);
+        Ok(self
+            .next_job_ids
+            .lock()
+            .unwrap()
+            .pop()
+            .unwrap_or_else(|| "coder-job-1".into()))
+    }
+}
+
+struct MockJobSupervisor {
+    statuses: Mutex<BTreeMap<String, JobStatus>>,
+    poll_calls: Mutex<Vec<(String, usize)>>,
+    stop_calls: Mutex<Vec<(String, String)>>,
+}
+
+impl MockJobSupervisor {
+    fn new() -> Self {
+        Self {
+            statuses: Mutex::new(BTreeMap::new()),
+            poll_calls: Mutex::new(Vec::new()),
+            stop_calls: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn set_status(&self, job_id: &str, status: JobStatus) {
+        self.statuses
+            .lock()
+            .unwrap()
+            .insert(job_id.to_owned(), status);
+    }
+
+    fn snapshot(job_id: &str, status: JobStatus) -> JobSnapshot {
+        JobSnapshot {
+            job_id: job_id.to_owned(),
+            channel: "focused_coding".into(),
+            engine: "agy".into(),
+            status,
+            started_at: "2026-12-10T00:00:00Z".into(),
+            finished_at: None,
+            exit_code: None,
+            modified_files: vec![],
+            screenshot_paths: vec![],
+            uncaught_exceptions: vec![],
+            console_errors: vec![],
+            log_tail: vec!["line1".into()],
+            metadata: BTreeMap::new(),
+        }
+    }
+}
+
+#[async_trait]
+impl JobSupervisor for MockJobSupervisor {
+    async fn poll(&self, job_id: &str, tail_lines: usize) -> SplitFlowResult<JobSnapshot> {
+        self.poll_calls
+            .lock()
+            .unwrap()
+            .push((job_id.to_owned(), tail_lines));
+        let status = self
+            .statuses
+            .lock()
+            .unwrap()
+            .get(job_id)
+            .copied()
+            .ok_or_else(|| SplitFlowError::JobNotFound(job_id.to_owned()))?;
+        Ok(Self::snapshot(job_id, status))
+    }
+
+    async fn stop(&self, job_id: &str, reason: &str) -> SplitFlowResult<JobSnapshot> {
+        self.stop_calls
+            .lock()
+            .unwrap()
+            .push((job_id.to_owned(), reason.to_owned()));
+        let mut statuses = self.statuses.lock().unwrap();
+        if !statuses.contains_key(job_id) {
+            return Err(SplitFlowError::JobNotFound(job_id.to_owned()));
+        }
+        statuses.insert(job_id.to_owned(), JobStatus::Stopped);
+        Ok(Self::snapshot(job_id, JobStatus::Stopped))
+    }
+}
+
+struct MockNotificationHook;
+
+#[async_trait]
+impl NotificationHookAdapter for MockNotificationHook {
+    async fn notify_job_completed(&self, _snapshot: &JobSnapshot) -> SplitFlowResult<()> {
+        Ok(())
+    }
+}
+
+struct MockShutdownHook {
+    invocations: AtomicUsize,
+}
+
+impl MockShutdownHook {
+    fn new() -> Self {
+        Self {
+            invocations: AtomicUsize::new(0),
+        }
+    }
+
+    fn count(&self) -> usize {
+        self.invocations.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl ShutdownHook for MockShutdownHook {
+    async fn on_shutdown(&self) -> SplitFlowResult<()> {
+        self.invocations.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test Harness Helpers
+// ---------------------------------------------------------------------------
+
+fn full_env_map() -> BTreeMap<String, String> {
+    BTreeMap::from([
+        ("HOME".into(), "/Users/tester".into()),
+        ("SPLITFLOW_HOST".into(), "127.0.0.1".into()),
+        ("SPLITFLOW_PORT".into(), "8765".into()),
+        ("SPLITFLOW_MCP_PATH".into(), "/mcp".into()),
+        ("SPLITFLOW_STATE_DIR".into(), "~/.splitflow/jobs".into()),
+        ("SPLITFLOW_INGRESS_MODE".into(), "tailscale".into()),
+        (
+            "SPLITFLOW_PUBLIC_BASE_URL".into(),
+            "https://mac-mini.tail99.ts.net/".into(),
+        ),
+        ("SPLITFLOW_AUTH_PROVIDER".into(), "github_oauth".into()),
+        ("GITHUB_OAUTH_CLIENT_ID".into(), "gh-client-123".into()),
+        (
+            "GITHUB_OAUTH_CLIENT_SECRET".into(),
+            "super-secret-gh-oauth-value".into(),
+        ),
+        (
+            "SPLITFLOW_ALLOWED_GITHUB_USERS".into(),
+            "lzh840723, alice".into(),
+        ),
+        (
+            "SPLITFLOW_JWT_SIGNING_SECRET".into(),
+            "super-secret-jwt-signing-key".into(),
+        ),
+        (
+            "SPLITFLOW_REPO_ROOTS".into(),
+            "~/Projects, ~/Workspace".into(),
+        ),
+        (
+            "SPLITFLOW_WORKTREE_PREFIX".into(),
+            "../{repo}-wt-{issue}".into(),
+        ),
+        ("SPLITFLOW_WORKFLOW_CHECKER_BIN".into(), "".into()),
+        ("SPLITFLOW_DEFAULT_VERIFIER".into(), "cdp_probe".into()),
+        ("SPLITFLOW_PROBE_TIMEOUT_SECONDS".into(), "180".into()),
+        (
+            "SPLITFLOW_ENABLE_MACOS_GEMINI_BRIDGE".into(),
+            "false".into(),
+        ),
+        ("SPLITFLOW_MACOS_GEMINI_APP_NAME".into(), "Gemini".into()),
+        ("SPLITFLOW_CODER_ENGINE".into(), "agy".into()),
+        ("SPLITFLOW_AGY_BIN".into(), "/usr/local/bin/agy".into()),
+        ("SPLITFLOW_CODER_MAX_RUNTIME_SECONDS".into(), "900".into()),
+        ("SPLITFLOW_REQUIRE_FROZEN_SPEC".into(), "true".into()),
+        ("SPLITFLOW_NOTIFY_PROVIDER".into(), "none".into()),
+        ("SPLITFLOW_NOTIFY_WEBHOOK_URL".into(), "".into()),
+    ])
+}
+
+struct TestServer {
+    base_url: String,
+    mcp_path: String,
+    client: Client,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    server_task: tokio::task::JoinHandle<SplitFlowResult<()>>,
+    workspace: Arc<MockWorkspaceManager>,
+    probe_verifier: Arc<MockVerifier>,
+    gui_verifier: Arc<MockVerifier>,
+    agy_coder: Arc<MockCoderEngine>,
+    supervisor: Arc<MockJobSupervisor>,
+    shutdown_hook: Arc<MockShutdownHook>,
+}
+
+impl TestServer {
+    async fn spawn(config: DaemonConfig, auth_guard: Arc<dyn AuthGuardAdapter>) -> Self {
+        let workspace = Arc::new(MockWorkspaceManager::default());
+        let probe_verifier = Arc::new(MockVerifier::new(
+            "cdp_probe",
+            vec!["job-probe-1", "job-probe-2"],
+        ));
+        let gui_verifier = Arc::new(MockVerifier::new(
+            "macos_gemini_gui",
+            vec!["job-gui-1"],
+        ));
+        let agy_coder = Arc::new(MockCoderEngine::new(
+            CoderEngineKind::Agy,
+            vec!["job-running", "job-done"],
+        ));
+        let supervisor = Arc::new(MockJobSupervisor::new());
+        let shutdown_hook = Arc::new(MockShutdownHook::new());
+
+        let mut coder_engines: BTreeMap<CoderEngineKey, Arc<dyn CoderEngineAdapter>> =
+            BTreeMap::new();
+        coder_engines.insert(
+            CoderEngineKey(CoderEngineKind::Agy),
+            Arc::clone(&agy_coder) as Arc<dyn CoderEngineAdapter>,
+        );
+
+        let adapters = GatewayAdapters {
+            auth_guard,
+            workspace_manager: Arc::clone(&workspace) as Arc<dyn WorkspaceManagerAdapter>,
+            probe_verifier: Arc::clone(&probe_verifier) as Arc<dyn LocalVerifierAdapter>,
+            gui_verifier: Arc::clone(&gui_verifier) as Arc<dyn LocalVerifierAdapter>,
+            coder_engines,
+            job_supervisor: Arc::clone(&supervisor) as Arc<dyn JobSupervisor>,
+            notification_hook: Arc::new(MockNotificationHook),
+            shutdown_hook: Some(Arc::clone(&shutdown_hook) as Arc<dyn ShutdownHook>),
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mcp_path = config.mcp_path.clone();
+        let (tx, rx) = oneshot::channel::<()>();
+
+        let server_task = tokio::spawn(async move {
+            serve_gateway_with_shutdown(listener, config, adapters, async move {
+                let _ = rx.await;
+            })
+            .await
+        });
+
+        Self {
+            base_url: format!("http://{addr}"),
+            mcp_path,
+            client: Client::new(),
+            shutdown_tx: Some(tx),
+            server_task,
+            workspace,
+            probe_verifier,
+            gui_verifier,
+            agy_coder,
+            supervisor,
+            shutdown_hook,
+        }
+    }
+
+    fn mcp_url(&self) -> String {
+        format!("{}{}", self.base_url, self.mcp_path)
+    }
+
+    async fn mcp_initialize(&self, token: &str) -> (String, Value) {
+        let init_body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "splitflow-test", "version": "0.1.0" }
+            }
+        });
+        let resp = self
+            .client
+            .post(self.mcp_url())
+            .header(AUTHORIZATION, format!("Bearer {token}"))
+            .header(CONTENT_TYPE, "application/json")
+            .header(ACCEPT, "application/json, text/event-stream")
+            .json(&init_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "initialize should succeed");
+        let session_id = resp
+            .headers()
+            .get("mcp-session-id")
+            .expect("initialize must return Mcp-Session-Id header")
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let init_json = parse_mcp_response_body(resp).await;
+
+        let notif_body = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        });
+        let notif_resp = self
+            .client
+            .post(self.mcp_url())
+            .header(AUTHORIZATION, format!("Bearer {token}"))
+            .header("mcp-session-id", &session_id)
+            .header(CONTENT_TYPE, "application/json")
+            .header(ACCEPT, "application/json, text/event-stream")
+            .json(&notif_body)
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            notif_resp.status().is_success(),
+            "notifications/initialized returned {}",
+            notif_resp.status()
+        );
+        (session_id, init_json)
+    }
+
+    async fn mcp_rpc(&self, token: &str, session_id: &str, body: Value) -> (u16, Value) {
+        let resp = self
+            .client
+            .post(self.mcp_url())
+            .header(AUTHORIZATION, format!("Bearer {token}"))
+            .header("mcp-session-id", session_id)
+            .header(CONTENT_TYPE, "application/json")
+            .header(ACCEPT, "application/json, text/event-stream")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        let status = resp.status().as_u16();
+        let parsed = parse_mcp_response_body(resp).await;
+        (status, parsed)
+    }
+
+    async fn shutdown(mut self) -> SplitFlowResult<()> {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        tokio::time::timeout(Duration::from_secs(2), self.server_task)
+            .await
+            .expect("server must exit cleanly within timeout")
+            .expect("server task panicked")
+    }
+}
+
+async fn parse_mcp_response_body(resp: Response) -> Value {
+    let ct = resp
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_owned();
+    let text = resp.text().await.unwrap();
+    if ct.contains("text/event-stream") {
+        // Extract the last `data: { ... }` JSON-RPC payload from the SSE stream.
+        let mut last_json = None;
+        for line in text.lines() {
+            if let Some(data) = line.strip_prefix("data:") {
+                let trimmed = data.trim();
+                if !trimmed.is_empty() {
+                    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                        last_json = Some(val);
+                    }
+                }
+            }
+        }
+        last_json.unwrap_or_else(|| panic!("no JSON-RPC data found in SSE body: {text}"))
+    } else {
+        serde_json::from_str(&text)
+            .unwrap_or_else(|e| panic!("failed to parse JSON body ({e}): {text}"))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TC-01: Full .env.example Parsing, Tilde Expansion & Secret Redaction
+// ---------------------------------------------------------------------------
+#[test]
+fn tc_01_config_parses_env_example_and_redacts_secrets() {
+    let env = full_env_map();
+    let cfg = DaemonConfig::from_lookup(|k| env.get(k).cloned()).unwrap();
+
+    assert_eq!(cfg.bind_ip, IpAddr::V4(Ipv4Addr::LOCALHOST));
+    assert_eq!(cfg.port, 8765);
+    assert_eq!(cfg.mcp_path, "/mcp");
+    assert_eq!(cfg.state_dir, PathBuf::from("/Users/tester/.splitflow/jobs"));
+    assert_eq!(cfg.public_base_url, "https://mac-mini.tail99.ts.net");
+    assert_eq!(
+        cfg.repo_roots,
+        vec![
+            PathBuf::from("/Users/tester/Projects"),
+            PathBuf::from("/Users/tester/Workspace"),
+        ]
+    );
+    assert_eq!(cfg.github_oauth_client_id.as_deref(), Some("gh-client-123"));
+    assert_eq!(cfg.allowed_github_users, vec!["lzh840723", "alice"]);
+    assert_eq!(
+        cfg.github_oauth_client_secret.as_ref().unwrap().expose(),
+        "super-secret-gh-oauth-value"
+    );
+    assert_eq!(
+        cfg.jwt_signing_secret.as_ref().unwrap().expose(),
+        "super-secret-jwt-signing-key"
+    );
+
+    let debug_str = format!("{cfg:?}");
+    assert!(debug_str.contains("[REDACTED]"));
+    assert!(!debug_str.contains("super-secret-gh-oauth-value"));
+    assert!(!debug_str.contains("super-secret-jwt-signing-key"));
+
+    // IPv6 loopback `::1` is also allowed.
+    let mut ipv6_env = env;
+    ipv6_env.insert("SPLITFLOW_HOST".into(), "::1".into());
+    let cfg_v6 = DaemonConfig::from_lookup(|k| ipv6_env.get(k).cloned()).unwrap();
+    assert_eq!(cfg_v6.bind_ip, IpAddr::V6(Ipv6Addr::LOCALHOST));
+}
+
+// ---------------------------------------------------------------------------
+// TC-02: Fail-Closed Security Guardrails on Config Load
+// ---------------------------------------------------------------------------
+#[test]
+fn tc_02_config_rejects_non_loopback_and_unsafe_public_settings() {
+    // (a) Non-loopback IPs and hostnames -> NonLoopbackBindForbidden
+    for bad_host in ["0.0.0.0", "::", "192.168.1.5", "localhost"] {
+        let mut env = full_env_map();
+        env.insert("SPLITFLOW_HOST".into(), bad_host.into());
+        let err = DaemonConfig::from_lookup(|k| env.get(k).cloned()).unwrap_err();
+        assert!(
+            matches!(err, SplitFlowError::NonLoopbackBindForbidden(_)),
+            "expected NonLoopbackBindForbidden for host='{bad_host}', got {err:?}"
+        );
+    }
+
+    // (b1) Non-local ingress with http:// public_base_url -> ContractViolation
+    {
+        let mut env = full_env_map();
+        env.insert("SPLITFLOW_INGRESS_MODE".into(), "tailscale".into());
+        env.insert(
+            "SPLITFLOW_PUBLIC_BASE_URL".into(),
+            "http://mac-mini.tail99.ts.net".into(),
+        );
+        let err = DaemonConfig::from_lookup(|k| env.get(k).cloned()).unwrap_err();
+        assert!(matches!(err, SplitFlowError::ContractViolation(_)));
+    }
+
+    // (b2) Non-local ingress with local_bearer_dev_only -> ContractViolation
+    {
+        let mut env = full_env_map();
+        env.insert("SPLITFLOW_INGRESS_MODE".into(), "tailscale".into());
+        env.insert(
+            "SPLITFLOW_AUTH_PROVIDER".into(),
+            "local_bearer_dev_only".into(),
+        );
+        let err = DaemonConfig::from_lookup(|k| env.get(k).cloned()).unwrap_err();
+        assert!(matches!(err, SplitFlowError::ContractViolation(_)));
+    }
+
+    // (c) Non-local ingress with require_frozen_spec=false -> ContractViolation
+    {
+        let mut env = full_env_map();
+        env.insert("SPLITFLOW_INGRESS_MODE".into(), "tailscale".into());
+        env.insert("SPLITFLOW_REQUIRE_FROZEN_SPEC".into(), "false".into());
+        let err = DaemonConfig::from_lookup(|k| env.get(k).cloned()).unwrap_err();
+        assert!(matches!(err, SplitFlowError::ContractViolation(_)));
+    }
+
+    // (d) Invalid SPLITFLOW_MCP_PATH -> ContractViolation
+    for bad_path in ["/", "mcp", "/.well-known/x", "/mcp/"] {
+        let mut env = full_env_map();
+        env.insert("SPLITFLOW_MCP_PATH".into(), bad_path.into());
+        let err = DaemonConfig::from_lookup(|k| env.get(k).cloned()).unwrap_err();
+        assert!(
+            matches!(err, SplitFlowError::ContractViolation(_)),
+            "expected ContractViolation for mcp_path='{bad_path}', got {err:?}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TC-03: RFC 9728 Protected Resource Metadata Endpoints (Default /mcp)
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn tc_03_rfc9728_metadata_endpoints_default_mcp_path() {
+    let env = full_env_map();
+    let cfg = DaemonConfig::from_lookup(|k| env.get(k).cloned()).unwrap();
+    let server = TestServer::spawn(cfg, Arc::new(MockAuthGuard::default_users())).await;
+
+    for path in [
+        "/.well-known/oauth-protected-resource",
+        "/.well-known/oauth-protected-resource/mcp",
+    ] {
+        let resp = server
+            .client
+            .get(format!("{}{}", server.base_url, path))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let ct = resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert!(ct.contains("application/json"), "unexpected content-type: {ct}");
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(
+            body,
+            json!({
+                "resource": "https://mac-mini.tail99.ts.net/mcp",
+                "authorization_servers": ["https://mac-mini.tail99.ts.net"],
+                "bearer_methods_supported": ["header"],
+                "scopes_supported": ["mcp:tools"]
+            })
+        );
+    }
+
+    server.shutdown().await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// TC-04: 401 Unauthorized + WWW-Authenticate Challenge & Zero Token Echo
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn tc_04_unauthenticated_and_invalid_bearer_rejected_with_401() {
+    let env = full_env_map();
+    let cfg = DaemonConfig::from_lookup(|k| env.get(k).cloned()).unwrap();
+    let server = TestServer::spawn(cfg, Arc::new(MockAuthGuard::default_users())).await;
+
+    let expected_challenge =
+        "Bearer resource_metadata=\"https://mac-mini.tail99.ts.net/.well-known/oauth-protected-resource/mcp\"";
+
+    let auth_cases: [Option<&str>; 4] = [
+        None,
+        Some("Basic abc"),
+        Some("Bearer "),
+        Some("Bearer bad-secret-token"),
+    ];
+
+    for method in ["POST", "GET", "DELETE"] {
+        for auth_header in auth_cases {
+            let mut req = match method {
+                "POST" => server
+                    .client
+                    .post(server.mcp_url())
+                    .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})),
+                "GET" => server.client.get(server.mcp_url()),
+                "DELETE" => server.client.delete(server.mcp_url()),
+                _ => unreachable!(),
+            };
+            if let Some(h) = auth_header {
+                req = req.header(AUTHORIZATION, h);
+            }
+            let resp = req.send().await.unwrap();
+            assert_eq!(
+                resp.status(),
+                401,
+                "method={method} auth={auth_header:?} should be 401"
+            );
+            let www_auth = resp
+                .headers()
+                .get("www-authenticate")
+                .expect("401 must include WWW-Authenticate")
+                .to_str()
+                .unwrap()
+                .to_owned();
+            assert_eq!(www_auth, expected_challenge);
+            for (_, v) in resp.headers() {
+                assert!(
+                    !v.to_str().unwrap_or("").contains("bad-secret-token"),
+                    "header must never echo invalid token"
+                );
+            }
+            let body = resp.text().await.unwrap();
+            assert!(
+                !body.contains("bad-secret-token"),
+                "body must never echo invalid token"
+            );
+        }
+    }
+
+    assert!(server.workspace.prepare_calls.lock().unwrap().is_empty());
+    server.shutdown().await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// TC-05: Origin Anti-Rebinding & Mcp-Session-Id Principal Binding (403)
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn tc_05_origin_rebinding_and_session_hijack_rejected_with_403() {
+    let env = full_env_map();
+    let cfg = DaemonConfig::from_lookup(|k| env.get(k).cloned()).unwrap();
+    let server = TestServer::spawn(cfg, Arc::new(MockAuthGuard::default_users())).await;
+
+    // (a) Evil and null Origins rejected with 403 even with valid Bearer token
+    for bad_origin in ["https://evil.example", "null"] {
+        let resp = server
+            .client
+            .post(server.mcp_url())
+            .header(AUTHORIZATION, "Bearer tok-lzh")
+            .header(ORIGIN, bad_origin)
+            .header(CONTENT_TYPE, "application/json")
+            .header(ACCEPT, "application/json, text/event-stream")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": { "name": "evil", "version": "1.0" }
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            403,
+            "Origin '{bad_origin}' must be rejected with 403"
+        );
+    }
+
+    // (b) Session initialized by lzh840723 cannot be reused by alice
+    let (session_id, _init) = server.mcp_initialize("tok-lzh").await;
+    let hijack_resp = server
+        .client
+        .post(server.mcp_url())
+        .header(AUTHORIZATION, "Bearer tok-alice")
+        .header("mcp-session-id", &session_id)
+        .header(CONTENT_TYPE, "application/json")
+        .header(ACCEPT, "application/json, text/event-stream")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        hijack_resp.status(),
+        403,
+        "cross-principal Mcp-Session-Id reuse must return 403"
+    );
+
+    server.shutdown().await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// TC-06: MCP tools/list Exact Parity Against Frozen contracts/mcp-tools.schema.json
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn tc_06_tools_list_matches_frozen_contract_schema_1_to_1() {
+    let schema_path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../contracts/mcp-tools.schema.json");
+    let contract_raw = std::fs::read_to_string(&schema_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", schema_path.display()));
+    let contract_json: Value = serde_json::from_str(&contract_raw).unwrap();
+    let expected_tools = contract_json["tools"].as_array().unwrap();
+    assert_eq!(expected_tools.len(), 8);
+
+    let env = full_env_map();
+    let cfg = DaemonConfig::from_lookup(|k| env.get(k).cloned()).unwrap();
+    let server = TestServer::spawn(cfg, Arc::new(MockAuthGuard::default_users())).await;
+
+    let (session_id, _) = server.mcp_initialize("tok-lzh").await;
+    let (status, resp) = server
+        .mcp_rpc(
+            "tok-lzh",
+            &session_id,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/list",
+                "params": {}
+            }),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let actual_tools = resp["result"]["tools"]
+        .as_array()
+        .expect("tools/list must return result.tools array");
+    assert_eq!(actual_tools.len(), 8);
+
+    let expected_names: BTreeSet<&str> = expected_tools
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    let actual_names: BTreeSet<&str> = actual_tools
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(actual_names, expected_names);
+
+    let actual_by_name: BTreeMap<&str, &Value> = actual_tools
+        .iter()
+        .map(|t| (t["name"].as_str().unwrap(), t))
+        .collect();
+
+    for expected in expected_tools {
+        let name = expected["name"].as_str().unwrap();
+        let actual = actual_by_name[name];
+
+        let exp_req: BTreeSet<&str> = expected["inputSchema"]["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        let act_req: BTreeSet<&str> = actual["inputSchema"]["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(act_req, exp_req, "required mismatch for tool '{name}'");
+
+        let exp_props: BTreeSet<&str> = expected["inputSchema"]["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let act_props: BTreeSet<&str> = actual["inputSchema"]["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(act_props, exp_props, "properties mismatch for tool '{name}'");
+    }
+
+    // Explicitly verify dispatch_coder_job.properties.engine.enum == ["agy", "claude", "codex"]
+    let actual_engine_enum =
+        &actual_by_name["dispatch_coder_job"]["inputSchema"]["properties"]["engine"]["enum"];
+    assert_eq!(actual_engine_enum, &json!(["agy", "claude", "codex"]));
+
+    server.shutdown().await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// TC-07: Channel 1 Tools (workspace_prepare, workspace_inspect, workspace_cleanup)
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn tc_07_channel1_workspace_tools_and_cache_lifecycle() {
+    let env = full_env_map();
+    let cfg = DaemonConfig::from_lookup(|k| env.get(k).cloned()).unwrap();
+    let server = TestServer::spawn(cfg, Arc::new(MockAuthGuard::default_users())).await;
+    let (session_id, _) = server.mcp_initialize("tok-lzh").await;
+
+    // 1. workspace_prepare (omitting install_deps -> default true)
+    let (status, resp) = server
+        .mcp_rpc(
+            "tok-lzh",
+            &session_id,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "workspace_prepare",
+                    "arguments": {
+                        "repo": "SplitFlow",
+                        "issue_number": 10,
+                        "branch": "feat/10"
+                    }
+                }
+            }),
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_ne!(resp["result"]["isError"], json!(true));
+
+    // 2. workspace_inspect (omitting tail_lines -> default 50)
+    let (status, resp) = server
+        .mcp_rpc(
+            "tok-lzh",
+            &session_id,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": "workspace_inspect",
+                    "arguments": {
+                        "repo": "SplitFlow",
+                        "issue_number": 10
+                    }
+                }
+            }),
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_ne!(resp["result"]["isError"], json!(true));
+
+    // 3. workspace_cleanup (omitting sync_main -> default true)
+    let (status, resp) = server
+        .mcp_rpc(
+            "tok-lzh",
+            &session_id,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": {
+                    "name": "workspace_cleanup",
+                    "arguments": {
+                        "repo": "SplitFlow",
+                        "issue_number": 10
+                    }
+                }
+            }),
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_ne!(resp["result"]["isError"], json!(true));
+
+    assert_eq!(
+        *server.workspace.prepare_calls.lock().unwrap(),
+        vec![PrepareCall {
+            repo: "SplitFlow".into(),
+            issue_number: 10,
+            branch: "feat/10".into(),
+            install_deps: true,
+        }]
+    );
+    assert_eq!(
+        *server.workspace.inspect_calls.lock().unwrap(),
+        vec![InspectCall {
+            repo: "SplitFlow".into(),
+            issue_number: Some(10),
+            log_relpath: None,
+            tail_lines: 50,
+        }]
+    );
+    assert_eq!(
+        *server.workspace.cleanup_calls.lock().unwrap(),
+        vec![CleanupCall {
+            repo: "SplitFlow".into(),
+            issue_number: 10,
+            sync_main: true,
+        }]
+    );
+
+    // After cleanup, cached worktree is evicted -> run_integration_probe must fail closed (isError: true).
+    let (status, resp) = server
+        .mcp_rpc(
+            "tok-lzh",
+            &session_id,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 13,
+                "method": "tools/call",
+                "params": {
+                    "name": "run_integration_probe",
+                    "arguments": {
+                        "repo": "SplitFlow",
+                        "issue_number": 10,
+                        "runtime_kind": "electron"
+                    }
+                }
+            }),
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(resp["result"]["isError"], json!(true));
+
+    server.shutdown().await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// TC-08: Channel 2 Tools (Track A probe_verifier & Track B gui_verifier)
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn tc_08_channel2_verifiers_and_bridge_guardrail() {
+    // Part 1: enable_macos_gemini_bridge = false
+    let env = full_env_map();
+    let cfg = DaemonConfig::from_lookup(|k| env.get(k).cloned()).unwrap();
+    let server = TestServer::spawn(cfg, Arc::new(MockAuthGuard::default_users())).await;
+    let (session_id, _) = server.mcp_initialize("tok-lzh").await;
+
+    // (a) Before workspace_prepare -> isError: true
+    let (_, resp) = server
+        .mcp_rpc(
+            "tok-lzh",
+            &session_id,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 20,
+                "method": "tools/call",
+                "params": {
+                    "name": "run_integration_probe",
+                    "arguments": {
+                        "repo": "SplitFlow",
+                        "issue_number": 10,
+                        "runtime_kind": "electron"
+                    }
+                }
+            }),
+        )
+        .await;
+    assert_eq!(resp["result"]["isError"], json!(true));
+    assert!(server.probe_verifier.probe_calls.lock().unwrap().is_empty());
+
+    // Prepare worktree
+    let (_, prep) = server
+        .mcp_rpc(
+            "tok-lzh",
+            &session_id,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 21,
+                "method": "tools/call",
+                "params": {
+                    "name": "workspace_prepare",
+                    "arguments": {
+                        "repo": "SplitFlow",
+                        "issue_number": 10,
+                        "branch": "feat/10"
+                    }
+                }
+            }),
+        )
+        .await;
+    assert_ne!(prep["result"]["isError"], json!(true));
+
+    // (b) After workspace_prepare -> dispatches to probe_verifier
+    let (_, probe_resp) = server
+        .mcp_rpc(
+            "tok-lzh",
+            &session_id,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 22,
+                "method": "tools/call",
+                "params": {
+                    "name": "run_integration_probe",
+                    "arguments": {
+                        "repo": "SplitFlow",
+                        "issue_number": 10,
+                        "runtime_kind": "electron",
+                        "routes_or_scenarios": ["/home"]
+                    }
+                }
+            }),
+        )
+        .await;
+    assert_ne!(probe_resp["result"]["isError"], json!(true));
+    let probe_calls = server.probe_verifier.probe_calls.lock().unwrap();
+    assert_eq!(probe_calls.len(), 1);
+    assert_eq!(probe_calls[0].runtime_kind, AppRuntimeKind::Electron);
+    assert!(probe_calls[0].capture_screenshots);
+    drop(probe_calls);
+    assert!(server.gui_verifier.gui_calls.lock().unwrap().is_empty());
+
+    // (c1) dispatch_local_gemini_gui with bridge disabled -> isError: true
+    let (_, gui_disabled) = server
+        .mcp_rpc(
+            "tok-lzh",
+            &session_id,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 23,
+                "method": "tools/call",
+                "params": {
+                    "name": "dispatch_local_gemini_gui",
+                    "arguments": {
+                        "repo": "SplitFlow",
+                        "issue_number": 10,
+                        "test_playbook": "Verify login button"
+                    }
+                }
+            }),
+        )
+        .await;
+    assert_eq!(gui_disabled["result"]["isError"], json!(true));
+    assert!(server.gui_verifier.gui_calls.lock().unwrap().is_empty());
+    server.shutdown().await.unwrap();
+
+    // (c2) dispatch_local_gemini_gui with bridge enabled -> dispatches to gui_verifier
+    let mut env_gui = full_env_map();
+    env_gui.insert("SPLITFLOW_ENABLE_MACOS_GEMINI_BRIDGE".into(), "true".into());
+    let cfg_gui = DaemonConfig::from_lookup(|k| env_gui.get(k).cloned()).unwrap();
+    let server_gui = TestServer::spawn(cfg_gui, Arc::new(MockAuthGuard::default_users())).await;
+    let (session_id2, _) = server_gui.mcp_initialize("tok-lzh").await;
+
+    let _ = server_gui
+        .mcp_rpc(
+            "tok-lzh",
+            &session_id2,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 24,
+                "method": "tools/call",
+                "params": {
+                    "name": "workspace_prepare",
+                    "arguments": {
+                        "repo": "SplitFlow",
+                        "issue_number": 10,
+                        "branch": "feat/10"
+                    }
+                }
+            }),
+        )
+        .await;
+
+    let (_, gui_ok) = server_gui
+        .mcp_rpc(
+            "tok-lzh",
+            &session_id2,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 25,
+                "method": "tools/call",
+                "params": {
+                    "name": "dispatch_local_gemini_gui",
+                    "arguments": {
+                        "repo": "SplitFlow",
+                        "issue_number": 10,
+                        "test_playbook": "Verify login button"
+                    }
+                }
+            }),
+        )
+        .await;
+    assert_ne!(gui_ok["result"]["isError"], json!(true));
+    assert_eq!(server_gui.gui_verifier.gui_calls.lock().unwrap().len(), 1);
+    assert!(server_gui.probe_verifier.probe_calls.lock().unwrap().is_empty());
+    server_gui.shutdown().await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// TC-09: Channel 3 + CoderTaskSpec::validate_contract() (-32602) & Job Control
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn tc_09_channel3_contract_validation_and_job_control() {
+    let env = full_env_map();
+    let cfg = DaemonConfig::from_lookup(|k| env.get(k).cloned()).unwrap();
+    let server = TestServer::spawn(cfg, Arc::new(MockAuthGuard::default_users())).await;
+    let (session_id, _) = server.mcp_initialize("tok-lzh").await;
+
+    // (a) Invalid parameters and frozen spec violations -> JSON-RPC -32602 & 0 calls
+    let bad_calls = vec![
+        json!({
+            "name": "dispatch_coder_job",
+            "arguments": {
+                "repo": "SplitFlow",
+                "issue_number": 10,
+                "spec_path": "docs/design/issue-10/design.md",
+                "allowed_paths": ["../outside"],
+                "instruction": "fix"
+            }
+        }),
+        json!({
+            "name": "dispatch_coder_job",
+            "arguments": {
+                "repo": "SplitFlow",
+                "issue_number": 10,
+                "spec_path": "docs/design/issue-10/design.md",
+                "allowed_paths": ["docs/design/issue-10"],
+                "instruction": "fix"
+            }
+        }),
+        json!({
+            "name": "dispatch_coder_job",
+            "arguments": {
+                "repo": "SplitFlow",
+                "issue_number": 10,
+                "spec_path": "docs/design/issue-10/design.md",
+                "allowed_paths": [],
+                "instruction": "fix"
+            }
+        }),
+        json!({
+            "name": "dispatch_coder_job",
+            "arguments": {
+                "repo": "SplitFlow",
+                "issue_number": 0,
+                "spec_path": "docs/design/issue-10/design.md",
+                "allowed_paths": ["crates/splitflowd"],
+                "instruction": "fix"
+            }
+        }),
+        json!({
+            "name": "poll_job",
+            "arguments": {
+                "job_id": "job-running",
+                "tail_lines": 201
+            }
+        }),
+    ];
+
+    for (idx, params) in bad_calls.into_iter().enumerate() {
+        let (_, resp) = server
+            .mcp_rpc(
+                "tok-lzh",
+                &session_id,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 30 + idx,
+                    "method": "tools/call",
+                    "params": params
+                }),
+            )
+            .await;
+        assert_eq!(
+            resp["error"]["code"],
+            json!(-32602),
+            "bad call #{idx} must return JSON-RPC -32602, got {resp}"
+        );
+    }
+    assert!(server.agy_coder.calls.lock().unwrap().is_empty());
+
+    // (b) Valid dispatch after workspace_prepare, then poll_job and stop_job with defaults
+    let _ = server
+        .mcp_rpc(
+            "tok-lzh",
+            &session_id,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 40,
+                "method": "tools/call",
+                "params": {
+                    "name": "workspace_prepare",
+                    "arguments": {
+                        "repo": "SplitFlow",
+                        "issue_number": 9,
+                        "branch": "codex/9-splitflow-auth"
+                    }
+                }
+            }),
+        )
+        .await;
+
+    server.supervisor.set_status("job-running", JobStatus::Running);
+
+    let (_, dispatch_resp) = server
+        .mcp_rpc(
+            "tok-lzh",
+            &session_id,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 41,
+                "method": "tools/call",
+                "params": {
+                    "name": "dispatch_coder_job",
+                    "arguments": {
+                        "repo": "SplitFlow",
+                        "issue_number": 9,
+                        "spec_path": "docs/design/issue-9/design.md",
+                        "allowed_paths": ["crates/splitflow-auth"],
+                        "instruction": "Implement DD-1"
+                    }
+                }
+            }),
+        )
+        .await;
+    assert_ne!(dispatch_resp["result"]["isError"], json!(true));
+    {
+        let calls = server.agy_coder.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].engine, CoderEngineKind::Agy);
+    }
+
+    let (_, poll_resp) = server
+        .mcp_rpc(
+            "tok-lzh",
+            &session_id,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 42,
+                "method": "tools/call",
+                "params": {
+                    "name": "poll_job",
+                    "arguments": { "job_id": "job-running" }
+                }
+            }),
+        )
+        .await;
+    assert_ne!(poll_resp["result"]["isError"], json!(true));
+    assert_eq!(
+        *server.supervisor.poll_calls.lock().unwrap(),
+        vec![("job-running".into(), 40)]
+    );
+
+    let (_, stop_resp) = server
+        .mcp_rpc(
+            "tok-lzh",
+            &session_id,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 43,
+                "method": "tools/call",
+                "params": {
+                    "name": "stop_job",
+                    "arguments": { "job_id": "job-running" }
+                }
+            }),
+        )
+        .await;
+    assert_ne!(stop_resp["result"]["isError"], json!(true));
+    assert_eq!(
+        *server.supervisor.stop_calls.lock().unwrap(),
+        vec![("job-running".into(), "user_requested".into())]
+    );
+
+    server.shutdown().await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// TC-10: Graceful Shutdown & Active Job Reclamation
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn tc_10_graceful_shutdown_reclaims_only_running_jobs_and_runs_hook() {
+    let env = full_env_map();
+    let cfg = DaemonConfig::from_lookup(|k| env.get(k).cloned()).unwrap();
+    let server = TestServer::spawn(cfg, Arc::new(MockAuthGuard::default_users())).await;
+    let (session_id, _) = server.mcp_initialize("tok-lzh").await;
+
+    let _ = server
+        .mcp_rpc(
+            "tok-lzh",
+            &session_id,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 50,
+                "method": "tools/call",
+                "params": {
+                    "name": "workspace_prepare",
+                    "arguments": {
+                        "repo": "SplitFlow",
+                        "issue_number": 10,
+                        "branch": "codex/10-splitflowd-gateway"
+                    }
+                }
+            }),
+        )
+        .await;
+
+    server.supervisor.set_status("job-running", JobStatus::Running);
+    server.supervisor.set_status("job-done", JobStatus::Succeeded);
+
+    // Dispatch job-running and job-done (MockCoderEngine yields "job-running", then "job-done").
+    for id in [51, 52] {
+        let (_, r) = server
+            .mcp_rpc(
+                "tok-lzh",
+                &session_id,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "dispatch_coder_job",
+                        "arguments": {
+                            "repo": "SplitFlow",
+                            "issue_number": 10,
+                            "spec_path": "docs/design/issue-10/design.md",
+                            "allowed_paths": ["crates/splitflowd"],
+                            "instruction": "Run unit"
+                        }
+                    }
+                }),
+            )
+            .await;
+        assert_ne!(r["result"]["isError"], json!(true));
+    }
+
+    // Poll job-done -> Succeeded -> evicted from active_jobs.
+    let (_, poll_done) = server
+        .mcp_rpc(
+            "tok-lzh",
+            &session_id,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 53,
+                "method": "tools/call",
+                "params": {
+                    "name": "poll_job",
+                    "arguments": { "job_id": "job-done" }
+                }
+            }),
+        )
+        .await;
+    assert_ne!(poll_done["result"]["isError"], json!(true));
+
+    let supervisor = Arc::clone(&server.supervisor);
+    let shutdown_hook = Arc::clone(&server.shutdown_hook);
+
+    let start = std::time::Instant::now();
+    server.shutdown().await.unwrap();
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "shutdown took {:?}, expected < 1s",
+        start.elapsed()
+    );
+
+    assert_eq!(
+        *supervisor.stop_calls.lock().unwrap(),
+        vec![("job-running".into(), "daemon_shutdown".into())]
+    );
+    assert_eq!(shutdown_hook.count(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// TC-11: Custom SPLITFLOW_MCP_PATH RFC 9728 Canonical Resource & Wire Parity
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn tc_11_custom_mcp_path_canonicalizes_rfc9728_resource_and_challenge() {
+    let mut env = full_env_map();
+    env.insert("SPLITFLOW_MCP_PATH".into(), "/v1/mcp".into());
+    let cfg = DaemonConfig::from_lookup(|k| env.get(k).cloned()).unwrap();
+
+    // MockAuthGuard intentionally returns hardcoded ".../mcp" to prove gateway canonicalization.
+    let auth_guard = Arc::new(
+        MockAuthGuard::default_users()
+            .with_hardcoded_resource("https://mac-mini.tail99.ts.net/mcp"),
+    );
+    let server = TestServer::spawn(cfg, auth_guard).await;
+
+    // 1. Both active discovery endpoints overwrite "resource" to ".../v1/mcp".
+    for path in [
+        "/.well-known/oauth-protected-resource",
+        "/.well-known/oauth-protected-resource/v1/mcp",
+    ] {
+        let resp = server
+            .client
+            .get(format!("{}{}", server.base_url, path))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["resource"], json!("https://mac-mini.tail99.ts.net/v1/mcp"));
+    }
+
+    // 2. Old default discovery path returns 404 Not Found.
+    let old_resp = server
+        .client
+        .get(format!(
+            "{}/.well-known/oauth-protected-resource/mcp",
+            server.base_url
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(old_resp.status(), 404);
+
+    // 3. Unauthenticated POST /v1/mcp returns 401 pointing to /v1/mcp metadata URL.
+    let unauth = server
+        .client
+        .post(format!("{}/v1/mcp", server.base_url))
+        .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), 401);
+    assert_eq!(
+        unauth
+            .headers()
+            .get("www-authenticate")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "Bearer resource_metadata=\"https://mac-mini.tail99.ts.net/.well-known/oauth-protected-resource/v1/mcp\""
+    );
+
+    // 4. Authenticated POST /v1/mcp initialize succeeds.
+    let (session_id, init_json) = server.mcp_initialize("tok-lzh").await;
+    assert!(!session_id.is_empty());
+    assert!(init_json["result"]["serverInfo"]["name"].is_string());
+
+    server.shutdown().await.unwrap();
+}
