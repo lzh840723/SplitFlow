@@ -181,8 +181,9 @@ impl NotificationHookAdapter for WebhookNotificationHook {
         }
 
         let response = request.send().await.map_err(|err| {
+            let sanitized = err.without_url();
             SplitFlowError::ProcessSupervision(format!(
-                "webhook delivery to '{}' failed: {err}",
+                "webhook delivery to '{}' failed: {sanitized}",
                 self.config.redacted_endpoint()
             ))
         })?;

@@ -234,7 +234,12 @@ impl UnixProcessSupervisor {
 
         snapshot.status = JobStatus::Running;
         snapshot.metadata.insert("pgid".into(), json!(pgid));
-        self.store.write_snapshot_atomic(&job_dir, &snapshot)?;
+        if let Err(err) = self.store.write_snapshot_atomic(&job_dir, &snapshot) {
+            // Terminate the entire process group and reap leader before propagating persistence error.
+            send_pgid_signal(pgid, libc::SIGKILL);
+            let _ = child.wait().await;
+            return Err(err);
+        }
 
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
@@ -734,7 +739,11 @@ fn has_live_non_zombie_members(pgid: i32) -> bool {
             0,
         )
     };
-    if rc != 0 || alloc_size == 0 {
+    if rc != 0 {
+        let errno = std::io::Error::last_os_error().raw_os_error();
+        return errno == Some(libc::ENOMEM);
+    }
+    if alloc_size == 0 {
         return false;
     }
 

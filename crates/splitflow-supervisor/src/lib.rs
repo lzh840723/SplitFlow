@@ -274,6 +274,42 @@ mod tests {
         let good_loopback =
             WebhookNotificationConfig::generic(Url::parse("http://127.0.0.1:9999/hook").unwrap());
         assert!(WebhookNotificationHook::new(good_loopback).is_ok());
+
+        // Verify transport error strips sensitive URL path & query parameters (e.g. Telegram bot token).
+        let secret_hook = WebhookNotificationHook::new(WebhookNotificationConfig {
+            endpoint_url: Url::parse("http://127.0.0.1:1/bot123456:TOPSECRET/sendMessage?k=v999")
+                .unwrap(),
+            format: WebhookPayloadFormat::GenericJson,
+            bearer_token: Some("bearer-secret".into()),
+            request_timeout: Duration::from_millis(200),
+        })
+        .unwrap();
+        let dummy_snap = JobSnapshot {
+            job_id: "job-redact-test".into(),
+            channel: "test".into(),
+            engine: "sh".into(),
+            status: JobStatus::Succeeded,
+            started_at: now_rfc3339_ms(),
+            finished_at: Some(now_rfc3339_ms()),
+            exit_code: Some(0),
+            modified_files: Vec::new(),
+            screenshot_paths: Vec::new(),
+            uncaught_exceptions: Vec::new(),
+            console_errors: Vec::new(),
+            log_tail: Vec::new(),
+            metadata: BTreeMap::new(),
+        };
+        let err_msg = splitflow_core::NotificationHookAdapter::notify_job_completed(
+            &secret_hook,
+            &dummy_snap,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(!err_msg.contains("TOPSECRET"));
+        assert!(!err_msg.contains("v999"));
+        assert!(!err_msg.contains("bearer-secret"));
+        assert!(err_msg.contains("[REDACTED]"));
     }
 
     /// `TC-02`: Fast non-blocking spawn, `0o700` job_dir, natural-exit detached grandchild sweep, and disk persistence.
