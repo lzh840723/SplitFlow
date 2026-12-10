@@ -1,0 +1,25 @@
+[package]
+name = "splitflow-auth"
+description = "GitHub OAuth 2.1 (PKCE S256) single-user allowlist guard and HS256 JWT verifier for SplitFlow."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+base64.workspace = true
+jsonwebtoken.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+splitflow-core.workspace = true
+subtle.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["net", "io-util"] }
