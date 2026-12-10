@@ -1,21 +1,40 @@
 //! # splitflowd
 //!
-//! SplitFlow macOS local MCP daemon: Axum + RMCP Streamable HTTP gateway skeleton,
-//! fail-closed `.env` configuration loader, RFC 9728 / Bearer / Origin / Session
-//! security middleware, three-channel 8-tool dispatcher, and graceful shutdown.
+//! SplitFlow macOS local MCP daemon: Axum + RMCP Streamable HTTP gateway,
+//! full adapter assembly, OAuth 2.1 HTTP endpoints, `doctor` self-check,
+//! XML-escaped `launchd` plist generator, and graceful shutdown.
 
+pub mod assembly;
 pub mod auth_middleware;
+pub mod cli;
 pub mod config;
+pub mod doctor;
+pub mod launchd;
 pub mod mcp_router;
+pub mod oauth_routes;
 pub mod shutdown;
 pub mod state;
 pub mod tools;
 
+pub use assembly::{
+    build_auth_config, build_notification_hook, build_production_adapters,
+    build_production_adapters_with_auth_guard, ensure_channel_state_dir, CompositeJobSupervisor,
+    CompositeShutdownHook, JobChannelOwner, JobOwnerRegistry, OwnedVerifierWrapper,
+    SupervisorCoderSpawner,
+};
+pub use cli::{load_env_file, CliCommand, SplitFlowCli};
 pub use config::{
     AuthProviderKind, DaemonConfig, DefaultVerifierKind, IngressMode, NotifyProviderKind,
     RedactedSecret,
 };
-pub use mcp_router::build_router;
+pub use doctor::{
+    run_doctor, run_doctor_from_lookup, CheckSeverity, DoctorCheck, DoctorReport,
+};
+pub use launchd::{render_launchd_plist, write_launchd_plist, xml_escape, LaunchdOptions};
+pub use mcp_router::{
+    build_router, build_router_with_oauth, serve_gateway_with_oauth_and_shutdown,
+};
+pub use oauth_routes::{build_oauth_and_health_routes, html_escape};
 pub use shutdown::{
     os_shutdown_signal, reclaim_active_jobs, serve_gateway_with_shutdown, ShutdownHook,
 };

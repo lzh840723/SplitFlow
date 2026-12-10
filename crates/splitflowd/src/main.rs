@@ -1,142 +1,59 @@
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::process::ExitCode;
 
-use async_trait::async_trait;
-use serde_json::json;
-use splitflow_core::{
-    AuthGuardAdapter, GuiPlaybookSpec, IntegrationProbeSpec, JobSnapshot, JobSupervisor,
-    LocalVerifierAdapter, NotificationHookAdapter, SplitFlowError, SplitFlowResult,
-    WorkspaceInspection, WorkspaceManagerAdapter, WorktreeContext,
-};
+use clap::Parser;
 use splitflowd::{
-    os_shutdown_signal, serve_gateway_with_shutdown, DaemonConfig, GatewayAdapters,
+    build_production_adapters, load_env_file, os_shutdown_signal, render_launchd_plist,
+    run_doctor_from_lookup, serve_gateway_with_oauth_and_shutdown, write_launchd_plist,
+    CliCommand, DaemonConfig, LaunchdOptions, SplitFlowCli,
 };
 use tokio::net::TcpListener;
 use tracing::info;
 
-struct UnconfiguredAuthGuard;
-
-#[async_trait]
-impl AuthGuardAdapter for UnconfiguredAuthGuard {
-    async fn verify_bearer_token(&self, _token: &str) -> SplitFlowResult<String> {
-        Err(SplitFlowError::Unauthorized(
-            "auth guard not wired; complete Phase 4 CLI assembly".into(),
-        ))
-    }
-
-    fn oauth_protected_resource_metadata(&self, public_base_url: &str) -> serde_json::Value {
-        let base = public_base_url.trim_end_matches('/');
-        json!({
-            "resource": format!("{base}/mcp"),
-            "authorization_servers": [base],
-            "bearer_methods_supported": ["header"]
-        })
-    }
-}
-
-struct UnconfiguredWorkspaceManager;
-
-#[async_trait]
-impl WorkspaceManagerAdapter for UnconfiguredWorkspaceManager {
-    async fn prepare(
-        &self,
-        _repo_name: &str,
-        _issue_number: u64,
-        _branch_name: &str,
-        _install_deps: bool,
-    ) -> SplitFlowResult<WorktreeContext> {
-        Err(SplitFlowError::Unsupported(
-            "workspace manager not wired; complete Phase 4 CLI assembly".into(),
-        ))
-    }
-
-    async fn inspect(
-        &self,
-        _repo_name: &str,
-        _issue_number: Option<u64>,
-        _log_relpath: Option<&str>,
-        _tail_lines: usize,
-    ) -> SplitFlowResult<WorkspaceInspection> {
-        Err(SplitFlowError::Unsupported(
-            "workspace manager not wired; complete Phase 4 CLI assembly".into(),
-        ))
-    }
-
-    async fn cleanup(
-        &self,
-        _repo_name: &str,
-        _issue_number: u64,
-        _sync_main: bool,
-    ) -> SplitFlowResult<serde_json::Value> {
-        Err(SplitFlowError::Unsupported(
-            "workspace manager not wired; complete Phase 4 CLI assembly".into(),
-        ))
-    }
-}
-
-struct UnconfiguredVerifier(&'static str);
-
-#[async_trait]
-impl LocalVerifierAdapter for UnconfiguredVerifier {
-    fn verifier_name(&self) -> &'static str {
-        self.0
-    }
-
-    async fn dispatch_probe(&self, _spec: IntegrationProbeSpec) -> SplitFlowResult<String> {
-        Err(SplitFlowError::Unsupported(
-            "local probe verifier not wired; complete Phase 4 CLI assembly".into(),
-        ))
-    }
-
-    async fn dispatch_gui_playbook(&self, _spec: GuiPlaybookSpec) -> SplitFlowResult<String> {
-        Err(SplitFlowError::Unsupported(
-            "macos gemini gui verifier not wired; complete Phase 4 CLI assembly".into(),
-        ))
-    }
-}
-
-struct UnconfiguredJobSupervisor;
-
-#[async_trait]
-impl JobSupervisor for UnconfiguredJobSupervisor {
-    async fn poll(&self, _job_id: &str, _tail_lines: usize) -> SplitFlowResult<JobSnapshot> {
-        Err(SplitFlowError::Unsupported(
-            "job supervisor not wired; complete Phase 4 CLI assembly".into(),
-        ))
-    }
-
-    async fn stop(&self, _job_id: &str, _reason: &str) -> SplitFlowResult<JobSnapshot> {
-        Err(SplitFlowError::Unsupported(
-            "job supervisor not wired; complete Phase 4 CLI assembly".into(),
-        ))
-    }
-}
-
-struct UnconfiguredNotificationHook;
-
-#[async_trait]
-impl NotificationHookAdapter for UnconfiguredNotificationHook {
-    async fn notify_job_completed(&self, _snapshot: &JobSnapshot) -> SplitFlowResult<()> {
-        Ok(())
-    }
-}
-
-fn unconfigured_adapters() -> GatewayAdapters {
-    GatewayAdapters {
-        auth_guard: Arc::new(UnconfiguredAuthGuard),
-        workspace_manager: Arc::new(UnconfiguredWorkspaceManager),
-        probe_verifier: Arc::new(UnconfiguredVerifier("unconfigured_probe")),
-        gui_verifier: Arc::new(UnconfiguredVerifier("unconfigured_gui")),
-        coder_engines: BTreeMap::new(),
-        job_supervisor: Arc::new(UnconfiguredJobSupervisor),
-        notification_hook: Arc::new(UnconfiguredNotificationHook),
-        shutdown_hook: None,
-    }
-}
-
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    dotenvy::dotenv().ok();
+async fn main() -> ExitCode {
+    let cli = SplitFlowCli::parse();
+
+    match cli.resolved_command() {
+        CliCommand::Serve { env_file } => {
+            if let Err(err) = run_serve(env_file.as_deref()).await {
+                eprintln!("splitflowd serve error: {err}");
+                return ExitCode::FAILURE;
+            }
+            ExitCode::SUCCESS
+        }
+        CliCommand::Doctor {
+            env_file,
+            json,
+            offline,
+        } => run_doctor_cmd(env_file.as_deref(), json, offline).await,
+        CliCommand::PrintLaunchd {
+            bin_path,
+            working_dir,
+            env_file,
+            log_dir,
+            caffeinate,
+            output,
+        } => {
+            let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+                let options =
+                    LaunchdOptions::resolve(bin_path, working_dir, env_file, log_dir, caffeinate)?;
+                let plist_xml = render_launchd_plist(&options)?;
+                write_launchd_plist(output.as_deref(), &plist_xml)?;
+                Ok(())
+            })();
+            match result {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("splitflowd print-launchd error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+    }
+}
+
+async fn run_serve(env_file: Option<&std::path::Path>) -> Result<(), Box<dyn std::error::Error>> {
+    load_env_file(env_file)?;
 
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -146,6 +63,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let config = DaemonConfig::from_env()?;
+    let (adapters, oauth_guard) = build_production_adapters(&config)?;
+
     let bind_addr = format!("{}:{}", config.bind_ip, config.port);
     let listener = TcpListener::bind((config.bind_ip, config.port)).await?;
 
@@ -153,12 +72,45 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         bind_addr = %bind_addr,
         mcp_path = %config.mcp_path,
         ingress_mode = ?config.ingress_mode,
-        "splitflowd Streamable HTTP gateway listening (Phase 1 skeleton with fail-closed adapters)"
+        auth_provider = ?config.auth_provider,
+        "splitflowd Streamable HTTP MCP + OAuth 2.1 gateway listening"
     );
 
-    serve_gateway_with_shutdown(listener, config, unconfigured_adapters(), os_shutdown_signal())
-        .await?;
+    serve_gateway_with_oauth_and_shutdown(
+        listener,
+        config,
+        adapters,
+        oauth_guard,
+        os_shutdown_signal(),
+    )
+    .await?;
 
     info!("splitflowd exited cleanly");
     Ok(())
+}
+
+async fn run_doctor_cmd(env_file: Option<&std::path::Path>, json: bool, offline: bool) -> ExitCode {
+    if let Err(err) = load_env_file(env_file) {
+        eprintln!("splitflowd doctor error: {err}");
+        return ExitCode::FAILURE;
+    }
+
+    let report = run_doctor_from_lookup(|k| std::env::var(k).ok(), offline).await;
+    if json {
+        match report.render_json() {
+            Ok(serialized) => println!("{serialized}"),
+            Err(err) => {
+                eprintln!("splitflowd doctor serialization error: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        print!("{}", report.render_human());
+    }
+
+    if report.overall_ok() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
 }
