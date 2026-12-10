@@ -1,0 +1,62 @@
+{
+  "issue": 15,
+  "repository": "lzh840723/SplitFlow",
+  "crate": "splitflow-verifier-macos",
+  "baseline_commit": "8b1fd0cb094681cd6d439de7383f0b394976d52f",
+  "requirements": [
+    {
+      "id": "REQ-1",
+      "title": "Three-stage fail-closed macOS GUI & screen-lock preflight check, single-active-GUI-session guard, and Unsupported Track A boundary guiding fallback to run_integration_probe",
+      "design_decisions": [
+        "DD-1"
+      ],
+      "test_cases": [
+        "TC-01",
+        "TC-02"
+      ]
+    },
+    {
+      "id": "REQ-2",
+      "title": "Compile-time &'static str AppleScript stdin driver with on run argv parameter delivery (zero source interpolation, zero shell execution) and SPLITFLOW_STATE_DIR/<job_id>/it-report.json isolation",
+      "design_decisions": [
+        "DD-1",
+        "DD-2"
+      ],
+      "test_cases": [
+        "TC-02",
+        "TC-03",
+        "TC-04"
+      ]
+    },
+    {
+      "id": "REQ-3",
+      "title": "Asynchronous notify + ticker report watcher with partial-write settle retry, PNG/symlink containment validation, fail-closed JobSnapshot mapping, and timeout/stop transitions",
+      "design_decisions": [
+        "DD-3",
+        "DD-4"
+      ],
+      "test_cases": [
+        "TC-04",
+        "TC-05",
+        "TC-06"
+      ]
+    },
+    {
+      "id": "REQ-4",
+      "title": "Trait-abstracted DesktopSessionProbe and OsascriptExecutor enabling cross-platform headless CI unit and integration testing",
+      "design_decisions": [
+        "DD-1",
+        "DD-2",
+        "DD-4",
+        "DD-5"
+      ],
+      "test_cases": [
+        "TC-01",
+        "TC-03",
+        "TC-04",
+        "TC-05",
+        "TC-06"
+      ]
+    }
+  ]
+}
