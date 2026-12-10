@@ -1,0 +1,1098 @@
+use std::fs;
+use std::net::TcpListener;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use serde::Deserialize;
+use serde_json::Value;
+use splitflow_core::{AppRuntimeKind, IntegrationProbeSpec, SplitFlowError, SplitFlowResult};
+use url::Url;
+
+use crate::cdp_client::CdpSession;
+use crate::config::{
+    validate_electron_start_command, validate_route_entry, validate_target_url_or_entry,
+    verify_loopback_url, CdpVerifierConfig,
+};
+use crate::process_guard::ProcessGroupGuard;
+use crate::supervisor::ProbeJobLayout;
+
+const READINESS_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Result returned by a single runtime-specific probe execution (`DD-2`).
+#[derive(Debug, Default)]
+pub struct ProbeRunOutput {
+    pub exit_code: Option<i32>,
+    pub screenshot_paths: Vec<String>,
+    pub uncaught_exceptions: Vec<String>,
+    pub console_errors: Vec<String>,
+    pub failure_reason: Option<String>,
+}
+
+/// Optional `.splitflow/probe.json` per-runtime entry (`DD-2`).
+#[derive(Debug, Default, Deserialize)]
+struct ProbeJsonEntry {
+    start_command: Option<Vec<String>>,
+    target_url_or_entry: Option<String>,
+    health_path: Option<String>,
+}
+
+/// Optional `.splitflow/probe.json` root schema (`DD-2`).
+#[derive(Debug, Default, Deserialize)]
+struct ProbeJsonFile {
+    start_command: Option<Vec<String>>,
+    target_url_or_entry: Option<String>,
+    health_path: Option<String>,
+    electron: Option<ProbeJsonEntry>,
+    web: Option<ProbeJsonEntry>,
+    backend_service: Option<ProbeJsonEntry>,
+    cli: Option<ProbeJsonEntry>,
+}
+
+/// Mandatory per-navigation WHATWG resolved URL guard (`DD-2`).
+///
+/// Executed immediately before every `Page.navigate` or `reqwest` HTTP request.
+pub fn resolve_and_verify_navigation_url(
+    base_url: &Url,
+    route: &str,
+    canonical_worktree: &Path,
+) -> SplitFlowResult<Url> {
+    let trimmed = route.trim();
+    if trimmed.is_empty() || trimmed != route {
+        return Err(SplitFlowError::ContractViolation(format!(
+            "navigation route '{route}' must be non-empty without surrounding whitespace"
+        )));
+    }
+    if route.contains('\\') || route.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(SplitFlowError::ContractViolation(format!(
+            "navigation route '{route}' contains forbidden backslash, whitespace, or control characters"
+        )));
+    }
+
+    let resolved = base_url.join(route).map_err(|err| {
+        SplitFlowError::ContractViolation(format!(
+            "failed to resolve route '{route}' against '{base_url}': {err}"
+        ))
+    })?;
+
+    if base_url.scheme() == "file" {
+        if route.starts_with("http://") || route.starts_with("https://") {
+            verify_loopback_url(&resolved, &["http", "https"])?;
+            return Ok(resolved);
+        }
+        if !route.starts_with('#') || resolved.scheme() != "file" {
+            return Err(SplitFlowError::ContractViolation(format!(
+                "non-hash route '{route}' is forbidden on file:// Electron origin '{base_url}'"
+            )));
+        }
+        let file_path = resolved.to_file_path().map_err(|_| {
+            SplitFlowError::ContractViolation(format!(
+                "failed to convert file:// URL '{resolved}' to local path"
+            ))
+        })?;
+        let canonical_file = fs::canonicalize(&file_path).map_err(|err| {
+            SplitFlowError::ContractViolation(format!(
+                "file:// target '{}' could not be canonicalized: {err}",
+                file_path.display()
+            ))
+        })?;
+        if !canonical_file.starts_with(canonical_worktree) {
+            return Err(SplitFlowError::ContractViolation(format!(
+                "file:// navigation target '{}' escapes canonical worktree '{}'",
+                canonical_file.display(),
+                canonical_worktree.display()
+            )));
+        }
+        Ok(resolved)
+    } else {
+        verify_loopback_url(&resolved, &["http", "https"])?;
+        if (route.starts_with('/') || route.starts_with('#'))
+            && resolved.origin() != base_url.origin()
+        {
+            return Err(SplitFlowError::ContractViolation(format!(
+                "relative route '{route}' changed origin from '{}' to '{}'",
+                base_url.origin().ascii_serialization(),
+                resolved.origin().ascii_serialization()
+            )));
+        }
+        Ok(resolved)
+    }
+}
+
+/// Allocate an available ephemeral TCP port on `127.0.0.1`.
+pub fn allocate_ephemeral_loopback_port() -> SplitFlowResult<u16> {
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    Ok(listener.local_addr()?.port())
+}
+
+/// Dispatch probe execution for the requested `AppRuntimeKind` (`DD-2`).
+pub async fn run_probe_for_runtime(
+    config: &CdpVerifierConfig,
+    spec: &IntegrationProbeSpec,
+    canonical_worktree: &Path,
+    layout: &ProbeJobLayout,
+    guards: &mut Vec<ProcessGroupGuard>,
+) -> SplitFlowResult<ProbeRunOutput> {
+    let probe_json = load_probe_json(canonical_worktree, spec.runtime_kind)?;
+    let resolved_start_command = resolve_start_command(spec, &probe_json, canonical_worktree)?;
+    let resolved_target = spec
+        .target_url_or_entry
+        .clone()
+        .or_else(|| probe_json.target_url_or_entry.clone());
+
+    if let Some(target) = &resolved_target {
+        validate_target_url_or_entry(spec.runtime_kind, target, canonical_worktree)?;
+    }
+
+    match spec.runtime_kind {
+        AppRuntimeKind::Electron => {
+            run_electron_probe(
+                config,
+                spec,
+                canonical_worktree,
+                layout,
+                resolved_start_command,
+                resolved_target,
+                guards,
+            )
+            .await
+        }
+        AppRuntimeKind::Web => {
+            run_web_probe(
+                config,
+                spec,
+                canonical_worktree,
+                layout,
+                resolved_start_command,
+                resolved_target,
+                guards,
+            )
+            .await
+        }
+        AppRuntimeKind::BackendService => {
+            run_backend_service_probe(
+                config,
+                spec,
+                canonical_worktree,
+                layout,
+                resolved_start_command,
+                resolved_target,
+                probe_json.health_path,
+                guards,
+            )
+            .await
+        }
+        AppRuntimeKind::Cli => {
+            run_cli_probe(
+                config,
+                spec,
+                canonical_worktree,
+                layout,
+                resolved_start_command,
+                guards,
+            )
+            .await
+        }
+    }
+}
+
+async fn run_electron_probe(
+    config: &CdpVerifierConfig,
+    spec: &IntegrationProbeSpec,
+    canonical_worktree: &Path,
+    layout: &ProbeJobLayout,
+    start_command: Option<Vec<String>>,
+    target_url_or_entry: Option<String>,
+    guards: &mut Vec<ProcessGroupGuard>,
+) -> SplitFlowResult<ProbeRunOutput> {
+    let mut output = ProbeRunOutput::default();
+    let readiness_timeout = effective_readiness_timeout(config, spec);
+    let step_timeout = Duration::from_secs(spec.timeout_seconds);
+    let http_client = build_loopback_http_client()?;
+
+    // Mode 1A: Direct attach to an already-listening loopback CDP endpoint (no spawn).
+    let (cdp_port, direct_ws_url, host_guard_idx) = if start_command.is_none()
+        && target_url_or_entry
+            .as_deref()
+            .map(|t| t.starts_with("http://") || t.starts_with("https://") || t.starts_with("ws://"))
+            .unwrap_or(false)
+    {
+        let raw = target_url_or_entry.as_deref().unwrap();
+        let parsed = Url::parse(raw).map_err(|err| {
+            SplitFlowError::ContractViolation(format!("invalid Electron CDP target '{raw}': {err}"))
+        })?;
+        verify_loopback_url(&parsed, &["http", "https", "ws"])?;
+        let port = parsed.port_or_known_default().ok_or_else(|| {
+            SplitFlowError::ContractViolation(format!(
+                "Electron CDP target '{raw}' must specify an explicit port"
+            ))
+        })?;
+        let direct_ws = if parsed.scheme() == "ws" {
+            Some(parsed)
+        } else {
+            None
+        };
+        (port, direct_ws, None)
+    } else {
+        // Mode 1B: Spawn real Electron binary with remote debugging port.
+        let cdp_port = allocate_ephemeral_loopback_port()?;
+        let (program, mut args) = if let Some(cmd) = start_command {
+            validate_electron_start_command(&cmd)?;
+            (cmd[0].clone(), cmd[1..].to_vec())
+        } else {
+            let electron_bin = config
+                .resolve_electron_bin(canonical_worktree)
+                .ok_or_else(|| {
+                    SplitFlowError::Verifier(
+                        "Electron binary not found (set config.electron_bin or install node_modules/.bin/electron)"
+                            .into(),
+                    )
+                })?;
+            let entry = target_url_or_entry.unwrap_or_else(|| ".".to_string());
+            (electron_bin.to_string_lossy().to_string(), vec![entry])
+        };
+
+        args.push("--remote-debugging-address=127.0.0.1".into());
+        args.push(format!("--remote-debugging-port={cdp_port}"));
+        args.push(format!("--user-data-dir={}", layout.profile_dir.display()));
+
+        let env_overrides = vec![("TMPDIR", layout.tmp_dir.to_string_lossy().to_string())];
+        let guard = ProcessGroupGuard::spawn(
+            &program,
+            &args,
+            canonical_worktree,
+            &env_overrides,
+            &layout.output_log,
+            vec![layout.profile_dir.clone(), layout.tmp_dir.clone()],
+        )?;
+        guards.push(guard);
+        (cdp_port, None, Some(guards.len() - 1))
+    };
+
+    // Mandatory Electron Anti-Spoofing Gate: poll /json/version and /json/list.
+    let ws_url = match discover_cdp_websocket(
+        &http_client,
+        cdp_port,
+        direct_ws_url,
+        true,
+        readiness_timeout,
+        host_guard_idx,
+        guards,
+        config.kill_grace_period,
+    )
+    .await
+    {
+        Ok(url) => url,
+        Err(err) => {
+            output.failure_reason = Some(err.to_string());
+            return Ok(output);
+        }
+    };
+
+    let session = match CdpSession::connect(&ws_url, readiness_timeout).await {
+        Ok(s) => s,
+        Err(err) => {
+            output.failure_reason = Some(err.to_string());
+            return Ok(output);
+        }
+    };
+
+    if let Err(err) = session.enable_domains(step_timeout).await {
+        collect_cdp_telemetry(&session, &mut output);
+        output.failure_reason = Some(err.to_string());
+        return Ok(output);
+    }
+
+    if let Err(err) = session
+        .reload_and_wait(step_timeout, config.post_load_settle)
+        .await
+    {
+        collect_cdp_telemetry(&session, &mut output);
+        output.failure_reason = Some(err.to_string());
+        return Ok(output);
+    }
+
+    // Verify Electron runtime userAgent, document.readyState, and preload error flag.
+    let runtime_ok = session
+        .evaluate_value(
+            r#"navigator.userAgent.includes("Electron") && document.readyState === "complete" && window.__SPLITFLOW_PRELOAD_ERROR__ === undefined"#,
+            step_timeout,
+        )
+        .await;
+    match runtime_ok {
+        Ok(Value::Bool(true)) => {}
+        Ok(other) => {
+            collect_cdp_telemetry(&session, &mut output);
+            output.failure_reason = Some(format!(
+                "anti-spoofing / preload check failed: Runtime.evaluate returned {other}"
+            ));
+            return Ok(output);
+        }
+        Err(err) => {
+            collect_cdp_telemetry(&session, &mut output);
+            output.failure_reason = Some(err.to_string());
+            return Ok(output);
+        }
+    }
+
+    let href_val = match session
+        .evaluate_value("window.location.href", step_timeout)
+        .await
+    {
+        Ok(v) => v,
+        Err(err) => {
+            collect_cdp_telemetry(&session, &mut output);
+            output.failure_reason = Some(err.to_string());
+            return Ok(output);
+        }
+    };
+
+    let initial_href = href_val.as_str().unwrap_or("");
+    let initial_base_url = match Url::parse(initial_href) {
+        Ok(u) => u,
+        Err(err) => {
+            collect_cdp_telemetry(&session, &mut output);
+            output.failure_reason = Some(format!(
+                "Electron window.location.href '{initial_href}' is not a valid URL: {err}"
+            ));
+            return Ok(output);
+        }
+    };
+
+    if spec.routes_or_scenarios.is_empty() {
+        if spec.capture_screenshots {
+            match session
+                .capture_screenshot_png(&layout.screenshots_dir, 0, step_timeout)
+                .await
+            {
+                Ok(path) => output.screenshot_paths.push(path),
+                Err(err) => output.failure_reason = Some(err.to_string()),
+            }
+        }
+    } else {
+        for (idx, route) in spec.routes_or_scenarios.iter().enumerate() {
+            if let Some(g_idx) = host_guard_idx {
+                if let Some(code) = guards[g_idx]
+                    .check_early_exit(config.kill_grace_period)
+                    .await?
+                {
+                    output.exit_code = code;
+                    output.failure_reason = Some(format!(
+                        "Electron host process exited unexpectedly during route '{route}' (exit_code={code:?})"
+                    ));
+                    break;
+                }
+            }
+
+            let nav_url = match resolve_and_verify_navigation_url(
+                &initial_base_url,
+                route,
+                canonical_worktree,
+            ) {
+                Ok(u) => u,
+                Err(err) => {
+                    output.failure_reason = Some(err.to_string());
+                    break;
+                }
+            };
+
+            match session
+                .visit_and_capture(
+                    nav_url.as_str(),
+                    spec.capture_screenshots,
+                    &layout.screenshots_dir,
+                    idx,
+                    step_timeout,
+                    config.post_load_settle,
+                )
+                .await
+            {
+                Ok(Some(path)) => output.screenshot_paths.push(path),
+                Ok(None) => {}
+                Err(err) => {
+                    output.failure_reason = Some(err.to_string());
+                    break;
+                }
+            }
+        }
+    }
+
+    collect_cdp_telemetry(&session, &mut output);
+    Ok(output)
+}
+
+async fn run_web_probe(
+    config: &CdpVerifierConfig,
+    spec: &IntegrationProbeSpec,
+    canonical_worktree: &Path,
+    layout: &ProbeJobLayout,
+    start_command: Option<Vec<String>>,
+    target_url_or_entry: Option<String>,
+    guards: &mut Vec<ProcessGroupGuard>,
+) -> SplitFlowResult<ProbeRunOutput> {
+    let mut output = ProbeRunOutput::default();
+    let readiness_timeout = effective_readiness_timeout(config, spec);
+    let step_timeout = Duration::from_secs(spec.timeout_seconds);
+    let http_client = build_loopback_http_client()?;
+
+    let direct_ws_target = match target_url_or_entry.as_deref() {
+        Some(raw) if raw.starts_with("ws://") => {
+            let parsed = Url::parse(raw).map_err(|err| {
+                SplitFlowError::ContractViolation(format!("invalid Web CDP ws URL '{raw}': {err}"))
+            })?;
+            verify_loopback_url(&parsed, &["ws"])?;
+            Some(parsed)
+        }
+        _ => None,
+    };
+
+    let app_port = allocate_ephemeral_loopback_port()?;
+    let base_url = if let Some(ws_url) = &direct_ws_target {
+        let host = ws_url.host_str().unwrap_or("127.0.0.1");
+        let port = ws_url.port_or_known_default().unwrap_or(app_port);
+        Url::parse(&format!("http://{host}:{port}/")).expect("loopback base URL is valid")
+    } else if let Some(raw) = &target_url_or_entry {
+        let parsed = Url::parse(raw).map_err(|err| {
+            SplitFlowError::ContractViolation(format!("invalid Web target URL '{raw}': {err}"))
+        })?;
+        verify_loopback_url(&parsed, &["http", "https"])?;
+        parsed
+    } else {
+        Url::parse(&format!("http://127.0.0.1:{app_port}/")).expect("loopback base URL is valid")
+    };
+
+    // Spawn optional web server process in its own ProcessGroupGuard.
+    let server_guard_idx = if let Some(cmd) = start_command {
+        let env_overrides = vec![
+            ("PORT", app_port.to_string()),
+            ("TMPDIR", layout.tmp_dir.to_string_lossy().to_string()),
+        ];
+        let guard = ProcessGroupGuard::spawn(
+            &cmd[0],
+            &cmd[1..],
+            canonical_worktree,
+            &env_overrides,
+            &layout.output_log,
+            vec![layout.tmp_dir.clone()],
+        )?;
+        guards.push(guard);
+        Some(guards.len() - 1)
+    } else {
+        None
+    };
+
+    // If launching a local web server with an HTTP base_url (not direct ws:// CDP attach),
+    // wait for HTTP readiness while watching for early server exit.
+    if let (Some(srv_idx), None) = (server_guard_idx, &direct_ws_target) {
+        if let Err(err) = wait_for_http_readiness(
+            &http_client,
+            &base_url,
+            readiness_timeout,
+            Some(srv_idx),
+            guards,
+            config.kill_grace_period,
+        )
+        .await
+        {
+            output.failure_reason = Some(err.to_string());
+            return Ok(output);
+        }
+    }
+
+    // Connect directly to ws:// CDP endpoint or launch headless Chromium in its own ProcessGroupGuard.
+    let (ws_url, browser_guard_idx) = if let Some(ws_url) = direct_ws_target {
+        (ws_url, None)
+    } else {
+        let chromium_bin = config.resolve_chromium_bin().ok_or_else(|| {
+            SplitFlowError::Verifier(
+                "Chromium/Chrome binary not found (set config.chromium_bin or install Chromium/Chrome)"
+                    .into(),
+            )
+        })?;
+        let cdp_port = allocate_ephemeral_loopback_port()?;
+        let args = vec![
+            "--headless=new".to_string(),
+            "--disable-gpu".to_string(),
+            "--no-first-run".to_string(),
+            "--no-default-browser-check".to_string(),
+            "--remote-debugging-address=127.0.0.1".to_string(),
+            format!("--remote-debugging-port={cdp_port}"),
+            format!("--user-data-dir={}", layout.profile_dir.display()),
+            "about:blank".to_string(),
+        ];
+        let env_overrides = vec![("TMPDIR", layout.tmp_dir.to_string_lossy().to_string())];
+        let guard = ProcessGroupGuard::spawn(
+            &chromium_bin.to_string_lossy(),
+            &args,
+            canonical_worktree,
+            &env_overrides,
+            &layout.output_log,
+            vec![layout.profile_dir.clone(), layout.tmp_dir.clone()],
+        )?;
+        guards.push(guard);
+        let b_idx = guards.len() - 1;
+
+        match discover_cdp_websocket(
+            &http_client,
+            cdp_port,
+            None,
+            false,
+            readiness_timeout,
+            Some(b_idx),
+            guards,
+            config.kill_grace_period,
+        )
+        .await
+        {
+            Ok(url) => (url, Some(b_idx)),
+            Err(err) => {
+                output.failure_reason = Some(err.to_string());
+                return Ok(output);
+            }
+        }
+    };
+
+    let session = match CdpSession::connect(&ws_url, readiness_timeout).await {
+        Ok(s) => s,
+        Err(err) => {
+            output.failure_reason = Some(err.to_string());
+            return Ok(output);
+        }
+    };
+
+    if let Err(err) = session.enable_domains(step_timeout).await {
+        collect_cdp_telemetry(&session, &mut output);
+        output.failure_reason = Some(err.to_string());
+        return Ok(output);
+    }
+
+    let targets: Vec<Url> = if spec.routes_or_scenarios.is_empty() {
+        vec![base_url.clone()]
+    } else {
+        let mut urls = Vec::with_capacity(spec.routes_or_scenarios.len());
+        for route in &spec.routes_or_scenarios {
+            match resolve_and_verify_navigation_url(&base_url, route, canonical_worktree) {
+                Ok(u) => urls.push(u),
+                Err(err) => {
+                    collect_cdp_telemetry(&session, &mut output);
+                    output.failure_reason = Some(err.to_string());
+                    return Ok(output);
+                }
+            }
+        }
+        urls
+    };
+
+    for (idx, nav_url) in targets.iter().enumerate() {
+        if let Some(s_idx) = server_guard_idx {
+            if let Some(code) = guards[s_idx]
+                .check_early_exit(config.kill_grace_period)
+                .await?
+            {
+                output.exit_code = code;
+                output.failure_reason = Some(format!(
+                    "Web server process exited unexpectedly before '{nav_url}' (exit_code={code:?})"
+                ));
+                break;
+            }
+        }
+        if let Some(b_idx) = browser_guard_idx {
+            if let Some(code) = guards[b_idx]
+                .check_early_exit(config.kill_grace_period)
+                .await?
+            {
+                output.exit_code = code;
+                output.failure_reason = Some(format!(
+                    "Headless Chromium exited unexpectedly before '{nav_url}' (exit_code={code:?})"
+                ));
+                break;
+            }
+        }
+
+        match session
+            .visit_and_capture(
+                nav_url.as_str(),
+                spec.capture_screenshots,
+                &layout.screenshots_dir,
+                idx,
+                step_timeout,
+                config.post_load_settle,
+            )
+            .await
+        {
+            Ok(Some(path)) => output.screenshot_paths.push(path),
+            Ok(None) => {}
+            Err(err) => {
+                output.failure_reason = Some(err.to_string());
+                break;
+            }
+        }
+    }
+
+    collect_cdp_telemetry(&session, &mut output);
+    Ok(output)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_backend_service_probe(
+    config: &CdpVerifierConfig,
+    spec: &IntegrationProbeSpec,
+    canonical_worktree: &Path,
+    layout: &ProbeJobLayout,
+    start_command: Option<Vec<String>>,
+    target_url_or_entry: Option<String>,
+    health_path: Option<String>,
+    guards: &mut Vec<ProcessGroupGuard>,
+) -> SplitFlowResult<ProbeRunOutput> {
+    let mut output = ProbeRunOutput::default();
+    let readiness_timeout = effective_readiness_timeout(config, spec);
+    let http_client = build_loopback_http_client()?;
+
+    let cmd = start_command.ok_or_else(|| {
+        SplitFlowError::Verifier(
+            "BackendService probe requires start_command, .splitflow/probe.json, Cargo.toml, or package.json"
+                .into(),
+        )
+    })?;
+
+    let app_port = allocate_ephemeral_loopback_port()?;
+    let base_url = if let Some(raw) = target_url_or_entry {
+        let parsed = Url::parse(&raw).map_err(|err| {
+            SplitFlowError::ContractViolation(format!("invalid BackendService URL '{raw}': {err}"))
+        })?;
+        verify_loopback_url(&parsed, &["http", "https"])?;
+        parsed
+    } else {
+        let path = health_path.as_deref().unwrap_or("/health");
+        validate_route_entry(path)?;
+        let root =
+            Url::parse(&format!("http://127.0.0.1:{app_port}/")).expect("loopback URL is valid");
+        resolve_and_verify_navigation_url(&root, path, canonical_worktree)?
+    };
+
+    let bound_port = base_url.port_or_known_default().unwrap_or(app_port);
+    let env_overrides = vec![
+        ("PORT", bound_port.to_string()),
+        ("TMPDIR", layout.tmp_dir.to_string_lossy().to_string()),
+    ];
+
+    let guard = ProcessGroupGuard::spawn(
+        &cmd[0],
+        &cmd[1..],
+        canonical_worktree,
+        &env_overrides,
+        &layout.output_log,
+        vec![layout.tmp_dir.clone()],
+    )?;
+    guards.push(guard);
+    let srv_idx = guards.len() - 1;
+
+    if let Err(err) = wait_for_http_readiness(
+        &http_client,
+        &base_url,
+        readiness_timeout,
+        Some(srv_idx),
+        guards,
+        config.kill_grace_period,
+    )
+    .await
+    {
+        output.failure_reason = Some(err.to_string());
+        return Ok(output);
+    }
+
+    let targets: Vec<Url> = if spec.routes_or_scenarios.is_empty() {
+        vec![base_url.clone()]
+    } else {
+        let mut urls = Vec::with_capacity(spec.routes_or_scenarios.len());
+        for route in &spec.routes_or_scenarios {
+            urls.push(resolve_and_verify_navigation_url(
+                &base_url,
+                route,
+                canonical_worktree,
+            )?);
+        }
+        urls
+    };
+
+    for target in targets {
+        if let Some(code) = guards[srv_idx]
+            .check_early_exit(config.kill_grace_period)
+            .await?
+        {
+            output.exit_code = code;
+            output.failure_reason = Some(format!(
+                "BackendService exited unexpectedly before '{target}' (exit_code={code:?})"
+            ));
+            return Ok(output);
+        }
+
+        let resp = match http_client.get(target.clone()).send().await {
+            Ok(r) => r,
+            Err(err) => {
+                output.failure_reason = Some(format!("HTTP GET '{target}' failed: {err}"));
+                return Ok(output);
+            }
+        };
+
+        let status = resp.status().as_u16();
+        if !(200..400).contains(&status) {
+            output.failure_reason = Some(format!(
+                "HTTP GET '{target}' returned non-success status {status}"
+            ));
+            return Ok(output);
+        }
+    }
+
+    // Final check that the service did not crash during smoke requests.
+    if let Some(code) = guards[srv_idx]
+        .check_early_exit(config.kill_grace_period)
+        .await?
+    {
+        output.exit_code = code;
+        output.failure_reason = Some(format!(
+            "BackendService crashed before teardown (exit_code={code:?})"
+        ));
+    }
+
+    Ok(output)
+}
+
+async fn run_cli_probe(
+    config: &CdpVerifierConfig,
+    spec: &IntegrationProbeSpec,
+    canonical_worktree: &Path,
+    layout: &ProbeJobLayout,
+    start_command: Option<Vec<String>>,
+    guards: &mut Vec<ProcessGroupGuard>,
+) -> SplitFlowResult<ProbeRunOutput> {
+    let mut output = ProbeRunOutput::default();
+    let base_cmd = start_command.ok_or_else(|| {
+        SplitFlowError::Verifier(
+            "Cli probe requires start_command, .splitflow/probe.json, or Cargo.toml".into(),
+        )
+    })?;
+
+    let scenarios: Vec<Vec<String>> = if spec.routes_or_scenarios.is_empty() {
+        vec![Vec::new()]
+    } else {
+        spec.routes_or_scenarios
+            .iter()
+            .map(|s| s.split_whitespace().map(String::from).collect())
+            .collect()
+    };
+
+    let env_overrides = vec![("TMPDIR", layout.tmp_dir.to_string_lossy().to_string())];
+
+    for extra_args in scenarios {
+        let mut args = base_cmd[1..].to_vec();
+        args.extend(extra_args);
+
+        let guard = ProcessGroupGuard::spawn(
+            &base_cmd[0],
+            &args,
+            canonical_worktree,
+            &env_overrides,
+            &layout.output_log,
+            vec![layout.tmp_dir.clone()],
+        )?;
+        guards.push(guard);
+        let idx = guards.len() - 1;
+
+        let exit_code = guards[idx].wait_natural_exit(config.kill_grace_period).await?;
+        output.exit_code = exit_code;
+        if exit_code != Some(0) {
+            output.failure_reason = Some(format!(
+                "Cli command '{}' exited with non-zero status {:?}",
+                base_cmd[0], exit_code
+            ));
+            return Ok(output);
+        }
+    }
+
+    Ok(output)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn discover_cdp_websocket(
+    http_client: &reqwest::Client,
+    cdp_port: u16,
+    direct_ws_url: Option<Url>,
+    require_electron: bool,
+    timeout: Duration,
+    guard_idx: Option<usize>,
+    guards: &mut [ProcessGroupGuard],
+    kill_grace: Duration,
+) -> SplitFlowResult<Url> {
+    let version_url = Url::parse(&format!("http://127.0.0.1:{cdp_port}/json/version"))
+        .expect("loopback version URL is valid");
+    let list_url = Url::parse(&format!("http://127.0.0.1:{cdp_port}/json/list"))
+        .expect("loopback list URL is valid");
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(idx) = guard_idx {
+            if let Some(code) = guards[idx].check_early_exit(kill_grace).await? {
+                return Err(SplitFlowError::Verifier(format!(
+                    "CDP host process exited early during readiness polling (exit_code={code:?})"
+                )));
+            }
+        }
+
+        if let Ok(resp) = http_client.get(version_url.clone()).send().await {
+            if resp.status().is_success() {
+                if let Ok(ver_json) = resp.json::<Value>().await {
+                    if require_electron {
+                        let browser = ver_json
+                            .get("Browser")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let ua = ver_json
+                            .get("User-Agent")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        if !browser.contains("Electron/") && !ua.contains("Electron/") {
+                            return Err(SplitFlowError::Verifier(format!(
+                                "anti-spoofing check failed: connected CDP host is not an Electron runtime (Browser='{browser}')"
+                            )));
+                        }
+                    }
+
+                    if let Some(ws) = &direct_ws_url {
+                        verify_loopback_url(ws, &["ws"])?;
+                        if ws.port_or_known_default() != Some(cdp_port) {
+                            return Err(SplitFlowError::Verifier(format!(
+                                "CDP WebSocket port mismatch: expected {cdp_port}, got '{}'",
+                                ws
+                            )));
+                        }
+                        return Ok(ws.clone());
+                    }
+
+                    if let Ok(list_resp) = http_client.get(list_url.clone()).send().await {
+                        if list_resp.status().is_success() {
+                            if let Ok(targets) = list_resp.json::<Vec<Value>>().await {
+                                if let Some(ws_str) = targets.iter().find_map(|t| {
+                                    let is_page = t
+                                        .get("type")
+                                        .and_then(Value::as_str)
+                                        .map(|ty| ty == "page")
+                                        .unwrap_or(false);
+                                    if is_page {
+                                        t.get("webSocketDebuggerUrl")
+                                            .and_then(Value::as_str)
+                                            .map(str::to_string)
+                                    } else {
+                                        None
+                                    }
+                                }) {
+                                    let ws_url = Url::parse(&ws_str).map_err(|err| {
+                                        SplitFlowError::Verifier(format!(
+                                            "invalid webSocketDebuggerUrl '{ws_str}': {err}"
+                                        ))
+                                    })?;
+                                    verify_loopback_url(&ws_url, &["ws"])?;
+                                    if ws_url.port_or_known_default() != Some(cdp_port) {
+                                        return Err(SplitFlowError::Verifier(format!(
+                                            "webSocketDebuggerUrl '{ws_url}' port does not match expected CDP port {cdp_port}"
+                                        )));
+                                    }
+                                    return Ok(ws_url);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if Instant::now() >= deadline {
+            return Err(SplitFlowError::Verifier(format!(
+                "timed out waiting for CDP endpoint on 127.0.0.1:{cdp_port}"
+            )));
+        }
+        tokio::time::sleep(READINESS_POLL_INTERVAL).await;
+    }
+}
+
+async fn wait_for_http_readiness(
+    http_client: &reqwest::Client,
+    url: &Url,
+    timeout: Duration,
+    guard_idx: Option<usize>,
+    guards: &mut [ProcessGroupGuard],
+    kill_grace: Duration,
+) -> SplitFlowResult<()> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(idx) = guard_idx {
+            if let Some(code) = guards[idx].check_early_exit(kill_grace).await? {
+                return Err(SplitFlowError::Verifier(format!(
+                    "host server exited early before '{url}' became ready (exit_code={code:?})"
+                )));
+            }
+        }
+
+        if http_client.get(url.clone()).send().await.is_ok() {
+            return Ok(());
+        }
+
+        if Instant::now() >= deadline {
+            return Err(SplitFlowError::Verifier(format!(
+                "timed out waiting for HTTP readiness at '{url}'"
+            )));
+        }
+        tokio::time::sleep(READINESS_POLL_INTERVAL).await;
+    }
+}
+
+fn collect_cdp_telemetry(session: &CdpSession, output: &mut ProbeRunOutput) {
+    let telemetry = session.telemetry_snapshot();
+    output.uncaught_exceptions = telemetry.uncaught_exceptions;
+    output.console_errors = telemetry.console_errors;
+    if !telemetry.document_http_errors.is_empty() && output.failure_reason.is_none() {
+        output.failure_reason = Some(telemetry.document_http_errors.join("; "));
+    }
+}
+
+fn build_loopback_http_client() -> SplitFlowResult<reqwest::Client> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|err| SplitFlowError::Verifier(format!("failed to build HTTP client: {err}")))
+}
+
+fn effective_readiness_timeout(config: &CdpVerifierConfig, spec: &IntegrationProbeSpec) -> Duration {
+    config
+        .readiness_timeout
+        .min(Duration::from_secs(spec.timeout_seconds))
+}
+
+fn load_probe_json(
+    canonical_worktree: &Path,
+    runtime_kind: AppRuntimeKind,
+) -> SplitFlowResult<ProbeJsonEntry> {
+    let path = canonical_worktree.join(".splitflow/probe.json");
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ProbeJsonEntry::default());
+        }
+        Err(err) => return Err(SplitFlowError::Io(err)),
+    };
+
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(SplitFlowError::ContractViolation(
+            ".splitflow/probe.json must be a regular non-symlink file".into(),
+        ));
+    }
+
+    let canonical = fs::canonicalize(&path)?;
+    if !canonical.starts_with(canonical_worktree) {
+        return Err(SplitFlowError::ContractViolation(
+            ".splitflow/probe.json escapes canonical worktree".into(),
+        ));
+    }
+
+    let raw = fs::read(&canonical)?;
+    let parsed: ProbeJsonFile = serde_json::from_slice(&raw).map_err(|err| {
+        SplitFlowError::ContractViolation(format!("invalid .splitflow/probe.json: {err}"))
+    })?;
+
+    let scoped = match runtime_kind {
+        AppRuntimeKind::Electron => parsed.electron,
+        AppRuntimeKind::Web => parsed.web,
+        AppRuntimeKind::BackendService => parsed.backend_service,
+        AppRuntimeKind::Cli => parsed.cli,
+    };
+
+    let entry = ProbeJsonEntry {
+        start_command: scoped
+            .as_ref()
+            .and_then(|s| s.start_command.clone())
+            .or(parsed.start_command),
+        target_url_or_entry: scoped
+            .as_ref()
+            .and_then(|s| s.target_url_or_entry.clone())
+            .or(parsed.target_url_or_entry),
+        health_path: scoped
+            .as_ref()
+            .and_then(|s| s.health_path.clone())
+            .or(parsed.health_path),
+    };
+
+    if let Some(cmd) = &entry.start_command {
+        if cmd.is_empty() || cmd[0].trim().is_empty() {
+            return Err(SplitFlowError::ContractViolation(
+                ".splitflow/probe.json start_command must not be empty".into(),
+            ));
+        }
+        if runtime_kind == AppRuntimeKind::Electron {
+            validate_electron_start_command(cmd)?;
+        }
+    }
+    if let Some(target) = &entry.target_url_or_entry {
+        validate_target_url_or_entry(runtime_kind, target, canonical_worktree)?;
+    }
+    if let Some(health) = &entry.health_path {
+        validate_route_entry(health)?;
+    }
+
+    Ok(entry)
+}
+
+fn resolve_start_command(
+    spec: &IntegrationProbeSpec,
+    probe_json: &ProbeJsonEntry,
+    canonical_worktree: &Path,
+) -> SplitFlowResult<Option<Vec<String>>> {
+    if let Some(cmd) = &spec.start_command {
+        return Ok(Some(cmd.clone()));
+    }
+    if let Some(cmd) = &probe_json.start_command {
+        return Ok(Some(cmd.clone()));
+    }
+
+    match spec.runtime_kind {
+        AppRuntimeKind::Electron => Ok(None),
+        AppRuntimeKind::Web => {
+            if let Some(script) = find_package_json_script(canonical_worktree, &["preview", "start", "dev"]) {
+                return Ok(Some(vec!["npm".into(), "run".into(), script]));
+            }
+            Ok(None)
+        }
+        AppRuntimeKind::BackendService => {
+            if canonical_worktree.join("Cargo.toml").is_file() {
+                return Ok(Some(vec!["cargo".into(), "run".into(), "--quiet".into()]));
+            }
+            if let Some(script) = find_package_json_script(canonical_worktree, &["start"]) {
+                return Ok(Some(vec!["npm".into(), "run".into(), script]));
+            }
+            Ok(None)
+        }
+        AppRuntimeKind::Cli => {
+            if canonical_worktree.join("Cargo.toml").is_file() {
+                return Ok(Some(vec![
+                    "cargo".into(),
+                    "run".into(),
+                    "--quiet".into(),
+                    "--".into(),
+                ]));
+            }
+            Ok(None)
+        }
+    }
+}
+
+fn find_package_json_script(canonical_worktree: &Path, candidates: &[&str]) -> Option<String> {
+    let pkg_path = canonical_worktree.join("package.json");
+    let raw = fs::read_to_string(pkg_path).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    let scripts = val.get("scripts")?.as_object()?;
+    for name in candidates {
+        if scripts.get(*name).and_then(Value::as_str).is_some() {
+            return Some((*name).to_string());
+        }
+    }
+    None
+}
