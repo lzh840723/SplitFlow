@@ -1,3 +1,6 @@
+# Rust / Cargo build artifacts
+/target/
+
 # Environment & Secrets
 .env
 .env.local
@@ -9,14 +12,7 @@
 logs/
 artifacts/
 
-# Python
-__pycache__/
-*.py[cod]
-.venv/
-venv/
-.pytest_cache/
-.mypy_cache/
-.ruff_cache/
-
-# macOS
+# macOS & Editors
 .DS_Store
+.idea/
+.vscode/

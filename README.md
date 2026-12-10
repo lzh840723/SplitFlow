@@ -1,6 +1,6 @@
 # SplitFlow
 
-> **一脑双工（One Cloud Brain, Dual Local Engines）** —— 面向以 GitHub 为中心的敏捷开发工作流，通过自建 macOS MCP 调度网关，将 **移动端/云端思考规划（Gemini）**、**本机结合测试与画面确认（Local Gemini / CDP 探针）** 与 **纯粹确定性编码（Antigravity Headless）** 彻底解耦的开源架构与接口契约。
+> **一脑双工（One Cloud Brain, Dual Local Engines）** —— 面向以 GitHub 为中心的敏捷开发工作流，采用 **Rust** 构建的高可靠 macOS 本地 MCP 调度守护进程（`splitflowd`），将 **移动端/云端思考规划（Gemini）**、**本机结合测试与画面确认（Local Gemini / CDP 探针）** 与 **纯粹确定性编码（Antigravity Headless）** 彻底解耦。
 
 ---
 
@@ -21,22 +21,28 @@
 - **桌面端 `Gemini for macOS`**：拥有独立的常规对话额度与桌面跨窗口感知 / `@Computer use` 能力，但作为纯 GUI 应用，**没有暴露官方远程调用 API**；
 - **终端 `Antigravity CLI (agy)`**：个人订阅体系下终端认证已统一收敛至 `agy`，直接拿它跑日常运维与结合测试会继续挤占宝贵的编程周限额。
 
-**SplitFlow** 的目标，就是用一层极简、运行在 Mac 本机的 **MCP (Model Context Protocol) 调度服务** 补齐这块缺失的拼图，让每一种 AI 工具只干它最擅长、性价比最高的那一段活。
+**SplitFlow** 用一个常驻 Mac 后台、内存占用低于 15MB 的 **Rust 原生单二进制 MCP 守护进程（`splitflowd`）** 补齐这块缺失的拼图，让每一种 AI 工具只干它最擅长、性价比最高的那一段活。
 
 ---
 
 ## 2. 核心工程思想 (Engineering Philosophy)
 
 1. **算力与职责解耦（Coding Agent 编译器化）**
-   剥夺高阶编码 Agent 的“聊天伴侣”和“测试运维”身份，将其压缩为**只消费冻结规格书（Frozen Spec）的黑盒编译器**——进场只写指定范围（`allowed_paths`）的业务与单测代码，编译绿灯即退场。
+   剥夺高阶编码 Agent 的“聊天伴侣”和“测试运维”身份，将其压缩为**只消费冻结规格书（Frozen Spec）的黑盒编译器**——进场只写指定范围（`allowed_paths`）的业务与单测代码，且在编译期与派工期双重拦截对 `docs/design/` 冻结基准的越界修改。
 2. **以 GitHub 为中心的契约式敏捷（Spec-as-Contract）**
    围绕 `聊思路 → 开 Issue → 冻结设计与独立审查 (dplan) → 隔离施工 (dtask) → 真机结合测试与画面确认 (DAccept) → 验收合并清场 (dclose)` 运转。编码前必须先冻结修改边界与独立验收判据（Independent Oracle），杜绝编码 Agent 在仓库里盲目 `grep` 猜需求。
 3. **确定性脚手架优先于 AI 盲探（Deterministic Harness First）**
-   创建 `git worktree`、安装锁文件依赖、拉起本地前后端/Electron 宿主、采集 CDP 控制台异常与截图，本质都是确定性工程动作，应由 **0 Token 的确定性脚本**完成，只把“架构决策、视觉判断、代码生成”留给 AI。
+   创建 `git worktree`、安装锁文件依赖、拉起本地前后端/Electron 宿主、采集 CDP 控制台异常与截图，本质都是确定性工程动作，应由 **0 Token 的原生 Rust 逻辑**完成，只把“架构决策、视觉判断、代码生成”留给 AI。
 4. **隔离优先与 Fail-Closed 真机门禁**
    一切自动化编码与结合测试均在主工作区同级的独立 `git worktree`（如 `../<repo>-wt-<issue>`）中运行，绝不污染主干工作区。桌面应用（如 Electron）必须拉起真实宿主与 `preload` IPC 桥接（禁止仅用普通浏览器托管前端糊弄），严格断言 `0 未捕获异常` + `0 console.error` 后才允许合并。
-5. **异步非阻塞调度与熔断机制（Async Job & Kill-Switch）**
-   远程 Streamable HTTP MCP 请求的网关超时通常在数十秒级，而一次完整的本地构建或无头编码往往耗时数分钟。所有长耗时任务统一采用 **`dispatch`（秒级返回 `job_id`）+ `poll`（状态轮询）+ `stop`（进程组熔断）** 模式，随时掐断跑偏任务保住额度。
+5. **系统级异步监管与进程树熔断（Unix Process-Group Kill-Switch）**
+   远程 Streamable HTTP MCP 请求的网关超时通常在数十秒级，而一次完整的本地构建或无头编码往往耗时数分钟。所有长耗时任务采用 **`dispatch`（秒回 `job_id`）+ `poll`（状态轮询）+ `stop`（基于 Unix `pgid` 进程组连根清理子进程树）**，杜绝僵尸端口与失控烧额度。
+
+### 为什么选择 Rust 实现？
+- **零环境依赖的 `launchd` 守护体验**：编译为单一原生 `aarch64-apple-darwin` 静态二进制文件，彻底杜绝 Python/Node 升级或虚拟环境损坏导致的后台服务静默崩溃；
+- **系统级进程树控制**：依托 `tokio::process` 与 Unix `pgid` 信号管理，精准回收 Electron / Dev Server / CLI 派生的多层子进程树；
+- **极低常驻开销**：7×24 小时后台待机内存低于 15MB，不抢占本地 IDE 与编译资源；
+- **类型即契约**：通过 `serde` + `schemars` 直接从核心结构体导出 JSON Schema，编译期锁死 Fail-Closed 边界。
 
 ---
 
@@ -47,7 +53,7 @@
 ```mermaid
 flowchart TB
     subgraph Cloud["☁️ 云端总控大脑 (Mobile / Web)"]
-        MobileApp["手机端 Gemini App\n(挂载总控 Skill)"]
+        MobileApp["手机端 Gemini App\n(挂载 splitflow-orchestrator Skill)"]
         GHMCP["GitHub MCP Server\n(Issue / PR / Diff / Merge)"]
         MobileApp <-->|"云端直连"| GHMCP
     end
@@ -58,16 +64,16 @@ flowchart TB
         Tunnel --> OAuth
     end
 
-    subgraph MacHost["💻 Mac 本机执行平面 (127.0.0.1 Only)"]
-        MCPServer["SplitFlow MCP Server\n(Streamable HTTP / Async Job Queue)"]
+    subgraph MacHost["💻 Mac 本机执行平面 (Rust Daemon: splitflowd @ 127.0.0.1)"]
+        MCPServer["splitflowd\n(Axum + RMCP Streamable HTTP / Tokio Job Supervisor)"]
 
         subgraph Ch1["通道一：0-Token 确定性场地管理"]
             Worktree["Git Worktree 隔离器\n依赖安装 & 契约门禁校验"]
         end
 
         subgraph Ch2["通道二：0-Agy-Token 结合测试与画面确认"]
-            CDPProbe["确定性真机探针\n(Electron CDP / Playwright / 全链路日志)"]
-            LocalGemini["Gemini for macOS 桥接器\n(Accessibility / AppleScript + @Computer use)"]
+            CDPProbe["原生 CDP 真机探针\n(Electron CDP / Headless Browser / 全链路日志)"]
+            LocalGemini["Gemini for macOS 桥接器\n(Accessibility / osascript + @Computer use)"]
         end
 
         subgraph Ch3["通道三：纯粹编码引擎 (受控消耗)"]
@@ -91,27 +97,29 @@ flowchart TB
 | **2. 设计与审查** | `dplan` | **主导独立审查**：扮演只读 `design-reviewer`，核准后直接远端提纯文档 PR 并合入主干 | 按需读取本地代码基线、运行本地文档/追踪一致性检查器 | **休眠** | **0%** |
 | **3. 开始制造** | `dtask` | **异步派单与监工**：下发冻结后的设计文档路径，轮询 `job_id` 状态 | 自动切出隔离 `git worktree`、校验开工门禁，准备干净场地 | **唯一主力出场**：在限定目录内编写源码与单元测试，编译单测通过即退出并推分支 | **100% 花在刀刃上** |
 | **4. 结合测试与画面确认** | `DAccept` (Step 1-3) | **视觉与日志裁决**：审阅回传的真机截图与错误栈；若需改代码，提炼成**精确到文件/行号的热修指令** | **100% 扛下重活**：启动本地服务与 Electron/Web 真实宿主，用 CDP 探针或本机 `Gemini.app` 做交互测试与日志采集 | **休眠**（仅在抓出真实代码缺陷时被点射唤醒做最小热修，不参与排查） | **极低（仅热修）** |
-| **5. 合并收尾** | `DAccept` (Step 4) / `dclose` | **单据闭环**：调 `GitHub MCP` 核查行内 Review、Squash Merge PR、回填验收记录并关闭 Issue | 执行确定性清场脚本：强制移除临时 worktree 与分支，主工作区 `git pull --ff-only` | **休眠** | **0%** |
+| **5. 合并收尾** | `DAccept` (Step 4) / `dclose` | **单据闭环**：调 `GitHub MCP` 核查行内 Review、Squash Merge PR、回填验收记录并关闭 Issue | 执行确定性清场：强制移除临时 worktree 与分支，主工作区 `git pull --ff-only` | **休眠** | **0%** |
 
 ---
 
 ## 4. 双轨制本地结合测试设计 (Dual-Track Local Verification)
 
-为了在不消耗 Antigravity 额度的前提下完成本地结合测试（IT）与画面确认，架构预留了两条互补的本地验证轨道：
+为了在不消耗 Antigravity 额度的前提下完成本地结合测试（IT）与画面确认，架构提供两条互补的本地验证轨道：
 
-### 轨道 A（默认主干，支持锁屏运行）：确定性 CDP/Playwright 探针 + 云端多模态验收
-- **原理**：结合测试中 90% 的操作（分配空闲端口起后端、拉起 Electron `--remote-debugging-port` 或无头浏览器、访问核心路由、抓取 `Runtime.exceptionThrown` / `console.error` / `stdout` 以及截取关键状态画面）由 MCP 内置脚本以 **0 Token** 完成，随后将**截图 + 净化后的异常摘要**直接通过 MCP 返回给手机端 Gemini App 裁决。
-- **优势**：速度快、无随机幻觉、**不受 macOS 锁屏限制**，适合作为每次 PR 合并前的硬性发布门禁。
+### 轨道 A（默认主干，支持锁屏运行）：原生 CDP 探针 + 云端多模态验收
+- **原理**：结合测试中 90% 的操作（分配空闲端口起后端、拉起 Electron `--remote-debugging-port` 或无头浏览器、经 CDP WebSocket 监听 `Runtime.exceptionThrown` / `console.error` / 进程 `stdout` 并调用 `Page.captureScreenshot`）由 `splitflowd` 内置探针以 **0 Token** 完成，随后将**截图 + 净化后的异常摘要**直接通过 MCP 返回给手机端 Gemini App 裁决。
+- **优势**：零外部庞大测试运行时依赖、无随机幻觉、**不受 macOS 锁屏限制**，适合作为每次 PR 合并前的硬性发布门禁。
 
 ### 轨道 B（可选扩展，适合探索性 UI 测试）：`Gemini for macOS` 原生 GUI 桥接
-- **原理**：针对尚未编写固定探针的新界面交互，由 MCP 通过 macOS `Accessibility API / osascript` 唤醒本机已打开的 `Gemini.app`，注入测试剧本（可联动 `@Computer use` 在独立后台窗口点击本地测试页），并约定将测试结论落盘至共享 worktree 下的报告文件（如 `.splitflow/it-report.json`），由 MCP 监听文件生成后异步回收结果。
+- **原理**：针对尚未编写固定探针的新界面交互，由 `splitflowd` 调用 macOS `osascript` / Accessibility 唤醒本机已打开的 `Gemini.app`，注入测试剧本（可联动 `@Computer use` 在独立后台窗口点击本地测试页），并监听共享 worktree 下的结构化报告文件（如 `.splitflow/it-report.json`）异步回收结果。
 - **运行前提**：由于 macOS 图形安全机制限制，轨道 B 要求 Mac 处于**已登录且未锁屏**状态（可配合 `caffeinate` 及 HDMI 虚拟欺骗器息屏运行）。
 
 ---
 
-## 5. 开放接口契约 (Pluggable Interfaces & Tool Contracts)
+## 5. 开放接口契约 (Rust Traits & MCP Tool Contracts)
 
-本项目将**协议层**与**具体工具/部署实现**解耦。任何开发者都可以按需替换接入隧道、鉴权方式、底层编码 CLI 或通知渠道。完整代码级抽象协议见 [`contracts/interfaces.py`](contracts/interfaces.py)，MCP 工具 JSON Schema 见 [`contracts/mcp-tools.schema.json`](contracts/mcp-tools.schema.json)。
+本项目将**核心协议层（`splitflow-core`）**与**具体适配器/部署实现**彻底解耦：
+- Rust 核心 Trait 与 Fail-Closed 契约校验见 [`crates/splitflow-core/src/`](crates/splitflow-core/src/)；
+- 暴露给云端大脑的跨语言 MCP 工具 JSON Schema 规范见 [`contracts/mcp-tools.schema.json`](contracts/mcp-tools.schema.json)。
 
 ### 5.1 标准三通道 MCP 工具清单
 
@@ -122,16 +130,17 @@ flowchart TB
 | **通道一：场地与门禁** | `workspace_cleanup` | 同步 | 验证代码已安全合入远端后，销毁对应临时 worktree 与分支，同步主干 |
 | **通道二：测试与画面** | `run_integration_probe` | 异步 (`job_id`) | 启动真实应用宿主（Electron CDP / Web / CLI / Server），执行冒烟断言、抓截图与全链路日志 |
 | **通道二：测试与画面** | `dispatch_local_gemini_gui` | 异步 (`job_id`) | （可选）通过 GUI 桥接驱动本机 `Gemini for macOS` 执行探索性画面交互测试并回收报告 |
-| **通道三：编码与控制** | `dispatch_coder_job` | 异步 (`job_id`) | 在指定隔离 worktree 中唤醒无头编码引擎（默认 `agy -p`），强制绑定设计文档与 `allowed_paths` |
+| **通道三：编码与控制** | `dispatch_coder_job` | 异步 (`job_id`) | 在指定隔离 worktree 中唤醒无头编码引擎（默认 `agy -p`），强制校验 `CoderTaskSpec::validate_contract()` |
 | **通道三：编码与控制** | `poll_job` | 同步 | 查询任意异步任务的运行状态、阶段进度、已修改文件清单、截图产物及尾部日志 |
 | **通道三：编码与控制** | `stop_job` | 同步 | 向指定 `job_id` 的后台进程组发送 `SIGTERM`/`SIGKILL` 熔断中止，并清理残留测试子进程 |
 
-### 5.2 四大可插拔扩展接口 (Adapter Slots)
+### 5.2 核心可插拔 Rust Traits (`splitflow-core::traits`)
 
-1. **`IngressAdapter`（网络接入层）**：MCP 核心服务默认仅监听 `127.0.0.1:8765` 的 `/mcp`（Streamable HTTP 规范），外层通过配置接入任意反向隧道或网关，核心业务代码零感知。
-2. **`AuthGuardAdapter`（鉴权守卫层）**：对接远程 AI 客户端（如 Gemini Custom Apps）所需的 OAuth 2.1 授权码流，默认预留基于 GitHub OAuth 的单用户 `ALLOWED_GITHUB_USERS` 白名单接口。
-3. **`CoderEngineAdapter`（无头编码引擎层）**：默认面向 `Antigravity (agy -p --output-format stream-json)` 设计，同时预留标准接口，方便替换为 `Claude Code`、`Codex CLI` 或自定义本地模型 Runner。
-4. **`NotificationHookAdapter`（异步完成推送层）**：当数分钟的异步编码或结合测试结束时，支持通过 Webhook、LINE Messaging API、Telegram 或系统推送主动通知手机端。
+1. **`AuthGuardAdapter`（鉴权守卫层）**：对接远程 AI 客户端（如 Gemini Custom Apps）所需的 OAuth 2.1 授权码流与 RFC 9728 元数据，支持基于 GitHub OAuth 的单用户 `ALLOWED_GITHUB_USERS` 白名单。
+2. **`WorkspaceManagerAdapter`（场地隔离层）**：封装同级 `git worktree` 创建、状态巡检与合并后安全清理。
+3. **`LocalVerifierAdapter`（零编码额度验证层）**：统一抽象轨道 A（CDP/进程真机探针）与轨道 B（`Gemini for macOS` GUI 剧本执行）。
+4. **`CoderEngineAdapter`（无头编码引擎层）**：默认面向 `Antigravity (agy -p --output-format stream-json)` 设计，实现同一 Trait 即可无缝切换为 `Claude Code`、`Codex CLI` 或自定义 Runner。
+5. **`JobSupervisor` & `NotificationHookAdapter`（进程组监管与推送钩子）**：统一管理后台任务生命周期，支持在长任务结束时推送至 Webhook、LINE Messaging API 或 Telegram。
 
 ---
 
@@ -146,38 +155,60 @@ flowchart TB
 | **方案 C：自建 VPS + FRP / WireGuard** | 可选（或固定 IP 证书） | 是 | **离线队列扩展**。仅适合手里已有闲置 VPS，或希望在 Mac 关机休眠期间也能先在云端暂存派单队列的进阶场景。 |
 | **方案 D：纯本机回环 (`127.0.0.1`)** | 否 | 否 | **纯桌面双开联调**。不暴露任何公网入口，仅供 Mac 本机客户端在本地直接联动调试。 |
 
-### 本机安全与保活建议
-- **严禁监听 `0.0.0.0`**：无论采用哪种隧道，MCP 服务进程务必绑定 `127.0.0.1`，杜绝局域网横向扫描风险；
-- **非交互权限范围收敛**：无头 CLI 在后台运行无法弹窗确认权限，必须配合**独立 `git worktree` 目录锁死 `cwd`** + **Scoped 白名单权限配置**，切勿在主仓库或 `$HOME` 目录开启无限制跳过权限；
-- **后台自启与防休眠**：建议通过 macOS `~/Library/LaunchAgents/*.plist`（开启 `KeepAlive`）托管 MCP 服务与隧道进程，并在插电合盖/待机场景下配置 `caffeinate -s` 保持网络在线。
+### 本机安全与保活铁律
+- **编译期/启动期强制回环校验**：`splitflowd` 启动时默认强制校验绑定地址必须为 `is_loopback()`（`127.0.0.1` 或 `::1`），若配置为 `0.0.0.0` 将直接拒绝启动（Fail-Closed），杜绝局域网横向扫描风险；
+- **非交互权限范围收敛**：无头 CLI 在后台运行无法弹窗确认权限，必须配合**独立 `git worktree` 目录锁死 `cwd`** + `CoderTaskSpec::validate_contract()` 路径校验；
+- **原生单二进制守护自启**：直接将 `cargo build --release` 产出的 `splitflowd` 二进制注册到 `~/Library/LaunchAgents/com.splitflow.daemon.plist`（开启 `KeepAlive`），并在插电待机场景配合 `caffeinate -s` 保持隧道常驻在线。
 
 ---
 
-## 7. 仓库目录规划 (Repository Structure)
+## 7. Cargo Workspace 目录结构与快速验证
 
 ```text
 SplitFlow/
-├── README.md                        # 架构设计、工程思想、工作流切分与可选部署指南
-├── .env.example                     # 可选部署模式、OAuth 白名单与本地引擎配置模板
-├── LICENSE                          # MIT 开源协议
+├── Cargo.toml                           # Rust Cargo Workspace 根配置
+├── README.md                            # 架构设计、工程思想、工作流切分与可选部署指南
+├── .env.example                         # 可选部署模式、OAuth 白名单与本地引擎配置模板
+├── LICENSE                              # MIT 开源协议
+├── crates/
+│   ├── splitflow-core/                  # 核心领域模型、Fail-Closed 契约校验器与六大可插拔 Traits
+│   │   ├── Cargo.toml
+│   │   └── src/
+│   │       ├── lib.rs
+│   │       ├── error.rs                 # 统一错误分类体系
+│   │       ├── models.rs                # 带 JsonSchema 派生的任务规格与路径越界拦截器
+│   │       └── traits.rs                # Auth / Workspace / Verifier / Coder / Supervisor 抽象协议
+│   └── splitflowd/                      # macOS 本地常驻守护进程入口（强制 Loopback 绑定守卫）
+│       ├── Cargo.toml
+│       └── src/
+│           └── main.rs
 ├── contracts/
-│   ├── interfaces.py                # 四大可插拔适配器与核心服务的 Python Protocol 接口契约
-│   └── mcp-tools.schema.json        # 暴露给云端大脑的三通道 MCP 工具标准 JSON Schema
-├── src/                             # (Planned) FastMCP Streamable HTTP 服务端与异步任务队列实现
-├── adapters/                        # (Planned) Agy / CDP / Local Gemini GUI / OAuth 适配器实现
-├── deploy/                          # (Planned) Tailscale / Cloudflare / launchd 可选部署脚本模板
-└── skills/                          # (Planned) 挂载于手机端 Gemini App 的云端总控调度 Skill 模板
+│   └── mcp-tools.schema.json            # 暴露给云端大脑的三通道 8 个 MCP 工具标准 JSON Schema
+└── skills/
+    ├── README.md                        # 手机端 Gemini App 绑定双端 MCP 与启用指南
+    └── splitflow-orchestrator/
+        └── SKILL.md                     # 挂载于手机端/网页端 Gemini 的云端总控调度 Skill
+```
+
+### 本地编译与契约单测验证
+
+```bash
+git clone https://github.com/lzh840723/SplitFlow.git
+cd SplitFlow
+
+# 检查全部 Workspace Crates 类型契约并运行 Fail-Closed 单元测试
+cargo test --workspace
 ```
 
 ---
 
 ## 8. 演进路线图 (Roadmap)
 
-- [x] **Phase 0 — 架构与契约冻结**：明确“一脑双工”职责边界、三通道 MCP 工具 Schema 与四大可插拔接口定义
-- [ ] **Phase 1 — 核心网关与场地通道**：基于 Python `FastMCP` 实现 Streamable HTTP `/mcp` 端点、OAuth 2.1 单用户白名单守卫与 `git worktree` 确定性管理
-- [ ] **Phase 2 — 异步任务队列与 Agy 编码适配器**：实现非阻塞 `job_id` 调度器、日志流落盘、`stop_job` 进程组熔断与 `agy -p` 适配器
-- [ ] **Phase 3 — 真机结合测试探针与本地 Gemini 桥接**：落地 Electron CDP / Playwright 自动化冒烟探针与可选的 `Gemini for macOS` AppleScript 桥接器
-- [ ] **Phase 4 — 手机端总控 Skill 与一键守护脚本**：提供开箱即用的移动端总控 Skill 模板与 macOS `launchd` 部署脚手架
+- [x] **Phase 0 — 架构冻结与 Rust Workspace 契约底座**：确立“一脑双工”职责边界、Rust `splitflow-core` 六大可插拔 Traits、Fail-Closed 路径/回环校验单测与手机端总控 Skill 模板
+- [ ] **Phase 1 — Streamable HTTP 网关与场地通道 (`splitflowd`)**：基于 `axum` + `rmcp` 实现 `/mcp` 端点、GitHub OAuth 2.1 单用户白名单守卫与 `git worktree` 确定性管理适配器
+- [ ] **Phase 2 — Unix 进程组监管器与 Agy 编码适配器**：基于 `tokio::process` 与 `pgid` 实现非阻塞 `job_id` 队列、JSON 事件流落盘、`stop_job` 进程树熔断与 `agy -p` 适配器
+- [ ] **Phase 3 — 原生 CDP 真机探针与本地 Gemini 桥接**：基于 `chromiumoxide` / CDP WebSocket 落地 Electron & Web 零编码额度冒烟探针，以及可选的 `Gemini for macOS` `osascript` 桥接器
+- [ ] **Phase 4 — 一键安装与 `launchd` 守护套件**：提供 `launchd` plist 生成命令、Homebrew 分发配置与端到端联调自检命令（`splitflowd doctor`）
 
 ---
 
