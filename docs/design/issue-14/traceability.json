@@ -2,11 +2,11 @@
   "issue": 14,
   "repository": "lzh840723/SplitFlow",
   "crate": "splitflow-verifier-cdp",
-  "baseline_commit": "d07d3559324dc761d3a3e08a959634d264280a6a",
+  "baseline_commit": "01aedf3c84963bd02e26cf7aaaa5b775df441b31",
   "requirements": [
     {
       "id": "REQ-1",
-      "title": "Four-runtime real-host launcher (Electron + CDP anti-spoofing, Headless Web, BackendService, Cli), loopback-only URL/route SSRF protection, and Unsupported Track B boundary",
+      "title": "Four-runtime real-host launcher (Electron + CDP anti-spoofing, Headless Web, BackendService, Cli), WHATWG-parsed loopback-only URL/route SSRF protection, and Unsupported Track B boundary",
       "design_decisions": [
         "DD-1",
         "DD-2"
@@ -20,13 +20,14 @@
     },
     {
       "id": "REQ-2",
-      "title": "CDP Runtime.exceptionThrown, console.error / Log.entryAdded, merged host stdout/stderr streaming, and PNG screenshot capture isolated inside SPLITFLOW_STATE_DIR/<job_id>/",
+      "title": "CDP Runtime.exceptionThrown, console.error / Log.entryAdded, cross-document & same-document (omitted loaderId + navigatedWithinDocument) navigation, merged host stdout/stderr, and PNG screenshots isolated in SPLITFLOW_STATE_DIR/<job_id>/",
       "design_decisions": [
         "DD-1",
         "DD-3"
       ],
       "test_cases": [
         "TC-02",
+        "TC-03",
         "TC-04"
       ]
     },
@@ -66,6 +67,7 @@
       ],
       "test_cases": [
         "TC-02",
+        "TC-03",
         "TC-04",
         "TC-05",
         "TC-06"
