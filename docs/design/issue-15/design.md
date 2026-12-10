@@ -39,9 +39,9 @@
 | REQ ID | Source AC | Summary |
 | :--- | :--- | :--- |
 | `REQ-1` | AC-1 & Out-of-Scope | Three-stage fail-closed desktop preflight (`SPLITFLOW_ENABLE_MACOS_GEMINI_BRIDGE == true`, active unlocked macOS GUI console session, and target `Gemini.app` existence) plus single-active-GUI-session mutual exclusion and `SplitFlowError::Unsupported` on `dispatch_probe`, guiding fallback to Track A `run_integration_probe`. |
-| `REQ-2` | AC-2 & Out-of-Scope | Zero-injection `osascript` invocation passing a `&'static str` compile-time AppleScript program on `stdin` (`osascript -l AppleScript - <app_name> <compiled_prompt>`) via `on run argv`—never interpolating user text into AppleScript source or invoking `do shell script`—and anchoring report output strictly to `<SPLITFLOW_STATE_DIR>/<job_id>/it-report.json` without touching the target Git worktree. |
-| `REQ-3` | AC-3 | Asynchronous `notify` + bounded-poll report watcher awaiting `<SPLITFLOW_STATE_DIR>/<job_id>/it-report.json`, enforcing symlink/size/PNG-containment guards, mapping structured verdict, UI exceptions, console errors, and screenshots into `JobSnapshot`, and marking `JobStatus::TimedOut` when `timeout_seconds` elapses. |
-| `REQ-4` | AC-4 | Trait-abstracted `DesktopSessionProbe` and `OsascriptExecutor` enabling 100% deterministic headless/cross-platform (`Linux` & `macOS`) unit and integration testing (`cargo test -p splitflow-verifier-macos`). |
+| `REQ-2` | AC-2 & Out-of-Scope | Zero-injection `osascript` invocation passing a `&'static str` compile-time AppleScript program on `stdin` (`osascript -l AppleScript - <app_name> <compiled_prompt>`) via `on run argv`—never interpolating user text into AppleScript source or invoking `do shell script`—and anchoring report output strictly to `<SPLITFLOW_STATE_DIR>/<job_id>/it-report.json` with SHA-256 worktree purity verification. |
+| `REQ-3` | AC-3 | End-to-end deadline- and cancellation-aware background execution (`osascript` + `notify`/ticker `it-report.json` watcher sharing a single dispatch-relative deadline and `CancellationToken`), enforcing symlink/size/PNG-containment guards, mapping verdict/exceptions/screenshots into `JobSnapshot`, and terminating any active `osascript` process group before releasing the GUI session lock. |
+| `REQ-4` | AC-4 | Trait-abstracted `DesktopSessionProbe` and cancellable `OsascriptExecutor` enabling 100% deterministic headless/cross-platform (`Linux` & `macOS`) unit and integration testing (`cargo test -p splitflow-verifier-macos`). |
 
 ---
 
@@ -52,7 +52,7 @@
   - `enabled: bool` (`SPLITFLOW_ENABLE_MACOS_GEMINI_BRIDGE`, default `false`).
   - `app_name: String` (`SPLITFLOW_MACOS_GEMINI_APP_NAME`, default `"Gemini"`; validated at construction: trimmed non-empty, `1..=64` chars, containing no `'/'`, `'\\'`, `'\0'`, control chars, or `".."` -> else `SplitFlowError::ContractViolation`).
   - `state_dir: PathBuf` (`SPLITFLOW_STATE_DIR`, default `~/.splitflow/jobs`, `~/` expanded, created `0o700`, canonicalized into `canonical_state_dir`).
-  - `osascript_timeout: Duration` (default `Duration::from_secs(15)`).
+  - `osascript_timeout: Duration` (default `Duration::from_secs(15)`, always clamped down to the remaining dispatch-relative job deadline!).
   - `report_poll_interval: Duration` (default `Duration::from_millis(200)`, configurable down to `25ms` in tests).
 - **`LocalVerifierAdapter` Identity & Track A Boundary**:
   - `verifier_name(&self) -> &'static str` returns `"macos_gemini_gui"`.
@@ -92,28 +92,37 @@
       - Executes `/usr/sbin/ioreg -n Root -d1 -a` (with `3s` timeout, `Stdio::null()` stdin) and parses plist keys `CGSSessionScreenIsLocked` / `IOConsoleLocked` (any `<true/>` or command error fails closed as `screen_locked = true`).
       - Checks `/Applications/<app_name>.app`, `$HOME/Applications/<app_name>.app`, or `/usr/bin/open -Ra <app_name>` exit `0` (`3s` timeout) for `app_installed`.
 
-### `DD-2`: Compile-Time Static `osascript` Driver & `argv`-Only Parameter Passing (`applescript.rs`)
+### `DD-2`: Compile-Time Static `osascript` Driver, `argv`-Only Delivery & Cancellable Execution (`applescript.rs`)
 - **Compile-Time Enforced `&'static str` Script (`APPLE_SCRIPT_DRIVER`)**:
-  - To make AppleScript source interpolation **unrepresentable in the type system**, `OsascriptInvocation.script_stdin` has type **`&'static str`**:
+  - To make AppleScript source interpolation **unrepresentable in the type system**, `OsascriptInvocation.script_stdin` has type **`&'static str`**, and `OsascriptExecutor::execute` explicitly receives the job's `CancellationToken` (`tokio_util::sync::CancellationToken` or internal cancellation handle) and effective deadline-clamped timeout:
     ```rust
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct OsascriptInvocation {
         pub program: PathBuf,
         pub args: Vec<String>,
         pub script_stdin: &'static str,
+        /// Clamped to `config.osascript_timeout.min(remaining_job_budget)`.
         pub timeout: Duration,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq)]
-    pub struct OsascriptOutput {
-        pub exit_code: Option<i32>,
-        pub stdout: String,
-        pub stderr: String,
+    pub enum OsascriptOutcome {
+        Completed {
+            exit_code: Option<i32>,
+            stdout: String,
+            stderr: String,
+        },
+        TimedOut,
+        Cancelled,
     }
 
     #[async_trait]
     pub trait OsascriptExecutor: Send + Sync {
-        async fn execute(&self, invocation: OsascriptInvocation) -> SplitFlowResult<OsascriptOutput>;
+        async fn execute(
+            &self,
+            invocation: OsascriptInvocation,
+            cancel_rx: tokio::sync::watch::Receiver<bool>,
+        ) -> SplitFlowResult<OsascriptOutcome>;
     }
     ```
   - **`const APPLE_SCRIPT_DRIVER: &'static str`**:
@@ -123,6 +132,7 @@
     - `program`: `PathBuf::from("/usr/bin/osascript")`
     - `args`: `vec!["-l".into(), "AppleScript".into(), "-".into(), config.app_name.clone(), compiled_prompt]`
     - `script_stdin`: `APPLE_SCRIPT_DRIVER`
+    - `timeout`: `config.osascript_timeout.min(job_deadline.saturating_duration_since(Instant::now()))`
     - Because `osascript` reads the script exclusively from `stdin` (`"-"`) and passes everything after `"-"` as literal `AppleScript` `text` elements in `argv`, arbitrary double quotes `"`, single quotes `'`, backslashes `\`, newlines `\n`, AppleScript keywords, shell metacharacters `` `$(...)` ``, and Unicode inside `test_playbook` are **never parsed as code**.
 - **Structured Playbook Prompt Envelope (`compile_gui_playbook_prompt`)**:
   - Wraps `spec.test_playbook` with deterministic execution & atomic output instructions pointing strictly outside the worktree:
@@ -139,18 +149,21 @@
       }
       ```
     - Explicit rule: *"Do NOT create or modify any files inside `<worktree_path>`."*
-- **Production `SystemOsascriptExecutor`**:
-  - Spawns `/usr/bin/osascript` via `tokio::process::Command` with `process_group(0)`, `kill_on_drop(true)`, `stdin(Stdio::piped())`, `stdout(Stdio::piped())`, `stderr(Stdio::piped())`, writes `invocation.script_stdin.as_bytes()` to child `stdin` and closes `stdin` (`drop(stdin)` so `osascript` begins executing immediately!), and enforces `tokio::time::timeout(invocation.timeout, ...)` (killing `-pgid` with `SIGKILL` on timeout).
+- **Production `SystemOsascriptExecutor` (Kill-Before-Return Guarantee)**:
+  - Spawns `/usr/bin/osascript` via `tokio::process::Command` with `process_group(0)` (`pgid == leader_pid`), `kill_on_drop(true)`, `stdin(Stdio::piped())`, `stdout(Stdio::piped())`, `stderr(Stdio::piped())`, writes `invocation.script_stdin.as_bytes()` to child `stdin`, and drops `stdin`.
+  - Races leader exit (`waitid(..., WEXITED | WNOWAIT)`) against `cancel_rx` becoming `true` and `tokio::time::sleep(invocation.timeout)`.
+  - If `cancel_rx` fires or `invocation.timeout` elapses while `osascript` is still running, immediately sends `unsafe { libc::kill(-pgid, libc::SIGKILL) }` (while `leader_pid` is still un-reaped!) and awaits `child.wait().await` **before returning** `OsascriptOutcome::Cancelled` or `OsascriptOutcome::TimedOut`, guaranteeing the script stops sending GUI events before the active GUI slot can be released.
 
 ### `DD-3`: Asynchronous Atomic Report Watcher & Fail-Closed Snapshot Mapping (`report_watcher.rs`)
-- **Hybrid `notify` + Fallback Ticker Watcher (`watch_for_report`)**:
-  - Registers a `notify::RecommendedWatcher` on `<job_dir>` (non-recursive) forwarding filesystem events into a `tokio::sync::mpsc::channel`, paired with a periodic fallback check every `config.report_poll_interval` (default `200ms`, ensuring zero missed events even if macOS FSEvents/kqueue coalesces rapid `tmp -> it-report.json` renames) and raced against `stop_token.cancelled()` and `tokio::time::sleep(Duration::from_secs(spec.timeout_seconds))`.
+- **Unified Dispatch-Relative Deadline (`watch_for_report`)**:
+  - Receives the **same `job_deadline: tokio::time::Instant`** computed at job start (using `remaining = job_deadline.saturating_duration_since(Instant::now())`, never resetting the timeout after `osascript` finishes!) and the **same `cancel_rx: watch::Receiver<bool>`**.
+  - Registers a `notify::RecommendedWatcher` on `<job_dir>` (non-recursive) forwarding filesystem events into a `tokio::sync::mpsc::channel`, paired with a periodic fallback check every `config.report_poll_interval` (default `200ms`) and raced against `cancel_rx` and `tokio::time::sleep_until(job_deadline)`.
 - **Safe Report Reading, Partial-Write Settle & Containment Checks**:
   1. When `<job_dir>/it-report.json` is detected via `std::fs::symlink_metadata(&report_path)`:
      - If `meta.file_type().is_symlink()` or `!meta.file_type().is_file()` -> immediately fail closed (`JobStatus::Failed`, `"it-report.json must be a regular non-symlink file"`).
      - If `meta.len() > 2 * 1024 * 1024` (`2 MiB`) -> immediately fail closed (`JobStatus::Failed`, `"it-report.json exceeds 2 MiB size limit"`).
   2. **Non-Atomic Writer Settle Retry**:
-     - If `meta.len() == 0` or `serde_json::from_slice::<GuiVerificationReport>(&bytes)` fails with an EOF syntax error (`err.is_eof()`), retry up to 3 times spaced `80ms` apart in case the writer flushed in multiple chunks without atomic rename; if it still fails to deserialize after retries (or fails with a structural/type schema error), **immediately fail closed (`JobStatus::Failed`)** with the parse error recorded in `uncaught_exceptions` rather than stalling until `timeout_seconds`!
+     - If `meta.len() == 0` or `serde_json::from_slice::<GuiVerificationReport>(&bytes)` fails with an EOF syntax error (`err.is_eof()`), retry up to 3 times spaced `80ms` apart (bounded by `job_deadline` and `cancel_rx`) in case the writer flushed in multiple chunks without atomic rename; if it still fails to deserialize after retries (or fails with a structural/type schema error), **immediately fail closed (`JobStatus::Failed`)** with the parse error recorded in `uncaught_exceptions` rather than stalling until `job_deadline`!
   3. **Screenshot Path Containment & PNG Signature Guard**:
      - For every `raw_shot` in `report.screenshot_paths`:
        - Reject empty paths or paths containing `'\0'`. Resolve relative paths against `<job_dir>` (`job_dir.join(raw_shot)`) or accept absolute paths, check `!std::fs::symlink_metadata(&candidate)?.file_type().is_symlink()`, canonicalize via `std::fs::canonicalize(&candidate)`, and **require `canonical_shot.starts_with(&job_dir)`** (blocking arbitrary local file exfiltration like `"/Users/x/.ssh/id_rsa"` or paths inside `worktree_path`!), `is_file()`, and leading 8-byte PNG signature `\x89PNG\r\n\x1a\n`.
@@ -162,16 +175,34 @@
   - `snapshot.screenshot_paths = validated_canonical_png_paths`
   - Append `[gui-report] verdict=<verdict>: <summary>` to `<job_dir>/output.log`.
   - **Terminal Status Rule**:
-    - `JobStatus::Succeeded` **if and only if** `osascript` exited `Some(0)` **AND** `report.verdict == GuiVerdict::Passed` **AND** `report.ui_exceptions.is_empty()` **AND** `report.console_errors.is_empty()` **AND** `WorktreePuritySnapshot` confirms zero files were added/mutated in `canonical_worktree`!
-    - Otherwise `JobStatus::Failed` (or `JobStatus::TimedOut` when `timeout_seconds` expires without a report, or `JobStatus::Stopped` when cancelled via `stop_job`).
+    - `JobStatus::Stopped` if `cancel_rx` fired during either `osascript` execution or report watching.
+    - `JobStatus::TimedOut` if `job_deadline` expired during either `osascript` execution (when `spec.timeout_seconds <= osascript_timeout`) or report watching.
+    - `JobStatus::Succeeded` **if and only if** `osascript` completed with `exit_code == Some(0)` **AND** `report.verdict == GuiVerdict::Passed` **AND** `report.ui_exceptions.is_empty()` **AND** `report.console_errors.is_empty()` **AND** `WorktreePuritySnapshot::verify_unchanged` (`DD-4`) confirms zero commits and zero file-content mutations in `canonical_worktree`!
+    - Otherwise `JobStatus::Failed`.
 
-### `DD-4`: Decoupled Async Job Lifecycle & `JobSupervisor` Support (`supervisor.rs`, `verifier.rs`)
+### `DD-4`: End-to-End Lifecycle Coordination, Content-Fingerprinted Worktree Purity & `JobSupervisor` (`supervisor.rs`, `verifier.rs`)
+- **Content-Fingerprinted Worktree Purity Guard (`WorktreePuritySnapshot`)**:
+  - Capturing raw `git status --porcelain` lines alone is insufficient when pre-existing modified or untracked files exist in the worktree (e.g. an uncommitted `draft.txt` mutated in place keeps the same `"?? draft.txt"` porcelain line).
+  - `WorktreePuritySnapshot::capture(&canonical_worktree)` records:
+    1. `pre_head`: 40-hex SHA from `git -C <canonical_worktree> rev-parse --verify HEAD^{commit}`.
+    2. `pre_entries: BTreeMap<String, PreEntryFingerprint>`: scan `git -C <canonical_worktree> status --porcelain=v1 -z -uall --ignored=matching` (exempting only non-symlink standard build-cache directories `{"target", "node_modules", ".next", "dist", "build", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".turbo", ".parcel-cache", "coverage"}` and expanding non-exempt ignored directories bounded to `4,096` entries). For every pre-existing dirty, untracked, or non-exempt ignored relative path `p`, record `(index_stage_oid: Option<String>, disk_state: DiskFingerprint)` where `DiskFingerprint` is `Missing`, `Symlink(PathBuf)`, `RegularFile { len: u64, sha256: [u8; 32] }`, or `Other`.
+  - `verify_unchanged(&self, &canonical_worktree) -> Vec<String>` re-captures `post_head` and `post_entries`:
+    - If `post_head != self.pre_head` (or any `git` command fails), records `HEAD` mutation violation.
+    - Compares `self.pre_entries` and `post_entries`: any added path, deleted path, staged-index OID change, or SHA-256 / symlink-target change on an existing dirty/untracked/ignored file is returned in `worktree_polluted_files` (recording `metadata["worktree_polluted_files"]` and forcing `JobStatus::Failed`).
 - **`MacOsGeminiGuiVerifier<P: DesktopSessionProbe, E: OsascriptExecutor>`**:
   - `dispatch_gui_playbook(&self, spec: GuiPlaybookSpec) -> SplitFlowResult<String>`:
-    1. Runs contract validation & 4 preflight gates (`DD-1`) synchronously.
-    2. Captures `WorktreePuritySnapshot` (`git status --porcelain=v1 -z -uall --ignored=matching` on `canonical_worktree`), creates `<job_dir>` (`0o700`) and `<job_dir>/screenshots/` (`0o700`), writes `QUEUED` -> `RUNNING` `snapshot.json`, records the active GUI job slot, spawns the background async task (`executor.execute(invocation)` -> `watch_for_report` -> `WorktreePuritySnapshot` check -> atomic terminal `snapshot.json` write -> clear active GUI job slot), and immediately returns `Ok(job_id)`.
+    1. Runs contract validation & 4 preflight gates (`DD-1`) synchronously, atomically claiming the single active GUI session slot (with an RAII `ActiveGuiSlotGuard` held by the spawned background task so the slot is guaranteed to be released **only after** `executor.execute` and `watch_for_report` have fully terminated!).
+    2. Captures `WorktreePuritySnapshot::capture(&canonical_worktree)`, creates `<job_dir>` (`0o700`) and `<job_dir>/screenshots/` (`0o700`), writes `QUEUED` -> `RUNNING` `snapshot.json`, records `job_deadline = Instant::now() + Duration::from_secs(spec.timeout_seconds)` and a per-job `cancel_tx / cancel_rx` (`watch::channel(false)`).
+    3. Spawns the background supervisor task holding `ActiveGuiSlotGuard`:
+       - Step A: Runs `executor.execute(invocation_with_clamped_timeout, cancel_rx.clone()).await`:
+         - `Cancelled` -> finalize `JobStatus::Stopped`.
+         - `TimedOut` -> if `Instant::now() >= job_deadline`, finalize `JobStatus::TimedOut`; else finalize `JobStatus::Failed` (`"osascript execution timed out"`).
+         - `Completed { exit_code != Some(0), stderr, .. }` or `Err(e)` -> finalize `JobStatus::Failed`.
+       - Step B (on `Completed { exit_code: Some(0) }`): Runs `watch_for_report(&job_dir, job_deadline, cancel_rx)`.
+       - Step C: Runs `purity.verify_unchanged(&canonical_worktree)` (downgrading `Succeeded -> Failed` if non-empty), writes terminal `snapshot.json` atomically, publishes final snapshot, and drops `ActiveGuiSlotGuard`.
+    4. Immediately returns `Ok(job_id)`.
 - **`GuiJobSupervisor`**:
-  - Implements `splitflow_core::JobSupervisor` (`poll` & `stop`) backed by `<canonical_state_dir>/<job_id>/{snapshot.json, output.log}` with strict `validate_job_id` (`^[a-zA-Z0-9_-]{1,64}$`), `<= 200`-line `log_tail`, and `CancellationToken` cancellation on `stop(job_id, reason)`.
+  - Implements `splitflow_core::JobSupervisor` (`poll` & `stop`) backed by `<canonical_state_dir>/<job_id>/{snapshot.json, output.log}` with strict `validate_job_id` (`^[a-zA-Z0-9_-]{1,64}$`) and `<= 200`-line `log_tail`. Calling `stop(job_id, reason)` sends `true` on `cancel_tx`, awaits terminal completion of the background task (ensuring any running `osascript` has been killed and `ActiveGuiSlotGuard` released!), and returns the finalized `JobSnapshot`.
 
 ### `DD-5`: Workspace Dependencies & Crate Structure
 - Root `Cargo.toml`:

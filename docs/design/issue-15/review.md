@@ -11,7 +11,7 @@
   - `crates/splitflow-core/src/error.rs` (`SplitFlowError`)
   - `crates/splitflowd/src/tools.rs` (`dispatch_local_gemini_gui` lines 400-443)
   - `contracts/mcp-tools.schema.json` & `.env.example`
-- **Verdict**: **APPROVED**
+- **Verdict**: **APPROVED** (including resolution of both PR #29 Codex Review inline findings)
 
 ---
 
@@ -21,17 +21,17 @@
    - `verifier_name` (`"macos_gemini_gui"`), `dispatch_gui_playbook`, and `dispatch_probe` (`Err(SplitFlowError::Unsupported)`) match `crates/splitflow-core/src/traits.rs` verbatim.
    - Reconciles `crates/splitflowd/src/tools.rs` (`report_relpath: ".splitflow/gui-report-issue-<N>.json"`) with Issue `#15`'s strict zero-worktree-pollution rule: `DD-1` validates `report_relpath` against traversal attacks while always writing and watching `<SPLITFLOW_STATE_DIR>/<job_id>/it-report.json` (`TC-02`, `TC-04`).
 2. **Cross-Platform CI Testability (`PASS`)**:
-   - Abstracting `DesktopSessionProbe` and `OsascriptExecutor` (`DD-1`, `DD-2`) allows the full test suite (`TC-01`..`TC-06`) to compile and run on headless Linux CI sandboxes as well as macOS (`#[cfg(target_os = "macos")]` scoped strictly to `SystemMacOsDesktopProbe`).
+   - Abstracting `DesktopSessionProbe` and cancellable `OsascriptExecutor` (`DD-1`, `DD-2`) allows the full test suite (`TC-01`..`TC-06`) to compile and run on headless Linux CI sandboxes as well as macOS.
 
-## 2. Security, Concurrency & Watcher Reliability Audit
+## 2. Security, Concurrency & Lifecycle Audit (Including PR #29 Review Closure)
 
-1. **Compile-Time Uninterpolated AppleScript (`&'static str` + `on run argv`) (`PASS`)**:
-   - `OsascriptInvocation.script_stdin` is typed as `&'static str` (`APPLE_SCRIPT_DRIVER`) with zero `do shell script` calls, passing `app_name` and `compiled_prompt` solely as OS `argv` items after `"-"` (`osascript -l AppleScript - <app_name> <prompt>`), eliminating quote/newline escaping bugs and command injection (`TC-03`).
-2. **Single-Active-GUI-Session Mutual Exclusion (`PASS`)**:
-   - Prevents concurrent GUI playbooks from colliding on macOS foreground focus, keystrokes, or clipboard state (`DD-1` Gate ④, `TC-02`).
-3. **Hybrid `notify` + Ticker Watcher & Screenshot Path Exfiltration Guard (`PASS`)**:
-   - Pairing `notify::RecommendedWatcher` with a `200ms` fallback ticker prevents macOS FSEvents/kqueue rename coalescing hangs; partial-EOF settle retries prevent split-write races while failing fast on malformed JSON; and every entry in `report.screenshot_paths` must canonicalize inside `<SPLITFLOW_STATE_DIR>/<job_id>/` as a non-symlink regular file with `\x89PNG` magic bytes (`TC-04`, `TC-05`).
+1. **Unified Dispatch-Relative Deadline & Cancellation Across `osascript` and Report Watcher (`PASS` — closes P2 #1 on `DD-2`/`DD-4`)**:
+   - A single dispatch-relative `job_deadline` and `cancel_rx` govern both `OsascriptExecutor::execute` (clamping `invocation.timeout = config.osascript_timeout.min(remaining_job_budget)` and killing `-pgid` + awaiting `child.wait()` before returning) and `watch_for_report`. `ActiveGuiSlotGuard` is only dropped after executor termination and watcher cleanup complete (`TC-06(2)(3)`).
+2. **SHA-256 Content-Fingerprinted `WorktreePuritySnapshot` (`PASS` — closes P2 #2 on `DD-4`)**:
+   - `WorktreePuritySnapshot` captures `pre_head` plus `(index_stage_oid, DiskFingerprint)` (SHA-256 for regular files, target path for symlinks) across `git status --porcelain=v1 -z -uall --ignored=matching` (exempting only non-symlink standard build caches). In-place mutations to pre-existing untracked or modified files inside the worktree are deterministically detected and force `JobStatus::Failed` (`TC-04`, `TC-05(e)`).
+3. **Compile-Time Uninterpolated AppleScript (`&'static str` + `on run argv`) & Screenshot Exfiltration Guard (`PASS`)**:
+   - `OsascriptInvocation.script_stdin` is `&'static str` with zero `do shell script` calls, and `report.screenshot_paths` must canonicalize inside `<SPLITFLOW_STATE_DIR>/<job_id>/` as regular `\x89PNG` files (`TC-03`, `TC-05(d)`).
 
 ## 3. Traceability & Independent Oracle Check
 
-- All requirements `REQ-1`..`REQ-4` trace cleanly to `DD-1`..`DD-5` and `TC-01`..`TC-06` with zero orphan nodes. Ready for PR submission.
+- All requirements `REQ-1`..`REQ-4` trace cleanly to `DD-1`..`DD-5` and `TC-01`..`TC-06` with zero orphan nodes. Ready for merge into `main`.
