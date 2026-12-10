@@ -1,0 +1,22 @@
+# Environment & Secrets
+.env
+.env.local
+*.pem
+*.key
+
+# Runtime State & Job Logs
+.splitflow/
+logs/
+artifacts/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# macOS
+.DS_Store

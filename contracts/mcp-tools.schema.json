@@ -1,0 +1,129 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SplitFlow MCP Tool Contracts",
+  "description": "Three-channel MCP tool definitions exposed to the Cloud Brain (e.g., Mobile Gemini App).",
+  "tools": [
+    {
+      "name": "workspace_prepare",
+      "channel": "workspace_deterministic",
+      "description": "Create or reuse an isolated sibling git worktree for an issue, install frozen dependencies, and verify pre-coding readiness (0 AI tokens).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "repo": { "type": "string", "description": "Local repository directory name." },
+          "issue_number": { "type": "integer", "minimum": 1 },
+          "branch": { "type": "string", "description": "Target feature branch name." },
+          "install_deps": { "type": "boolean", "default": true }
+        },
+        "required": ["repo", "issue_number", "branch"]
+      }
+    },
+    {
+      "name": "workspace_inspect",
+      "channel": "workspace_deterministic",
+      "description": "Read-only inspection of local worktrees, git diff summary, or specific local log files.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "repo": { "type": "string" },
+          "issue_number": { "type": "integer", "minimum": 1 },
+          "log_relpath": { "type": "string", "description": "Optional relative log path inside the worktree." },
+          "tail_lines": { "type": "integer", "default": 50, "maximum": 200 }
+        },
+        "required": ["repo"]
+      }
+    },
+    {
+      "name": "workspace_cleanup",
+      "channel": "workspace_deterministic",
+      "description": "Remove the isolated issue worktree and temporary local branch after remote PR merge, then fast-forward local main.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "repo": { "type": "string" },
+          "issue_number": { "type": "integer", "minimum": 1 },
+          "sync_main": { "type": "boolean", "default": true }
+        },
+        "required": ["repo", "issue_number"]
+      }
+    },
+    {
+      "name": "run_integration_probe",
+      "channel": "local_verification",
+      "description": "Asynchronously launch the real application host (Electron + CDP, Headless Web, Backend, or CLI) in the issue worktree, collect console/process logs and UI screenshots without consuming Antigravity tokens. Returns job_id immediately.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "repo": { "type": "string" },
+          "issue_number": { "type": "integer", "minimum": 1 },
+          "runtime_kind": { "type": "string", "enum": ["electron", "web", "backend_service", "cli"] },
+          "routes_or_scenarios": { "type": "array", "items": { "type": "string" } },
+          "capture_screenshots": { "type": "boolean", "default": true }
+        },
+        "required": ["repo", "issue_number", "runtime_kind"]
+      }
+    },
+    {
+      "name": "dispatch_local_gemini_gui",
+      "channel": "local_verification",
+      "description": "Optional GUI bridge: dispatch an exploratory integration/UI verification prompt to the local Gemini for macOS app and watch for its structured report file. Returns job_id immediately.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "repo": { "type": "string" },
+          "issue_number": { "type": "integer", "minimum": 1 },
+          "test_playbook": { "type": "string", "description": "Step-by-step UI verification instructions for local Gemini.app." }
+        },
+        "required": ["repo", "issue_number", "test_playbook"]
+      }
+    },
+    {
+      "name": "dispatch_coder_job",
+      "channel": "focused_coding",
+      "description": "Asynchronously invoke the headless coding engine (default: Antigravity `agy -p`) inside the isolated issue worktree. Requires a frozen spec and explicit allowed_paths. Returns job_id immediately.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "repo": { "type": "string" },
+          "issue_number": { "type": "integer", "minimum": 1 },
+          "spec_path": { "type": "string", "description": "Relative path to the approved design/spec document inside the worktree." },
+          "allowed_paths": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "type": "string" },
+            "description": "Strict relative file/directory prefixes the coding agent is permitted to modify."
+          },
+          "instruction": { "type": "string", "description": "Concise deterministic implementation or targeted hotfix instruction." },
+          "engine": { "type": "string", "enum": ["agy", "claude", "codex"], "default": "agy" }
+        },
+        "required": ["repo", "issue_number", "spec_path", "allowed_paths", "instruction"]
+      }
+    },
+    {
+      "name": "poll_job",
+      "channel": "job_control",
+      "description": "Poll the current status, modified files, error assertions, screenshots, and log tail of an asynchronous coding or verification job.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "job_id": { "type": "string" },
+          "tail_lines": { "type": "integer", "default": 40, "maximum": 200 }
+        },
+        "required": ["job_id"]
+      }
+    },
+    {
+      "name": "stop_job",
+      "channel": "job_control",
+      "description": "Immediately terminate a running or runaway background job process group to conserve coding tokens and clean up spawned local servers.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "job_id": { "type": "string" },
+          "reason": { "type": "string", "default": "user_requested" }
+        },
+        "required": ["job_id"]
+      }
+    }
+  ]
+}
