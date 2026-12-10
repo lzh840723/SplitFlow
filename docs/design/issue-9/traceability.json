@@ -1,0 +1,38 @@
+{
+  "issue": 9,
+  "repository": "lzh840723/SplitFlow",
+  "crate": "splitflow-auth",
+  "baseline_commit": "9e8e696523ae6f041e4cfa98be182cf731c17812",
+  "requirements": [
+    {
+      "id": "REQ-1",
+      "title": "RFC 9728 Protected Resource Metadata and OAuth 2.1 Authorization Server Metadata",
+      "design_decisions": ["DD-1"],
+      "test_cases": ["TC-01", "TC-02"]
+    },
+    {
+      "id": "REQ-2",
+      "title": "GitHub OAuth 2.1 Authorization Code + PKCE (S256) exchange with confused-deputy protection and case-insensitive single-user/allowlist enforcement",
+      "design_decisions": ["DD-2", "DD-3", "DD-5"],
+      "test_cases": ["TC-03", "TC-04", "TC-05", "TC-06", "TC-13"]
+    },
+    {
+      "id": "REQ-3",
+      "title": "HMAC-SHA256 Bearer JWT issuance, injected-clock expiration verification, strict claims check, and live allowlist check",
+      "design_decisions": ["DD-4"],
+      "test_cases": ["TC-07", "TC-08", "TC-09"]
+    },
+    {
+      "id": "REQ-4",
+      "title": "Fail-closed local_bearer_dev_only guardrail blocking non-local ingress modes",
+      "design_decisions": ["DD-5"],
+      "test_cases": ["TC-10", "TC-11"]
+    },
+    {
+      "id": "REQ-5",
+      "title": "Workspace crate isolation and deterministic offline unit test suite",
+      "design_decisions": ["DD-6"],
+      "test_cases": ["TC-12"]
+    }
+  ]
+}
