@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<!--
+  SplitFlow macOS LaunchAgent Template (com.splitflow.daemon)
+  Recommended: generate a host-specific plist with:
+    splitflowd print-launchd --env-file /Users/YOUR_USER/.splitflow/.env --caffeinate \
+      --output ~/Library/LaunchAgents/com.splitflow.daemon.plist
+  Load & start manually (never auto-installed by splitflowd):
+    mkdir -p ~/Library/Logs/splitflow
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.splitflow.daemon.plist
+    launchctl kickstart -k gui/$(id -u)/com.splitflow.daemon
+  Unload:
+    launchctl bootout gui/$(id -u)/com.splitflow.daemon
+-->
+<dict>
+    <key>Label</key>
+    <string>com.splitflow.daemon</string>
+    <key>ProgramArguments</key>
+    <array>
+        <!-- Optional: prepend "/usr/bin/caffeinate" and "-s" to keep AC-powered Macs awake -->
+        <string>/usr/local/bin/splitflowd</string>
+        <string>serve</string>
+        <string>--env-file</string>
+        <string>/Users/YOUR_USER/.splitflow/.env</string>
+    </array>
+    <key>WorkingDirectory</key>
+    <string>/Users/YOUR_USER</string>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>/Users/YOUR_USER/Library/Logs/splitflow/splitflowd.out.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/YOUR_USER/Library/Logs/splitflow/splitflowd.err.log</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <key>HOME</key>
+        <string>/Users/YOUR_USER</string>
+    </dict>
+</dict>
+</plist>

@@ -24,6 +24,7 @@ async-trait = "0.1"
 axum = "0.8"
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+clap = { version = "4.5", features = ["derive"] }
 dotenvy = "0.15"
 futures-util = "0.3"
 jsonwebtoken = "9"
@@ -48,3 +49,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2.5"
 uuid = { version = "1", features = ["v4"] }
 splitflow-core = { path = "crates/splitflow-core" }
+splitflow-auth = { path = "crates/splitflow-auth" }
+splitflow-workspace = { path = "crates/splitflow-workspace" }
+splitflow-supervisor = { path = "crates/splitflow-supervisor" }
+splitflow-coder = { path = "crates/splitflow-coder" }
+splitflow-verifier-cdp = { path = "crates/splitflow-verifier-cdp" }
+splitflow-verifier-macos = { path = "crates/splitflow-verifier-macos" }

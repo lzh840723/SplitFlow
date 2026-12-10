@@ -130,6 +130,10 @@ pub struct DaemonConfig {
     pub github_oauth_client_secret: Option<RedactedSecret>,
     pub allowed_github_users: Vec<String>,
     pub jwt_signing_secret: Option<RedactedSecret>,
+    pub allowed_redirect_uris: Option<String>,
+    pub allowed_client_ids: Option<String>,
+    pub jwt_ttl_seconds: u64,
+    pub dev_bearer_token: Option<RedactedSecret>,
 
     // Section 4: Workspace & Git Worktree Isolation
     pub repo_roots: Vec<PathBuf>,
@@ -145,12 +149,18 @@ pub struct DaemonConfig {
     // Section 6: Focused Coding Engine
     pub default_coder_engine: CoderEngineKind,
     pub agy_bin: PathBuf,
+    pub claude_bin: PathBuf,
+    pub codex_bin: PathBuf,
+    pub custom_coder_bin: Option<PathBuf>,
     pub coder_max_runtime_seconds: u64,
     pub require_frozen_spec: bool,
 
     // Section 7: Async Job Completion Notification Hook
     pub notify_provider: NotifyProviderKind,
     pub notify_webhook_url: Option<String>,
+    pub notify_bearer_token: Option<RedactedSecret>,
+    pub notify_line_to: Option<String>,
+    pub notify_telegram_chat_id: Option<String>,
 }
 
 impl DaemonConfig {
@@ -233,6 +243,17 @@ impl DaemonConfig {
             .unwrap_or_default();
         let jwt_signing_secret =
             get_nonempty(&get, "SPLITFLOW_JWT_SIGNING_SECRET").map(RedactedSecret::new);
+        let allowed_redirect_uris = get_nonempty(&get, "SPLITFLOW_ALLOWED_REDIRECT_URIS");
+        let allowed_client_ids = get_nonempty(&get, "SPLITFLOW_ALLOWED_CLIENT_IDS");
+        let jwt_ttl_seconds = parse_u64_range(
+            get_nonempty(&get, "SPLITFLOW_JWT_TTL_SECONDS").as_deref(),
+            "SPLITFLOW_JWT_TTL_SECONDS",
+            3600,
+            60,
+            86400,
+        )?;
+        let dev_bearer_token =
+            get_nonempty(&get, "SPLITFLOW_DEV_BEARER_TOKEN").map(RedactedSecret::new);
 
         // Section 4: Workspace & Git Worktree Isolation
         let repo_roots_raw = get_nonempty(&get, "SPLITFLOW_REPO_ROOTS")
@@ -300,6 +321,19 @@ impl DaemonConfig {
             get_nonempty(&get, "SPLITFLOW_AGY_BIN").unwrap_or_else(|| "/usr/local/bin/agy".into());
         let agy_bin = expand_tilde_path(&agy_bin_raw, "SPLITFLOW_AGY_BIN", &get)?;
 
+        let claude_bin_raw =
+            get_nonempty(&get, "SPLITFLOW_CLAUDE_BIN").unwrap_or_else(|| "claude".into());
+        let claude_bin = expand_tilde_path(&claude_bin_raw, "SPLITFLOW_CLAUDE_BIN", &get)?;
+
+        let codex_bin_raw =
+            get_nonempty(&get, "SPLITFLOW_CODEX_BIN").unwrap_or_else(|| "codex".into());
+        let codex_bin = expand_tilde_path(&codex_bin_raw, "SPLITFLOW_CODEX_BIN", &get)?;
+
+        let custom_coder_bin = match get_nonempty(&get, "SPLITFLOW_CUSTOM_CODER_BIN") {
+            Some(raw) => Some(expand_tilde_path(&raw, "SPLITFLOW_CUSTOM_CODER_BIN", &get)?),
+            None => None,
+        };
+
         let coder_max_runtime_seconds = parse_u64_range(
             get_nonempty(&get, "SPLITFLOW_CODER_MAX_RUNTIME_SECONDS").as_deref(),
             "SPLITFLOW_CODER_MAX_RUNTIME_SECONDS",
@@ -326,6 +360,10 @@ impl DaemonConfig {
         };
 
         let notify_webhook_url = get_nonempty(&get, "SPLITFLOW_NOTIFY_WEBHOOK_URL");
+        let notify_bearer_token =
+            get_nonempty(&get, "SPLITFLOW_NOTIFY_BEARER_TOKEN").map(RedactedSecret::new);
+        let notify_line_to = get_nonempty(&get, "SPLITFLOW_NOTIFY_LINE_TO");
+        let notify_telegram_chat_id = get_nonempty(&get, "SPLITFLOW_NOTIFY_TELEGRAM_CHAT_ID");
         if notify_provider == NotifyProviderKind::Webhook {
             let url_str = notify_webhook_url.as_deref().ok_or_else(|| {
                 SplitFlowError::ContractViolation(
@@ -357,6 +395,10 @@ impl DaemonConfig {
             github_oauth_client_secret,
             allowed_github_users,
             jwt_signing_secret,
+            allowed_redirect_uris,
+            allowed_client_ids,
+            jwt_ttl_seconds,
+            dev_bearer_token,
             repo_roots,
             worktree_prefix,
             workflow_checker_bin,
@@ -366,10 +408,16 @@ impl DaemonConfig {
             macos_gemini_app_name,
             default_coder_engine,
             agy_bin,
+            claude_bin,
+            codex_bin,
+            custom_coder_bin,
             coder_max_runtime_seconds,
             require_frozen_spec,
             notify_provider,
             notify_webhook_url,
+            notify_bearer_token,
+            notify_line_to,
+            notify_telegram_chat_id,
         })
     }
 

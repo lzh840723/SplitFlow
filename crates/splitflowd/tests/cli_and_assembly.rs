@@ -1,0 +1,1083 @@
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command as StdCommand;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use clap::Parser;
+use reqwest::redirect::Policy;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use splitflow_auth::{GitHubOAuthClient, SplitFlowAuthGuard, SystemClock};
+use splitflow_core::{
+    CoderEngineKind, CoderTaskSpec, JobSnapshot, JobStatus, SplitFlowError, SplitFlowResult,
+    WorktreeContext,
+};
+use splitflowd::{
+    build_auth_config, build_production_adapters_with_auth_guard, build_router_with_oauth,
+    load_env_file, render_launchd_plist, run_doctor, CheckSeverity, CliCommand, DaemonConfig,
+    GatewayState, LaunchdOptions, SplitFlowCli,
+};
+use tempfile::TempDir;
+use tokio::net::TcpListener;
+use tokio_util::sync::CancellationToken;
+use url::Url;
+
+const TEST_JWT_SECRET: &str = "0123456789abcdef0123456789abcdef";
+const TEST_CLIENT_ID: &str = "gemini-mobile-mcp";
+const TEST_REDIRECT_URI: &str = "https://client.example.com/oauth/callback";
+
+struct StubGitHubClient {
+    login: String,
+}
+
+#[async_trait]
+impl GitHubOAuthClient for StubGitHubClient {
+    async fn exchange_code_for_login(
+        &self,
+        _github_code: &str,
+        _redirect_uri: &str,
+    ) -> SplitFlowResult<String> {
+        Ok(self.login.clone())
+    }
+}
+
+struct GitFixture {
+    _tmp: TempDir,
+    roots_dir: PathBuf,
+    state_dir: PathBuf,
+    fake_agy: PathBuf,
+}
+
+impl GitFixture {
+    fn new(agy_script: &str) -> Self {
+        let tmp = TempDir::new().expect("create tempdir");
+        let base = fs::canonicalize(tmp.path()).expect("canonicalize tempdir");
+        let origin_dir = base.join("origin");
+        let origin_bare = origin_dir.join("DemoRepo.git");
+        let roots_dir = base.join("roots");
+        let repo_dir = roots_dir.join("DemoRepo");
+        let state_dir = base.join("state");
+        let bin_dir = base.join("bin");
+        let fake_agy = bin_dir.join("agy");
+
+        fs::create_dir_all(&origin_dir).unwrap();
+        fs::create_dir_all(&roots_dir).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+
+        git_ok(
+            &origin_dir,
+            &["init", "--bare", "--initial-branch=main", "DemoRepo.git"],
+        );
+        git_ok(
+            &roots_dir,
+            &[
+                "clone",
+                origin_bare.to_str().unwrap(),
+                repo_dir.to_str().unwrap(),
+            ],
+        );
+        git_ok(&repo_dir, &["config", "user.email", "test@splitflow.local"]);
+        git_ok(&repo_dir, &["config", "user.name", "SplitFlow Test"]);
+        git_ok(&repo_dir, &["checkout", "-B", "main"]);
+        fs::create_dir_all(repo_dir.join("docs/design/issue-16")).unwrap();
+        fs::write(repo_dir.join("README.md"), "# DemoRepo\n").unwrap();
+        fs::write(
+            repo_dir.join("docs/design/issue-16/design.md"),
+            "# Frozen Spec for Issue #16\n",
+        )
+        .unwrap();
+        fs::create_dir_all(repo_dir.join("src")).unwrap();
+        fs::write(repo_dir.join("src/app.txt"), "initial\n").unwrap();
+        git_ok(&repo_dir, &["add", "."]);
+        git_ok(&repo_dir, &["commit", "-m", "initial commit"]);
+        git_ok(&repo_dir, &["push", "-u", "origin", "main"]);
+        git_ok(&origin_bare, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        git_ok(&repo_dir, &["remote", "set-head", "origin", "main"]);
+
+        fs::write(&fake_agy, agy_script).unwrap();
+        fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
+
+        Self {
+            _tmp: tmp,
+            roots_dir,
+            state_dir,
+            fake_agy,
+        }
+    }
+
+    fn base_env(&self, public_base_url: &str) -> HashMap<String, String> {
+        let mut env = HashMap::new();
+        env.insert("SPLITFLOW_HOST".into(), "127.0.0.1".into());
+        env.insert("SPLITFLOW_PORT".into(), "8765".into());
+        env.insert("SPLITFLOW_MCP_PATH".into(), "/mcp".into());
+        env.insert(
+            "SPLITFLOW_STATE_DIR".into(),
+            self.state_dir.display().to_string(),
+        );
+        env.insert("SPLITFLOW_INGRESS_MODE".into(), "local".into());
+        env.insert("SPLITFLOW_PUBLIC_BASE_URL".into(), public_base_url.into());
+        env.insert("SPLITFLOW_AUTH_PROVIDER".into(), "github_oauth".into());
+        env.insert("GITHUB_OAUTH_CLIENT_ID".into(), "gh-client-16".into());
+        env.insert(
+            "GITHUB_OAUTH_CLIENT_SECRET".into(),
+            "gh-secret-16".into(),
+        );
+        env.insert("SPLITFLOW_ALLOWED_GITHUB_USERS".into(), "lzh840723".into());
+        env.insert(
+            "SPLITFLOW_ALLOWED_REDIRECT_URIS".into(),
+            TEST_REDIRECT_URI.into(),
+        );
+        env.insert("SPLITFLOW_ALLOWED_CLIENT_IDS".into(), TEST_CLIENT_ID.into());
+        env.insert("SPLITFLOW_JWT_SIGNING_SECRET".into(), TEST_JWT_SECRET.into());
+        env.insert(
+            "SPLITFLOW_REPO_ROOTS".into(),
+            self.roots_dir.display().to_string(),
+        );
+        env.insert("SPLITFLOW_CODER_ENGINE".into(), "agy".into());
+        env.insert(
+            "SPLITFLOW_AGY_BIN".into(),
+            self.fake_agy.display().to_string(),
+        );
+        env.insert("SPLITFLOW_REQUIRE_FROZEN_SPEC".into(), "true".into());
+        env.insert("SPLITFLOW_NOTIFY_PROVIDER".into(), "none".into());
+        env
+    }
+}
+
+fn git_ok(dir: &Path, args: &[&str]) {
+    let out = StdCommand::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .expect("run git");
+    assert!(
+        out.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn pkce_s256(verifier: &str) -> String {
+    let digest = Sha256::digest(verifier.as_bytes());
+    URL_SAFE_NO_PAD.encode(digest)
+}
+
+fn extract_hidden_input(html: &str, name: &str) -> String {
+    let needle = format!(r#"name="{name}" value=""#);
+    let start = html
+        .find(&needle)
+        .unwrap_or_else(|| panic!("missing hidden input '{name}' in HTML:\n{html}"))
+        + needle.len();
+    let rest = &html[start..];
+    let end = rest.find('"').expect("closing quote for hidden input");
+    rest[..end].to_owned()
+}
+
+fn extract_query_param(url_str: &str, key: &str) -> Option<String> {
+    let parsed = Url::parse(url_str).ok()?;
+    parsed
+        .query_pairs()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.into_owned())
+}
+
+fn parse_sse_or_json(body: &str) -> Value {
+    if let Ok(v) = serde_json::from_str::<Value>(body) {
+        return v;
+    }
+    for line in body.lines() {
+        if let Some(data) = line.strip_prefix("data:") {
+            let trimmed = data.trim();
+            if !trimmed.is_empty() {
+                if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+                    return v;
+                }
+            }
+        }
+    }
+    panic!("response was neither JSON nor SSE data payload:\n{body}");
+}
+
+#[cfg(target_os = "macos")]
+fn is_pid_reaped_or_zombie(pid: i32) -> bool {
+    const KINFO_PROC_SIZE: usize = 648;
+    const KINFO_PROC_P_STAT_OFFSET: usize = 36;
+    const SZOMB: u8 = 5;
+
+    let rc = unsafe { libc::kill(pid, 0) };
+    if rc != 0 {
+        return std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+    }
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid];
+    let mut buf = [0u8; KINFO_PROC_SIZE];
+    let mut size = KINFO_PROC_SIZE;
+    let rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as libc::c_uint,
+            buf.as_mut_ptr().cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 || size < KINFO_PROC_SIZE {
+        return true;
+    }
+    buf[KINFO_PROC_P_STAT_OFFSET] == SZOMB
+}
+
+#[cfg(not(target_os = "macos"))]
+fn is_pid_reaped_or_zombie(pid: i32) -> bool {
+    let rc = unsafe { libc::kill(pid, 0) };
+    rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+/// TC-01: `clap` CLI subcommand parsing & explicit `--env-file` fail-closed loading.
+#[test]
+fn tc01_cli_parsing_and_env_file_fail_closed() {
+    let bare = SplitFlowCli::try_parse_from(["splitflowd"]).expect("bare splitflowd parses");
+    assert_eq!(
+        bare.resolved_command(),
+        CliCommand::Serve { env_file: None }
+    );
+
+    let serve =
+        SplitFlowCli::try_parse_from(["splitflowd", "serve", "--env-file", "/tmp/a.env"])
+            .expect("serve parses");
+    assert_eq!(
+        serve.resolved_command(),
+        CliCommand::Serve {
+            env_file: Some(PathBuf::from("/tmp/a.env"))
+        }
+    );
+
+    let doctor =
+        SplitFlowCli::try_parse_from(["splitflowd", "doctor", "--json", "--offline"])
+            .expect("doctor parses");
+    assert_eq!(
+        doctor.resolved_command(),
+        CliCommand::Doctor {
+            env_file: None,
+            json: true,
+            offline: true,
+        }
+    );
+
+    let launchd = SplitFlowCli::try_parse_from(["splitflowd", "print-launchd", "--caffeinate"])
+        .expect("print-launchd parses");
+    assert_eq!(
+        launchd.resolved_command(),
+        CliCommand::PrintLaunchd {
+            bin_path: None,
+            working_dir: None,
+            env_file: None,
+            log_dir: None,
+            caffeinate: true,
+            output: None,
+        }
+    );
+
+    let missing_err = load_env_file(Some(Path::new("/nonexistent/splitflow-missing-16.env")))
+        .expect_err("missing explicit --env-file must fail closed");
+    assert!(matches!(missing_err, SplitFlowError::ContractViolation(_)));
+}
+
+/// TC-02: Full Real-Adapter Assembly E2E: `/healthz` -> OAuth 2.1 PKCE S256 HTTP flow ->
+/// authenticated MCP `initialize` -> `workspace_prepare` -> `dispatch_coder_job` -> `poll_job`.
+#[tokio::test]
+async fn tc02_full_real_adapter_assembly_oauth_and_mcp_e2e() {
+    let agy_script = r#"#!/bin/sh
+set -eu
+echo '{"type":"progress","msg":"editing allowed file"}'
+echo "updated by fake agy" >> src/app.txt
+exit 0
+"#;
+    let fixture = GitFixture::new(agy_script);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://127.0.0.1:{}", addr.port());
+
+    let env = fixture.base_env(&base_url);
+    let config = DaemonConfig::from_lookup(|k| env.get(k).cloned()).expect("valid config");
+    let auth_cfg = build_auth_config(&config).expect("valid auth config");
+    let auth_guard = Arc::new(
+        SplitFlowAuthGuard::with_clock_and_github(
+            auth_cfg,
+            Arc::new(SystemClock),
+            Some(Arc::new(StubGitHubClient {
+                login: "lzh840723".into(),
+            })),
+        )
+        .expect("build auth guard"),
+    );
+
+    let (adapters, oauth_guard) =
+        build_production_adapters_with_auth_guard(&config, auth_guard).expect("assemble adapters");
+    let state = Arc::new(GatewayState::new(config, adapters));
+    let cancel = CancellationToken::new();
+    let router = build_router_with_oauth(Arc::clone(&state), oauth_guard, cancel.clone());
+
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let client = reqwest::Client::builder()
+        .redirect(Policy::none())
+        .build()
+        .unwrap();
+
+    // 1. /healthz and RFC 8414 metadata
+    let health = client.get(format!("{base_url}/healthz")).send().await.unwrap();
+    assert_eq!(health.status(), 200);
+    let health_json: Value = health.json().await.unwrap();
+    assert_eq!(health_json["status"], "ok");
+
+    let asm = client
+        .get(format!("{base_url}/.well-known/oauth-authorization-server"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(asm.status(), 200);
+    let asm_json: Value = asm.json().await.unwrap();
+    assert_eq!(
+        asm_json["authorization_endpoint"],
+        format!("{base_url}/oauth/authorize")
+    );
+    assert_eq!(asm_json["token_endpoint"], format!("{base_url}/oauth/token"));
+
+    // 2. Full HTTP OAuth 2.1 + PKCE S256 flow
+    let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+    let challenge = pkce_s256(verifier);
+
+    let auth_get = client
+        .get(format!("{base_url}/oauth/authorize"))
+        .query(&[
+            ("response_type", "code"),
+            ("client_id", TEST_CLIENT_ID),
+            ("redirect_uri", TEST_REDIRECT_URI),
+            ("code_challenge", &challenge),
+            ("code_challenge_method", "S256"),
+            ("state", "mobile-state-16"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(auth_get.status(), 200);
+    assert!(auth_get.headers().contains_key("content-security-policy"));
+    assert_eq!(
+        auth_get
+            .headers()
+            .get("x-frame-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("DENY")
+    );
+    let set_cookie = auth_get
+        .headers()
+        .get("set-cookie")
+        .and_then(|v| v.to_str().ok())
+        .expect("set-cookie present")
+        .to_owned();
+    assert!(set_cookie.contains("HttpOnly"));
+    assert!(set_cookie.contains("SameSite=Lax"));
+    let cookie_pair = set_cookie.split(';').next().unwrap().to_owned();
+    let html = auth_get.text().await.unwrap();
+    let consent_token = extract_hidden_input(&html, "consent_token");
+    let csrf_nonce = extract_hidden_input(&html, "csrf_nonce");
+
+    let approve_resp = client
+        .post(format!("{base_url}/oauth/authorize"))
+        .header("Cookie", &cookie_pair)
+        .form(&[
+            ("consent_token", consent_token.as_str()),
+            ("csrf_nonce", csrf_nonce.as_str()),
+            ("decision", "approve"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(approve_resp.status(), 303);
+    let gh_location = approve_resp
+        .headers()
+        .get("location")
+        .and_then(|v| v.to_str().ok())
+        .expect("github redirect location");
+    let upstream_state =
+        extract_query_param(gh_location, "state").expect("upstream state in github redirect");
+
+    let cb_resp = client
+        .get(format!("{base_url}/oauth/callback"))
+        .header("Cookie", &cookie_pair)
+        .query(&[("code", "gh-temp-code-16"), ("state", &upstream_state)])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cb_resp.status(), 302);
+    let client_redirect = cb_resp
+        .headers()
+        .get("location")
+        .and_then(|v| v.to_str().ok())
+        .expect("downstream redirect location");
+    let mcp_code = extract_query_param(client_redirect, "code").expect("mcp code issued");
+
+    let token_resp = client
+        .post(format!("{base_url}/oauth/token"))
+        .form(&[
+            ("grant_type", "authorization_code"),
+            ("code", mcp_code.as_str()),
+            ("client_id", TEST_CLIENT_ID),
+            ("redirect_uri", TEST_REDIRECT_URI),
+            ("code_verifier", verifier),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(token_resp.status(), 200);
+    assert_eq!(
+        token_resp
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let token_json: Value = token_resp.json().await.unwrap();
+    let bearer_jwt = token_json["access_token"]
+        .as_str()
+        .expect("access_token returned")
+        .to_owned();
+
+    // 3. Authenticated RMCP initialize -> workspace_prepare -> dispatch_coder_job -> poll_job
+    let init_resp = client
+        .post(format!("{base_url}/mcp"))
+        .header("Authorization", format!("Bearer {bearer_jwt}"))
+        .header("Accept", "application/json, text/event-stream")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "splitflow-test", "version": "1.0.0" }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(init_resp.status(), 200);
+    let session_id = init_resp
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("mcp-session-id returned")
+        .to_owned();
+
+    let initialized_resp = client
+        .post(format!("{base_url}/mcp"))
+        .header("Authorization", format!("Bearer {bearer_jwt}"))
+        .header("Mcp-Session-Id", &session_id)
+        .header("Accept", "application/json, text/event-stream")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(initialized_resp.status().is_success());
+
+    // workspace_prepare
+    let prep_resp = client
+        .post(format!("{base_url}/mcp"))
+        .header("Authorization", format!("Bearer {bearer_jwt}"))
+        .header("Mcp-Session-Id", &session_id)
+        .header("Accept", "application/json, text/event-stream")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "workspace_prepare",
+                "arguments": {
+                    "repo": "DemoRepo",
+                    "issue_number": 16,
+                    "branch": "feat/16-e2e",
+                    "install_deps": false
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(prep_resp.status(), 200);
+    let prep_json = parse_sse_or_json(&prep_resp.text().await.unwrap());
+    assert!(
+        prep_json.get("error").is_none() && prep_json["result"]["isError"] != json!(true),
+        "workspace_prepare failed: {prep_json}"
+    );
+    assert!(fixture.roots_dir.join("DemoRepo-wt-16").is_dir());
+
+    // dispatch_coder_job
+    let dispatch_resp = client
+        .post(format!("{base_url}/mcp"))
+        .header("Authorization", format!("Bearer {bearer_jwt}"))
+        .header("Mcp-Session-Id", &session_id)
+        .header("Accept", "application/json, text/event-stream")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "dispatch_coder_job",
+                "arguments": {
+                    "repo": "DemoRepo",
+                    "issue_number": 16,
+                    "engine": "agy",
+                    "spec_path": "docs/design/issue-16/design.md",
+                    "allowed_paths": ["src/app.txt"],
+                    "instruction": "Append test line to src/app.txt"
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dispatch_resp.status(), 200);
+    let dispatch_json = parse_sse_or_json(&dispatch_resp.text().await.unwrap());
+    let dispatch_text = dispatch_json["result"]["content"][0]["text"]
+        .as_str()
+        .expect("dispatch tool content text");
+    let dispatch_payload: Value = serde_json::from_str(dispatch_text).unwrap();
+    let job_id = dispatch_payload["job_id"]
+        .as_str()
+        .expect("job_id returned")
+        .to_owned();
+
+    // Verify per-channel coder state directory isolation
+    assert!(fixture.state_dir.join("coder").join(&job_id).is_dir());
+    assert!(!fixture.state_dir.join("cdp").join(&job_id).exists());
+
+    // Poll until terminal Succeeded
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let final_snap: Value = loop {
+        let poll_resp = client
+            .post(format!("{base_url}/mcp"))
+            .header("Authorization", format!("Bearer {bearer_jwt}"))
+            .header("Mcp-Session-Id", &session_id)
+            .header("Accept", "application/json, text/event-stream")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "poll_job",
+                    "arguments": { "job_id": job_id, "tail_lines": 50 }
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        let poll_json = parse_sse_or_json(&poll_resp.text().await.unwrap());
+        let text = poll_json["result"]["content"][0]["text"].as_str().unwrap();
+        let snap: Value = serde_json::from_str(text).unwrap();
+        if snap["status"] == "SUCCEEDED" || snap["status"] == "FAILED" {
+            break snap;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for coder job: {snap}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+
+    assert_eq!(final_snap["status"], "SUCCEEDED", "snap: {final_snap}");
+    let modified = final_snap["modified_files"].as_array().unwrap();
+    assert!(modified.iter().any(|v| v == "src/app.txt"), "modified: {modified:?}");
+
+    cancel.cancel();
+    server.abort();
+}
+
+/// TC-03: OAuth HTTP XSS escaping, missing session cookie / CSRF defense, and invalid_grant handling.
+#[tokio::test]
+async fn tc03_oauth_http_xss_cookie_and_invalid_grant_defense() {
+    let fixture = GitFixture::new("#!/bin/sh\nexit 0\n");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://127.0.0.1:{}", addr.port());
+
+    let xss_client_id = r#"bad"<script>alert(1)</script>"#;
+    let mut env = fixture.base_env(&base_url);
+    env.insert("SPLITFLOW_ALLOWED_CLIENT_IDS".into(), xss_client_id.into());
+    let config = DaemonConfig::from_lookup(|k| env.get(k).cloned()).unwrap();
+    let auth_cfg = build_auth_config(&config).unwrap();
+    let auth_guard = Arc::new(
+        SplitFlowAuthGuard::with_clock_and_github(
+            auth_cfg,
+            Arc::new(SystemClock),
+            Some(Arc::new(StubGitHubClient {
+                login: "lzh840723".into(),
+            })),
+        )
+        .unwrap(),
+    );
+
+    let (adapters, oauth_guard) =
+        build_production_adapters_with_auth_guard(&config, auth_guard).unwrap();
+    let state = Arc::new(GatewayState::new(config, adapters));
+    let cancel = CancellationToken::new();
+    let router = build_router_with_oauth(state, oauth_guard, cancel.clone());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let client = reqwest::Client::builder()
+        .redirect(Policy::none())
+        .build()
+        .unwrap();
+
+    let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+    let challenge = pkce_s256(verifier);
+
+    // (a) XSS escaping + CSP header on GET /oauth/authorize
+    let get_resp = client
+        .get(format!("{base_url}/oauth/authorize"))
+        .query(&[
+            ("response_type", "code"),
+            ("client_id", xss_client_id),
+            ("redirect_uri", TEST_REDIRECT_URI),
+            ("code_challenge", &challenge),
+            ("code_challenge_method", "S256"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(get_resp.status(), 200);
+    assert!(get_resp.headers().contains_key("content-security-policy"));
+    let set_cookie = get_resp
+        .headers()
+        .get("set-cookie")
+        .and_then(|v| v.to_str().ok())
+        .unwrap()
+        .to_owned();
+    let cookie_pair = set_cookie.split(';').next().unwrap().to_owned();
+    let html = get_resp.text().await.unwrap();
+    assert!(!html.contains("<script>"), "raw <script> leaked: {html}");
+    assert!(html.contains("&lt;script&gt;"));
+
+    let consent_token = extract_hidden_input(&html, "consent_token");
+    let csrf_nonce = extract_hidden_input(&html, "csrf_nonce");
+
+    // (b) Missing session cookie on POST /oauth/authorize -> 401
+    let no_cookie_post = client
+        .post(format!("{base_url}/oauth/authorize"))
+        .form(&[
+            ("consent_token", consent_token.as_str()),
+            ("csrf_nonce", csrf_nonce.as_str()),
+            ("decision", "approve"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_cookie_post.status(), 401);
+
+    // Missing session cookie on GET /oauth/callback -> 401
+    let no_cookie_cb = client
+        .get(format!("{base_url}/oauth/callback"))
+        .query(&[("code", "abc"), ("state", "def")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_cookie_cb.status(), 401);
+
+    // Complete consent + callback legitimately, then submit wrong PKCE verifier to /oauth/token
+    let approve = client
+        .post(format!("{base_url}/oauth/authorize"))
+        .header("Cookie", &cookie_pair)
+        .form(&[
+            ("consent_token", consent_token.as_str()),
+            ("csrf_nonce", csrf_nonce.as_str()),
+            ("decision", "approve"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(approve.status(), 303);
+    let upstream_state =
+        extract_query_param(approve.headers().get("location").unwrap().to_str().unwrap(), "state")
+            .unwrap();
+
+    let cb = client
+        .get(format!("{base_url}/oauth/callback"))
+        .header("Cookie", &cookie_pair)
+        .query(&[("code", "gh-code"), ("state", &upstream_state)])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cb.status(), 302);
+    let mcp_code =
+        extract_query_param(cb.headers().get("location").unwrap().to_str().unwrap(), "code")
+            .unwrap();
+
+    // (c) Wrong PKCE code_verifier -> 400 invalid_grant with Cache-Control: no-store
+    let bad_token = client
+        .post(format!("{base_url}/oauth/token"))
+        .form(&[
+            ("grant_type", "authorization_code"),
+            ("code", mcp_code.as_str()),
+            ("client_id", xss_client_id),
+            ("redirect_uri", TEST_REDIRECT_URI),
+            ("code_verifier", "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXl"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_token.status(), 400);
+    assert_eq!(
+        bad_token
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let bad_json: Value = bad_token.json().await.unwrap();
+    assert_eq!(bad_json["error"], "invalid_grant");
+
+    cancel.cancel();
+    server.abort();
+}
+
+/// TC-04: `CompositeJobSupervisor` per-channel isolation, live coder `stop_job` kill,
+/// `CompositeShutdownHook` reclamation, and post-restart stale `RUNNING` reconciliation.
+#[tokio::test]
+async fn tc04_composite_supervisor_ownership_stop_shutdown_and_stale_reconciliation() {
+    let witness_tmp = TempDir::new().unwrap();
+    let witness1 = witness_tmp.path().join("gpid1.txt");
+    let witness2 = witness_tmp.path().join("gpid2.txt");
+
+    let agy_script = format!(
+        r#"#!/bin/sh
+sleep 60 &
+GPID=$!
+if [ ! -f "{w1}" ]; then
+  echo "$GPID" > "{w1}"
+else
+  echo "$GPID" > "{w2}"
+fi
+wait "$GPID"
+"#,
+        w1 = witness1.display(),
+        w2 = witness2.display()
+    );
+    let fixture = GitFixture::new(&agy_script);
+    let env = fixture.base_env("http://127.0.0.1:8765");
+    let config = DaemonConfig::from_lookup(|k| env.get(k).cloned()).unwrap();
+    let auth_cfg = build_auth_config(&config).unwrap();
+    let auth_guard = Arc::new(
+        SplitFlowAuthGuard::with_clock_and_github(
+            auth_cfg,
+            Arc::new(SystemClock),
+            Some(Arc::new(StubGitHubClient {
+                login: "lzh840723".into(),
+            })),
+        )
+        .unwrap(),
+    );
+
+    let (adapters, _) =
+        build_production_adapters_with_auth_guard(&config, Arc::clone(&auth_guard)).unwrap();
+
+    // 1. Verify isolated 0o700 per-channel state subdirectories
+    for sub in ["coder", "cdp", "gui"] {
+        let dir = fixture.state_dir.join(sub);
+        assert!(dir.is_dir(), "missing channel dir {sub}");
+        let mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "channel dir {sub} mode must be 0o700");
+    }
+
+    // Prepare real isolated worktree
+    let wt: WorktreeContext = adapters
+        .workspace_manager
+        .prepare("DemoRepo", 16, "feat/16-tc04", false)
+        .await
+        .expect("prepare worktree");
+
+    let agy_adapter = adapters
+        .coder_engine(CoderEngineKind::Agy)
+        .expect("agy engine registered");
+
+    let spec = CoderTaskSpec {
+        worktree: wt.clone(),
+        engine: CoderEngineKind::Agy,
+        spec_path: "docs/design/issue-16/design.md".into(),
+        allowed_paths: vec!["src/app.txt".into()],
+        instruction: "Run long-lived process for stop_job verification".into(),
+        test_commands: vec![vec!["true".into()]],
+        model_hint: None,
+        effort_hint: None,
+        max_runtime_seconds: 60,
+    };
+
+    // 2a. Dispatch live coder job #1 and stop via CompositeJobSupervisor::stop
+    let job1 = agy_adapter.dispatch_coding(spec.clone()).await.unwrap();
+    let gpid1 = wait_for_pid_file(&witness1, Duration::from_secs(5)).await;
+    let stopped1 = adapters
+        .job_supervisor
+        .stop(&job1, "stop_live_coder")
+        .await
+        .expect("stop live coder job");
+    assert_eq!(stopped1.status, JobStatus::Stopped);
+    wait_until_reaped(gpid1, Duration::from_secs(5)).await;
+
+    // 2b. Dispatch live coder job #2 and reclaim via CompositeShutdownHook
+    let _job2 = agy_adapter.dispatch_coding(spec).await.unwrap();
+    let gpid2 = wait_for_pid_file(&witness2, Duration::from_secs(5)).await;
+    adapters
+        .shutdown_hook
+        .as_ref()
+        .expect("shutdown_hook wired")
+        .on_shutdown()
+        .await
+        .expect("shutdown hook succeeds");
+    wait_until_reaped(gpid2, Duration::from_secs(5)).await;
+
+    // 3. Seed orphaned RUNNING snapshots in coder/, cdp/, and gui/ and poll via a fresh CompositeJobSupervisor
+    seed_running_snapshot(&fixture.state_dir.join("coder"), "job-stale-c", "coder");
+    seed_running_snapshot(&fixture.state_dir.join("cdp"), "job-stale-p", "verifier_cdp");
+    seed_running_snapshot(&fixture.state_dir.join("gui"), "job-stale-g", "verifier_macos_gui");
+
+    let (fresh_adapters, _) =
+        build_production_adapters_with_auth_guard(&config, auth_guard).unwrap();
+
+    let rec_c = fresh_adapters
+        .job_supervisor
+        .poll("job-stale-c", 20)
+        .await
+        .expect("poll stale coder job");
+    assert_eq!(rec_c.status, JobStatus::Failed);
+    assert_eq!(
+        rec_c.metadata.get("reconciled_after_restart"),
+        Some(&json!(true))
+    );
+
+    let rec_p = fresh_adapters
+        .job_supervisor
+        .poll("job-stale-p", 20)
+        .await
+        .expect("poll stale cdp job");
+    assert_eq!(rec_p.status, JobStatus::Failed);
+    assert_eq!(
+        rec_p.metadata.get("reconciled_after_restart"),
+        Some(&json!(true))
+    );
+
+    let rec_g = fresh_adapters
+        .job_supervisor
+        .poll("job-stale-g", 20)
+        .await
+        .expect("poll stale gui job");
+    assert_eq!(rec_g.status, JobStatus::Failed);
+    assert_eq!(
+        rec_g.metadata.get("reconciled_after_restart"),
+        Some(&json!(true))
+    );
+}
+
+/// TC-05: `splitflowd doctor` diagnostic matrix, secret redaction, and optional tunnel warnings.
+#[tokio::test]
+async fn tc05_doctor_diagnostics_and_secret_redaction() {
+    let fixture = GitFixture::new("#!/bin/sh\nexit 0\n");
+
+    // (a) Valid local config -> overall_ok == true
+    let valid_env = fixture.base_env("http://127.0.0.1:8765");
+    let valid_cfg = DaemonConfig::from_lookup(|k| valid_env.get(k).cloned()).unwrap();
+    let ok_report = run_doctor(&valid_cfg, true).await;
+    assert!(
+        ok_report.overall_ok(),
+        "expected doctor OK, got:\n{}",
+        ok_report.render_human()
+    );
+
+    // (b) Missing repo root + missing agy_bin + short JWT secret -> Fail & zero secret leakage
+    let mut bad_env = fixture.base_env("http://127.0.0.1:8765");
+    bad_env.insert(
+        "SPLITFLOW_REPO_ROOTS".into(),
+        "/nonexistent/splitflow-missing-root".into(),
+    );
+    bad_env.insert("SPLITFLOW_AGY_BIN".into(), "/nonexistent/missing-agy".into());
+    bad_env.insert(
+        "SPLITFLOW_JWT_SIGNING_SECRET".into(),
+        "SUPER_SECRET_SHORT_VAL".into(),
+    );
+    let bad_cfg = DaemonConfig::from_lookup(|k| bad_env.get(k).cloned()).unwrap();
+    let bad_report = run_doctor(&bad_cfg, true).await;
+    assert!(!bad_report.overall_ok());
+
+    let failing: Vec<&str> = bad_report
+        .checks
+        .iter()
+        .filter(|c| c.severity == CheckSeverity::Fail)
+        .map(|c| c.name.as_str())
+        .collect();
+    assert!(failing.contains(&"workspace_and_state_dirs"), "{failing:?}");
+    assert!(failing.contains(&"local_toolchains"), "{failing:?}");
+    assert!(failing.contains(&"oauth_and_public_endpoint"), "{failing:?}");
+
+    let human = bad_report.render_human();
+    let json_out = bad_report.render_json().unwrap();
+    assert!(!human.contains("SUPER_SECRET_SHORT_VAL"));
+    assert!(!json_out.contains("SUPER_SECRET_SHORT_VAL"));
+    assert!(!human.contains("gh-secret-16"));
+    assert!(!json_out.contains("gh-secret-16"));
+
+    // (c) Public Tailscale mode offline: missing optional tailscale CLI produces at most Warn, never Fail
+    let mut ts_env = fixture.base_env("https://mac-mini.tail99.ts.net");
+    ts_env.insert("SPLITFLOW_INGRESS_MODE".into(), "tailscale".into());
+    let ts_cfg = DaemonConfig::from_lookup(|k| ts_env.get(k).cloned()).unwrap();
+    let ts_report = run_doctor(&ts_cfg, true).await;
+    assert!(
+        ts_report.overall_ok(),
+        "tailscale offline doctor should pass (Warn allowed), got:\n{}",
+        ts_report.render_human()
+    );
+}
+
+/// TC-06: `print-launchd` XML escaping, `--caffeinate` wrapper, and relative-path rejection.
+#[test]
+fn tc06_print_launchd_xml_escaping_caffeinate_and_relative_rejection() {
+    let opts = LaunchdOptions {
+        bin_path: PathBuf::from("/opt/split & flow/bin/splitflowd"),
+        working_dir: PathBuf::from("/Users/dev/O'Reilly <Lab>"),
+        env_file: Some(PathBuf::from("/Users/dev/config & \"env\"/.env")),
+        log_dir: PathBuf::from("/Users/dev/Library/Logs/splitflow"),
+        caffeinate: false,
+        home_dir: Some(PathBuf::from("/Users/dev")),
+    };
+    let plist = render_launchd_plist(&opts).expect("render plist");
+    assert!(plist.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>"));
+    assert!(plist.contains("<!DOCTYPE plist PUBLIC"));
+    assert!(plist.contains("<string>com.splitflow.daemon</string>"));
+    assert!(plist.contains("<string>/opt/split &amp; flow/bin/splitflowd</string>"));
+    assert!(plist.contains("<string>/Users/dev/O&apos;Reilly &lt;Lab&gt;</string>"));
+    assert!(plist.contains("<string>/Users/dev/config &amp; &quot;env&quot;/.env</string>"));
+    assert!(plist.contains("<key>RunAtLoad</key>\n    <true/>"));
+    assert!(plist.contains("<key>KeepAlive</key>\n    <true/>"));
+    assert!(plist.contains("<key>PATH</key>"));
+    assert!(!plist.contains("/usr/bin/caffeinate"));
+
+    let mut caff_opts = opts.clone();
+    caff_opts.caffeinate = true;
+    let caff_plist = render_launchd_plist(&caff_opts).expect("render caffeinate plist");
+    assert!(caff_plist.contains(
+        "<string>/usr/bin/caffeinate</string>\n        <string>-s</string>\n        <string>/opt/split &amp; flow/bin/splitflowd</string>"
+    ));
+
+    let rel_opts = LaunchdOptions {
+        bin_path: PathBuf::from("./splitflowd"),
+        ..opts
+    };
+    let err = render_launchd_plist(&rel_opts).expect_err("relative bin_path must fail closed");
+    assert!(matches!(err, SplitFlowError::ContractViolation(_)));
+}
+
+/// TC-07: Static `deploy/` artifacts loopback-only and shell syntax audit.
+#[test]
+fn tc07_static_deploy_artifacts_loopback_and_syntax_audit() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let repo_root = manifest_dir.parent().unwrap().parent().unwrap();
+
+    let plist_example = repo_root.join("deploy/launchd/com.splitflow.daemon.plist.example");
+    let funnel_script = repo_root.join("deploy/tunnels/tailscale-funnel.sh");
+    let cf_config = repo_root.join("deploy/tunnels/cloudflared-config.yml.example");
+    let deploy_readme = repo_root.join("deploy/README.md");
+
+    for path in [&plist_example, &funnel_script, &cf_config, &deploy_readme] {
+        let content = fs::read_to_string(path)
+            .unwrap_or_else(|err| panic!("missing deploy artifact '{}': {err}", path.display()));
+        assert!(!content.trim().is_empty(), "empty file '{}'", path.display());
+    }
+
+    // Syntax check tailscale-funnel.sh with `bash -n`
+    let syntax = StdCommand::new("bash")
+        .arg("-n")
+        .arg(&funnel_script)
+        .output()
+        .expect("run bash -n");
+    assert!(
+        syntax.status.success(),
+        "bash -n failed: {}",
+        String::from_utf8_lossy(&syntax.stderr)
+    );
+
+    let funnel_body = fs::read_to_string(&funnel_script).unwrap();
+    assert!(funnel_body.contains("127.0.0.1"));
+    assert!(funnel_body.contains("tailscale funnel --bg"));
+    assert!(!funnel_body.contains("0.0.0.0"));
+
+    let cf_body = fs::read_to_string(&cf_config).unwrap();
+    assert!(cf_body.contains("http://127.0.0.1:8765"));
+    assert!(cf_body.contains("http_status:404"));
+    assert!(!cf_body.contains("0.0.0.0"));
+}
+
+async fn wait_for_pid_file(path: &Path, timeout: Duration) -> i32 {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Ok(content) = fs::read_to_string(path) {
+            if let Ok(pid) = content.trim().parse::<i32>() {
+                return pid;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for PID file '{}'",
+            path.display()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn wait_until_reaped(pid: i32, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if is_pid_reaped_or_zombie(pid) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "grandchild PID {pid} was not reaped within {timeout:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+fn seed_running_snapshot(channel_dir: &Path, job_id: &str, channel: &str) {
+    let job_dir = channel_dir.join(job_id);
+    fs::create_dir_all(&job_dir).unwrap();
+    let snap = JobSnapshot {
+        job_id: job_id.to_owned(),
+        channel: channel.to_owned(),
+        engine: "test".to_owned(),
+        status: JobStatus::Running,
+        started_at: "2026-12-10T00:00:00.000Z".to_owned(),
+        finished_at: None,
+        exit_code: None,
+        modified_files: Vec::new(),
+        screenshot_paths: Vec::new(),
+        uncaught_exceptions: Vec::new(),
+        console_errors: Vec::new(),
+        log_tail: Vec::new(),
+        metadata: BTreeMap::new(),
+    };
+    fs::write(
+        job_dir.join("snapshot.json"),
+        serde_json::to_vec_pretty(&snap).unwrap(),
+    )
+    .unwrap();
+}

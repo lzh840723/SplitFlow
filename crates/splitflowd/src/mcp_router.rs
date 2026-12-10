@@ -1,3 +1,4 @@
+use std::future::{Future, IntoFuture};
 use std::sync::Arc;
 
 use axum::extract::State;
@@ -9,12 +10,18 @@ use axum::{Json, Router};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use serde_json::{json, Value};
+use splitflow_auth::SplitFlowAuthGuard;
+use splitflow_core::{SplitFlowError, SplitFlowResult};
+use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
+use tracing::warn;
 use url::Url;
 
 use crate::auth_middleware::mcp_security_middleware;
 use crate::config::DaemonConfig;
-use crate::state::GatewayState;
+use crate::oauth_routes::build_oauth_and_health_routes;
+use crate::shutdown::{reclaim_active_jobs, HTTP_DRAIN_TIMEOUT};
+use crate::state::{GatewayAdapters, GatewayState};
 use crate::tools::SplitFlowMcpHandler;
 
 /// RFC 9728 Protected Resource Metadata handler with canonical `resource` override (`DD-4`).
@@ -68,11 +75,17 @@ fn build_allowed_hosts(config: &DaemonConfig) -> Vec<String> {
 }
 
 /// Assemble the Axum router mounting:
+/// - `GET /healthz` (unauthenticated)
 /// - `GET /.well-known/oauth-protected-resource` (unauthenticated)
 /// - `GET /.well-known/oauth-protected-resource{mcp_path}` (unauthenticated)
+/// - `GET /.well-known/oauth-authorization-server` & `/oauth/{authorize,callback,token}` (when `oauth_guard` is `Some`)
 /// - `{mcp_path}` backed by RMCP `StreamableHttpService` + `LocalSessionManager`,
 ///   protected by `mcp_security_middleware` (`Origin` -> Bearer `401` -> `Mcp-Session-Id`).
-pub fn build_router(state: Arc<GatewayState>, cancellation_token: CancellationToken) -> Router {
+pub fn build_router_with_oauth(
+    state: Arc<GatewayState>,
+    oauth_guard: Option<Arc<SplitFlowAuthGuard>>,
+    cancellation_token: CancellationToken,
+) -> Router {
     let mcp_path = state.config.mcp_path.clone();
     let suffixed_metadata_path = format!("/.well-known/oauth-protected-resource{mcp_path}");
 
@@ -95,6 +108,8 @@ pub fn build_router(state: Arc<GatewayState>, cancellation_token: CancellationTo
             mcp_security_middleware,
         ));
 
+    let oauth_and_health = build_oauth_and_health_routes(Arc::clone(&state), oauth_guard);
+
     Router::new()
         .route(
             "/.well-known/oauth-protected-resource",
@@ -105,5 +120,66 @@ pub fn build_router(state: Arc<GatewayState>, cancellation_token: CancellationTo
             get(protected_resource_metadata_handler),
         )
         .with_state(state)
+        .merge(oauth_and_health)
         .merge(protected_mcp_router)
+}
+
+/// Backward-compatible Axum router constructor without OAuth HTTP endpoints (`DD-3`).
+pub fn build_router(state: Arc<GatewayState>, cancellation_token: CancellationToken) -> Router {
+    build_router_with_oauth(state, None, cancellation_token)
+}
+
+/// Run the Axum + RMCP Streamable HTTP + OAuth 2.1 gateway on `listener` until `shutdown` resolves,
+/// then drain HTTP connections (bounded by 5s), reclaim active jobs, and execute `shutdown_hook` (`DD-3`).
+pub async fn serve_gateway_with_oauth_and_shutdown<F>(
+    listener: TcpListener,
+    config: DaemonConfig,
+    adapters: GatewayAdapters,
+    oauth_guard: Option<Arc<SplitFlowAuthGuard>>,
+    shutdown: F,
+) -> SplitFlowResult<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let cancellation_token = CancellationToken::new();
+    let state = Arc::new(GatewayState::new(config, adapters));
+    let router = build_router_with_oauth(Arc::clone(&state), oauth_guard, cancellation_token.clone());
+
+    let (shutdown_done_tx, shutdown_done_rx) = tokio::sync::oneshot::channel::<()>();
+    let token_for_signal = cancellation_token.clone();
+    let graceful_signal = async move {
+        shutdown.await;
+        token_for_signal.cancel();
+        let _ = shutdown_done_tx.send(());
+    };
+
+    let server_future = axum::serve(listener, router)
+        .with_graceful_shutdown(graceful_signal)
+        .into_future();
+    tokio::pin!(server_future);
+
+    let serve_result = tokio::select! {
+        res = &mut server_future => Some(res),
+        _ = shutdown_done_rx => {
+            match tokio::time::timeout(HTTP_DRAIN_TIMEOUT, &mut server_future).await {
+                Ok(res) => Some(res),
+                Err(_) => {
+                    warn!(
+                        timeout_secs = HTTP_DRAIN_TIMEOUT.as_secs(),
+                        "HTTP drain timed out; proceeding with active-job reclamation"
+                    );
+                    None
+                }
+            }
+        }
+    };
+
+    cancellation_token.cancel();
+    reclaim_active_jobs(&state).await;
+
+    if let Some(Err(io_err)) = serve_result {
+        return Err(SplitFlowError::Io(io_err));
+    }
+
+    Ok(())
 }

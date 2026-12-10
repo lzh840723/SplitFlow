@@ -1,0 +1,15 @@
+# SplitFlow Cloudflare Named Tunnel Configuration Example
+# Copy to ~/.cloudflared/config.yml and replace YOUR_TUNNEL_UUID / mcp.example.com.
+# Run manually with:
+#   cloudflared tunnel run splitflow
+
+tunnel: YOUR_TUNNEL_UUID
+credentials-file: /Users/YOUR_USER/.cloudflared/YOUR_TUNNEL_UUID.json
+
+ingress:
+  - hostname: mcp.example.com
+    service: http://127.0.0.1:8765
+    originRequest:
+      noTLSVerify: false
+      connectTimeout: 10s
+  - service: http_status:404
