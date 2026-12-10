@@ -2,7 +2,7 @@
   "issue": 12,
   "repository": "lzh840723/SplitFlow",
   "crate": "splitflow-supervisor",
-  "baseline_commit": "bdba6c05ee5495a927647f8490fcd34a915e0b3b",
+  "baseline_commit": "0940f82dfb8fb4e9d54245a9e4087f96c7f1f209",
   "requirements": [
     {
       "id": "REQ-1",
@@ -20,11 +20,12 @@
     },
     {
       "id": "REQ-2",
-      "title": "Unix process_group(0) isolation and -pgid SIGTERM -> grace -> SIGKILL cascade kill on stop() and max_runtime timeout with zero orphan grandchildren and PID-reuse lockout",
+      "title": "Unix process_group(0) isolation, kernel-pinned WNOWAIT zombie PGID anchor until final signal, and -pgid SIGTERM -> grace -> SIGKILL cascade kill on stop() and max_runtime timeout",
       "design_decisions": [
         "DD-3"
       ],
       "test_cases": [
+        "TC-02",
         "TC-03",
         "TC-04",
         "TC-05"
@@ -32,7 +33,7 @@
     },
     {
       "id": "REQ-3",
-      "title": "Non-blocking poll(job_id, tail_lines) with race-free pre-terminal PostExitHook enrichment, bounded <= 200-line log tail, restart reconciliation, and JobNotFound mapping",
+      "title": "Non-blocking poll(job_id, tail_lines) with race-free pre-terminal PostExitHook enrichment, zombie-independent pipe-drain bound, <= 200-line log tail, restart reconciliation, and JobNotFound mapping",
       "design_decisions": [
         "DD-1",
         "DD-2",
@@ -41,6 +42,8 @@
       "test_cases": [
         "TC-01",
         "TC-02",
+        "TC-03",
+        "TC-04",
         "TC-06",
         "TC-08",
         "TC-09"
