@@ -12,13 +12,13 @@
     },
     {
       "id": "REQ-2",
-      "title": "GitHub OAuth 2.1 Authorization Code + PKCE (S256) exchange and case-insensitive single-user/allowlist enforcement",
-      "design_decisions": ["DD-2", "DD-3"],
-      "test_cases": ["TC-03", "TC-04", "TC-05", "TC-06"]
+      "title": "GitHub OAuth 2.1 Authorization Code + PKCE (S256) exchange with confused-deputy protection and case-insensitive single-user/allowlist enforcement",
+      "design_decisions": ["DD-2", "DD-3", "DD-5"],
+      "test_cases": ["TC-03", "TC-04", "TC-05", "TC-06", "TC-13"]
     },
     {
       "id": "REQ-3",
-      "title": "HMAC-SHA256 Bearer JWT issuance, strict claims verification, and live allowlist check",
+      "title": "HMAC-SHA256 Bearer JWT issuance, injected-clock expiration verification, strict claims check, and live allowlist check",
       "design_decisions": ["DD-4"],
       "test_cases": ["TC-07", "TC-08", "TC-09"]
     },
