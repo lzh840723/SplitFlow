@@ -4,6 +4,7 @@ members = [
     "crates/splitflow-core",
     "crates/splitflow-auth",
     "crates/splitflow-workspace",
+    "crates/splitflow-supervisor",
     "crates/splitflowd",
 ]
 
@@ -19,8 +20,10 @@ authors = ["lzh840723"]
 async-trait = "0.1"
 axum = "0.8"
 base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 dotenvy = "0.15"
 jsonwebtoken = "9"
+libc = "0.2"
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rmcp = { version = "3.13", features = ["server", "transport-streamable-http-server", "macros"] }
@@ -37,4 +40,5 @@ tower = "0.5"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2.5"
+uuid = { version = "1", features = ["v4"] }
 splitflow-core = { path = "crates/splitflow-core" }
