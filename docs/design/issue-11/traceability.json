@@ -2,37 +2,72 @@
   "issue": 11,
   "repository": "lzh840723/SplitFlow",
   "crate": "splitflow-workspace",
-  "baseline_commit": "07f5b07cb6d9ee5f77e0c2bacfb61613cdf1899d",
+  "baseline_commit": "9f6b642a03c4aa19e6e360e27ec62849f5bd5e48",
   "requirements": [
     {
       "id": "REQ-1",
-      "title": "Allowlist repository resolution under SPLITFLOW_REPO_ROOTS and canonicalize-based path/symlink escape prevention",
-      "design_decisions": ["DD-1", "DD-4"],
-      "test_cases": ["TC-01", "TC-06", "TC-07"]
+      "title": "Allowlist repository resolution under SPLITFLOW_REPO_ROOTS and canonicalize-based path, symlink, and .git metadata escape prevention",
+      "design_decisions": [
+        "DD-1",
+        "DD-4"
+      ],
+      "test_cases": [
+        "TC-01",
+        "TC-06",
+        "TC-07"
+      ]
     },
     {
       "id": "REQ-2",
-      "title": "0-Token isolated sibling git worktree preparation, exact 40-hex commit resolution, frozen lockfile dependency installation, and optional workflow checker gate",
-      "design_decisions": ["DD-1", "DD-2", "DD-3"],
-      "test_cases": ["TC-02", "TC-03", "TC-04", "TC-05"]
+      "title": "0-Token isolated sibling git worktree preparation, lossless unpushed branch-tip preservation across reuse/recreate/switch, exact 40-hex commit resolution, frozen lockfile dependency installation, and optional workflow checker gate",
+      "design_decisions": [
+        "DD-1",
+        "DD-2",
+        "DD-3"
+      ],
+      "test_cases": [
+        "TC-02",
+        "TC-03",
+        "TC-04",
+        "TC-05"
+      ]
     },
     {
       "id": "REQ-3",
-      "title": "Zero-side-effect workspace inspection of worktree list, HEAD, diff --stat, and bounded <= 200-line log tail",
-      "design_decisions": ["DD-4"],
-      "test_cases": ["TC-02", "TC-06"]
+      "title": "Zero-side-effect workspace inspection of worktree list, HEAD, diff --stat, and bounded <= 200-line log tail excluding resolved Git metadata paths",
+      "design_decisions": [
+        "DD-4"
+      ],
+      "test_cases": [
+        "TC-02",
+        "TC-06"
+      ]
     },
     {
       "id": "REQ-4",
-      "title": "Fail-closed issue worktree & temporary branch cleanup with primary workspace anti-deletion guard and fast-forward main sync",
-      "design_decisions": ["DD-1", "DD-5"],
-      "test_cases": ["TC-02", "TC-07"]
+      "title": "Fail-closed merge-verified (including Squash Merge) & clean-tree issue worktree cleanup with primary workspace anti-deletion guard and fast-forward main sync",
+      "design_decisions": [
+        "DD-1",
+        "DD-5"
+      ],
+      "test_cases": [
+        "TC-02",
+        "TC-07"
+      ]
     },
     {
       "id": "REQ-5",
       "title": "Workspace crate isolation and offline tempfile real-Git unit & integration test suite",
-      "design_decisions": ["DD-6"],
-      "test_cases": ["TC-02", "TC-07", "TC-08"]
+      "design_decisions": [
+        "DD-6"
+      ],
+      "test_cases": [
+        "TC-02",
+        "TC-03",
+        "TC-06",
+        "TC-07",
+        "TC-08"
+      ]
     }
   ]
 }
