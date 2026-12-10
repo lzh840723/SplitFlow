@@ -1,0 +1,38 @@
+{
+  "issue": 10,
+  "repository": "lzh840723/SplitFlow",
+  "crate": "splitflowd",
+  "baseline_commit": "c2cd9b886ac6fd07495a92d47a27e9cf1e3d3935",
+  "requirements": [
+    {
+      "id": "REQ-1",
+      "title": "Typed fail-closed configuration loader covering .env.example with loopback enforcement and secret redaction",
+      "design_decisions": ["DD-1"],
+      "test_cases": ["TC-01", "TC-02", "TC-11"]
+    },
+    {
+      "id": "REQ-2",
+      "title": "Axum + RMCP Streamable HTTP /mcp router and 8-tool dispatcher aligned with contracts/mcp-tools.schema.json",
+      "design_decisions": ["DD-2", "DD-3", "DD-4"],
+      "test_cases": ["TC-06", "TC-07", "TC-08", "TC-09"]
+    },
+    {
+      "id": "REQ-3",
+      "title": "RFC 9728 Protected Resource Metadata routes (canonicalized to configured mcp_path), Origin guard, Bearer token 401 middleware, and Mcp-Session-Id principal binding",
+      "design_decisions": ["DD-4"],
+      "test_cases": ["TC-03", "TC-04", "TC-05", "TC-11"]
+    },
+    {
+      "id": "REQ-4",
+      "title": "Graceful SIGINT/SIGTERM HTTP shutdown with active job reclamation via JobSupervisor and ShutdownHook",
+      "design_decisions": ["DD-2", "DD-5"],
+      "test_cases": ["TC-10"]
+    },
+    {
+      "id": "REQ-5",
+      "title": "In-memory Mock adapter unit and HTTP wire integration test suite for splitflowd",
+      "design_decisions": ["DD-2", "DD-3", "DD-4", "DD-5"],
+      "test_cases": ["TC-06", "TC-07", "TC-08", "TC-09", "TC-10", "TC-11"]
+    }
+  ]
+}
