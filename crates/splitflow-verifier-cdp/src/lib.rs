@@ -1,0 +1,1092 @@
+pub mod cdp_client;
+pub mod config;
+pub mod launcher;
+pub mod process_guard;
+pub mod supervisor;
+pub mod verifier;
+
+pub use cdp_client::{CdpSession, CdpTelemetry};
+pub use config::{
+    validate_isolated_worktree, validate_job_id, validate_route_entry,
+    validate_target_and_routes, verify_loopback_url, CdpVerifierConfig,
+};
+pub use launcher::{allocate_ephemeral_loopback_port, resolve_and_verify_navigation_url};
+pub use process_guard::{ProcessGroupGuard, WorktreePuritySnapshot};
+pub use supervisor::{ProbeJobLayout, ProbeSessionSupervisor, StandaloneProbeSupervisor};
+pub use verifier::{CdpProbeVerifier, CHANNEL_NAME, VERIFIER_NAME};
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::net::TcpListener;
+    use std::path::{Path, PathBuf};
+    use std::process::Command as StdCommand;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
+    use axum::extract::State;
+    use axum::response::IntoResponse;
+    use axum::routing::get;
+    use axum::{Json, Router};
+    use base64::Engine;
+    use serde_json::{json, Value};
+    use splitflow_core::{
+        AppRuntimeKind, GuiPlaybookSpec, IntegrationProbeSpec, JobSnapshot, JobStatus,
+        JobSupervisor, LocalVerifierAdapter, SplitFlowError, WorktreeContext,
+    };
+    use tempfile::TempDir;
+
+    use super::*;
+
+    /// Valid minimal 1x1 PNG bytes with authentic `\x89PNG\r\n\x1a\n` magic header.
+    const TINY_PNG_BYTES: &[u8] = &[
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D',
+        b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, b'I', b'D', b'A', b'T', 0x78, 0x9C, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, b'I',
+        b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+    ];
+
+    struct GitWorktreeFixture {
+        _root: TempDir,
+        primary_repo: PathBuf,
+        linked_worktree: PathBuf,
+        head_commit: String,
+    }
+
+    impl GitWorktreeFixture {
+        fn new() -> Self {
+            let root = TempDir::new().expect("create tempdir");
+            let primary_repo = root.path().join("repo");
+            let linked_worktree = root.path().join("repo-wt-14");
+            fs::create_dir_all(&primary_repo).expect("create primary repo dir");
+
+            run_git(&primary_repo, &["init", "-b", "main"]);
+            run_git(&primary_repo, &["config", "user.email", "test@splitflow.local"]);
+            run_git(&primary_repo, &["config", "user.name", "SplitFlow Test"]);
+
+            fs::create_dir_all(primary_repo.join("dist")).expect("create dist dir");
+            fs::write(
+                primary_repo.join("dist/index.html"),
+                "<html><body>SplitFlow</body></html>\n",
+            )
+            .expect("write index.html");
+            run_git(&primary_repo, &["add", "."]);
+            run_git(&primary_repo, &["commit", "-m", "initial"]);
+
+            let head_commit = run_git_stdout(&primary_repo, &["rev-parse", "HEAD"]);
+            run_git(
+                &primary_repo,
+                &[
+                    "worktree",
+                    "add",
+                    "-b",
+                    "feat/14-test",
+                    linked_worktree.to_str().unwrap(),
+                    "main",
+                ],
+            );
+
+            let primary_repo = fs::canonicalize(primary_repo).expect("canonicalize primary");
+            let linked_worktree = fs::canonicalize(linked_worktree).expect("canonicalize worktree");
+
+            Self {
+                _root: root,
+                primary_repo,
+                linked_worktree,
+                head_commit,
+            }
+        }
+
+        fn worktree_context(&self) -> WorktreeContext {
+            WorktreeContext {
+                repo_name: "SplitFlow".into(),
+                issue_number: 14,
+                branch_name: "feat/14-test".into(),
+                worktree_path: self.linked_worktree.clone(),
+                base_commit: self.head_commit.clone(),
+                head_commit: self.head_commit.clone(),
+            }
+        }
+    }
+
+    fn run_git(dir: &Path, args: &[&str]) {
+        let out = StdCommand::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn run_git_stdout(dir: &Path, args: &[&str]) -> String {
+        let out = StdCommand::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(out.status.success(), "git {:?} failed", args);
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn assert_worktree_git_clean(worktree: &Path) {
+        let out = StdCommand::new("git")
+            .arg("-C")
+            .arg(worktree)
+            .args(["status", "--porcelain=v1", "-z", "-uall", "--ignored=matching"])
+            .output()
+            .expect("git status");
+        assert!(out.status.success());
+        assert!(
+            out.stdout.is_empty(),
+            "expected 100% clean worktree, got: {:?}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+
+    fn test_verifier(state_dir: PathBuf) -> CdpProbeVerifier {
+        let mut cfg = CdpVerifierConfig::with_state_dir(state_dir).expect("config");
+        cfg.post_load_settle = Duration::from_millis(30);
+        cfg.kill_grace_period = Duration::from_millis(100);
+        cfg.readiness_timeout = Duration::from_secs(5);
+        CdpProbeVerifier::new(cfg)
+    }
+
+    async fn wait_for_terminal(
+        verifier: &CdpProbeVerifier,
+        job_id: &str,
+        max_wait: Duration,
+    ) -> JobSnapshot {
+        let deadline = Instant::now() + max_wait;
+        loop {
+            let snap = verifier.poll(job_id, 200).await.expect("poll job");
+            if supervisor::is_terminal(snap.status) {
+                return snap;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for job '{job_id}' to reach terminal state (last={:?})",
+                snap.status
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    #[derive(Clone)]
+    struct MockCdpConfig {
+        browser: String,
+        initial_href: String,
+        emit_exception: Option<String>,
+        emit_console_error: Option<String>,
+        emit_log_error: Option<String>,
+        nav_error_text: Option<String>,
+    }
+
+    impl Default for MockCdpConfig {
+        fn default() -> Self {
+            Self {
+                browser: "HeadlessChrome/131.0.0.0".into(),
+                initial_href: "http://127.0.0.1:80/".into(),
+                emit_exception: None,
+                emit_console_error: None,
+                emit_log_error: None,
+                nav_error_text: None,
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    struct MockCdpState {
+        cfg: MockCdpConfig,
+        port: u16,
+        recorded_methods: Arc<Mutex<Vec<String>>>,
+        last_doc_base: Arc<Mutex<Option<String>>>,
+    }
+
+    async fn start_mock_cdp_server(
+        cfg: MockCdpConfig,
+    ) -> (u16, Arc<Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock cdp");
+        let port = listener.local_addr().unwrap().port();
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let state = MockCdpState {
+            cfg: cfg.clone(),
+            port,
+            recorded_methods: Arc::clone(&recorded),
+            last_doc_base: Arc::new(Mutex::new(Some(
+                cfg.initial_href.split('#').next().unwrap_or("").to_string(),
+            ))),
+        };
+
+        let app = Router::new()
+            .route("/json/version", get(mock_json_version))
+            .route("/json/list", get(mock_json_list))
+            .route("/devtools/page/1", get(mock_cdp_ws_handler))
+            .with_state(state);
+
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        (port, recorded, handle)
+    }
+
+    async fn mock_json_version(State(state): State<MockCdpState>) -> Json<Value> {
+        Json(json!({
+            "Browser": state.cfg.browser,
+            "User-Agent": format!("Mozilla/5.0 {}", state.cfg.browser),
+            "Protocol-Version": "1.3"
+        }))
+    }
+
+    async fn mock_json_list(State(state): State<MockCdpState>) -> Json<Value> {
+        Json(json!([
+            {
+                "id": "1",
+                "type": "page",
+                "title": "SplitFlow Mock",
+                "url": state.cfg.initial_href,
+                "webSocketDebuggerUrl": format!("ws://127.0.0.1:{}/devtools/page/1", state.port)
+            }
+        ]))
+    }
+
+    async fn mock_cdp_ws_handler(
+        ws: WebSocketUpgrade,
+        State(state): State<MockCdpState>,
+    ) -> impl IntoResponse {
+        ws.on_upgrade(move |socket| handle_mock_cdp_socket(socket, state))
+    }
+
+    async fn handle_mock_cdp_socket(mut socket: WebSocket, state: MockCdpState) {
+        let png_b64 = base64::engine::general_purpose::STANDARD.encode(TINY_PNG_BYTES);
+
+        while let Some(Ok(msg)) = socket.recv().await {
+            let WsMessage::Text(text) = msg else {
+                continue;
+            };
+            let Ok(req) = serde_json::from_str::<Value>(&text) else {
+                continue;
+            };
+            let id = req.get("id").and_then(Value::as_u64).unwrap_or(0);
+            let method = req
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+
+            state.recorded_methods.lock().unwrap().push(method.clone());
+
+            match method.as_str() {
+                "Runtime.enable" | "Log.enable" | "Page.enable" | "Network.enable" => {
+                    let _ = socket
+                        .send(WsMessage::Text(json!({ "id": id, "result": {} }).to_string().into()))
+                        .await;
+                }
+                "Page.reload" => {
+                    let _ = socket
+                        .send(WsMessage::Text(json!({ "id": id, "result": {} }).to_string().into()))
+                        .await;
+                    let _ = socket
+                        .send(WsMessage::Text(
+                            json!({ "method": "Page.loadEventFired", "params": { "timestamp": 1.0 } })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await;
+                }
+                "Runtime.evaluate" => {
+                    let expr = params
+                        .get("expression")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let value = if expr.contains("window.location.href") {
+                        Value::String(state.cfg.initial_href.clone())
+                    } else if expr.contains("navigator.userAgent") {
+                        Value::Bool(state.cfg.browser.contains("Electron/"))
+                    } else {
+                        Value::Null
+                    };
+                    let _ = socket
+                        .send(WsMessage::Text(
+                            json!({ "id": id, "result": { "result": { "value": value } } })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await;
+                }
+                "Page.navigate" => {
+                    let url = params.get("url").and_then(Value::as_str).unwrap_or("");
+                    if let Some(err_text) = &state.cfg.nav_error_text {
+                        let _ = socket
+                            .send(WsMessage::Text(
+                                json!({
+                                    "id": id,
+                                    "result": { "frameId": "F1", "errorText": err_text }
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await;
+                        continue;
+                    }
+
+                    let doc_part = url.split('#').next().unwrap_or(url).to_string();
+                    let is_same_doc = {
+                        let mut guard = state.last_doc_base.lock().unwrap();
+                        let same = url.contains('#') && guard.as_deref() == Some(doc_part.as_str());
+                        *guard = Some(doc_part);
+                        same
+                    };
+
+                    if is_same_doc {
+                        // Same-document hash navigation: OMIT loaderId, emit navigatedWithinDocument,
+                        // and NEVER emit Page.loadEventFired (DD-3 / TC-02 / TC-03).
+                        let _ = socket
+                            .send(WsMessage::Text(
+                                json!({ "id": id, "result": { "frameId": "F1" } })
+                                    .to_string()
+                                    .into(),
+                            ))
+                            .await;
+                        let _ = socket
+                            .send(WsMessage::Text(
+                                json!({
+                                    "method": "Page.navigatedWithinDocument",
+                                    "params": { "frameId": "F1", "url": url }
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await;
+                    } else {
+                        let _ = socket
+                            .send(WsMessage::Text(
+                                json!({ "id": id, "result": { "frameId": "F1", "loaderId": "L1" } })
+                                    .to_string()
+                                    .into(),
+                            ))
+                            .await;
+                        let _ = socket
+                            .send(WsMessage::Text(
+                                json!({ "method": "Page.loadEventFired", "params": { "timestamp": 2.0 } })
+                                    .to_string()
+                                    .into(),
+                            ))
+                            .await;
+                    }
+
+                    if let Some(exc) = &state.cfg.emit_exception {
+                        let _ = socket
+                            .send(WsMessage::Text(
+                                json!({
+                                    "method": "Runtime.exceptionThrown",
+                                    "params": {
+                                        "exceptionDetails": {
+                                            "text": "Uncaught",
+                                            "exception": { "description": exc },
+                                            "url": url,
+                                            "lineNumber": 10,
+                                            "columnNumber": 4
+                                        }
+                                    }
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await;
+                    }
+                    if let Some(ce) = &state.cfg.emit_console_error {
+                        let _ = socket
+                            .send(WsMessage::Text(
+                                json!({
+                                    "method": "Runtime.consoleAPICalled",
+                                    "params": {
+                                        "type": "error",
+                                        "args": [{ "type": "string", "value": ce }]
+                                    }
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await;
+                    }
+                    if let Some(le) = &state.cfg.emit_log_error {
+                        let _ = socket
+                            .send(WsMessage::Text(
+                                json!({
+                                    "method": "Log.entryAdded",
+                                    "params": {
+                                        "entry": {
+                                            "source": "javascript",
+                                            "level": "error",
+                                            "text": le,
+                                            "url": url
+                                        }
+                                    }
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await;
+                    }
+                }
+                "Page.captureScreenshot" => {
+                    let _ = socket
+                        .send(WsMessage::Text(
+                            json!({ "id": id, "result": { "data": png_b64 } })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await;
+                }
+                _ => {
+                    let _ = socket
+                        .send(WsMessage::Text(json!({ "id": id, "result": {} }).to_string().into()))
+                        .await;
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn tc01_security_pre_dispatch_ssrf_mixed_slash_worktree_and_unsupported() {
+        let fixture = GitWorktreeFixture::new();
+        let state_tmp = TempDir::new().unwrap();
+        let verifier = test_verifier(state_tmp.path().to_path_buf());
+
+        assert_eq!(verifier.verifier_name(), "cdp_probe");
+
+        let gui_err = verifier
+            .dispatch_gui_playbook(GuiPlaybookSpec {
+                worktree: fixture.worktree_context(),
+                test_playbook: "click login".into(),
+                report_relpath: "report.md".into(),
+                timeout_seconds: 30,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(gui_err, SplitFlowError::Unsupported(_)));
+
+        let base_spec = || IntegrationProbeSpec {
+            worktree: fixture.worktree_context(),
+            runtime_kind: AppRuntimeKind::Web,
+            start_command: None,
+            target_url_or_entry: Some("http://127.0.0.1:8080".into()),
+            routes_or_scenarios: vec!["/".into()],
+            capture_screenshots: false,
+            fail_on_console_error: true,
+            timeout_seconds: 30,
+        };
+
+        // Primary git repo (not a linked worktree)
+        let mut s = base_spec();
+        s.worktree.worktree_path = fixture.primary_repo.clone();
+        assert!(matches!(
+            verifier.dispatch_probe(s).await,
+            Err(SplitFlowError::ContractViolation(_))
+        ));
+
+        // $HOME
+        if let Some(home) = std::env::var_os("HOME") {
+            let mut s = base_spec();
+            s.worktree.worktree_path = PathBuf::from(home);
+            assert!(matches!(
+                verifier.dispatch_probe(s).await,
+                Err(SplitFlowError::ContractViolation(_))
+            ));
+        }
+
+        // timeout_seconds = 0
+        let mut s = base_spec();
+        s.timeout_seconds = 0;
+        assert!(matches!(
+            verifier.dispatch_probe(s).await,
+            Err(SplitFlowError::ContractViolation(_))
+        ));
+
+        // External target URL
+        let mut s = base_spec();
+        s.target_url_or_entry = Some("https://evil.com".into());
+        assert!(matches!(
+            verifier.dispatch_probe(s).await,
+            Err(SplitFlowError::ContractViolation(_))
+        ));
+
+        // Forbidden routes: scheme-relative, mixed-slash WHATWG coercion, userinfo, file://
+        for bad_route in [
+            "//evil.com/p",
+            "/\\evil.com/p",
+            "\\evil.com/p",
+            "http://127.0.0.1@evil.com/p",
+            "file:///etc/passwd",
+        ] {
+            let mut s = base_spec();
+            s.routes_or_scenarios = vec![bad_route.into()];
+            let res = verifier.dispatch_probe(s).await;
+            assert!(
+                matches!(res, Err(SplitFlowError::ContractViolation(_))),
+                "expected ContractViolation for route '{bad_route}', got {res:?}"
+            );
+        }
+
+        // Zero job directories created on rejected specs
+        let entries: Vec<_> = fs::read_dir(state_tmp.path()).unwrap().collect();
+        assert!(entries.is_empty(), "rejected specs must create 0 job dirs");
+    }
+
+    #[tokio::test]
+    async fn tc02_web_cross_and_same_document_routes_logs_screenshots_and_clean_worktree() {
+        let fixture = GitWorktreeFixture::new();
+        let state_tmp = TempDir::new().unwrap();
+        let verifier = test_verifier(state_tmp.path().to_path_buf());
+        let (port, methods, _srv) = start_mock_cdp_server(MockCdpConfig::default()).await;
+
+        assert_worktree_git_clean(&fixture.linked_worktree);
+
+        let spec = IntegrationProbeSpec {
+            worktree: fixture.worktree_context(),
+            runtime_kind: AppRuntimeKind::Web,
+            start_command: Some(vec![
+                "sh".into(),
+                "-c".into(),
+                "echo server-ready; sleep 60".into(),
+            ]),
+            target_url_or_entry: Some(format!("ws://127.0.0.1:{port}/devtools/page/1")),
+            routes_or_scenarios: vec!["/login".into(), "/login#step2".into()],
+            capture_screenshots: true,
+            fail_on_console_error: true,
+            timeout_seconds: 15,
+        };
+
+        let job_id = verifier.dispatch_probe(spec).await.expect("dispatch web");
+        let snap = wait_for_terminal(&verifier, &job_id, Duration::from_secs(10)).await;
+
+        assert_eq!(snap.status, JobStatus::Succeeded, "metadata={:?}", snap.metadata);
+        assert!(snap.uncaught_exceptions.is_empty());
+        assert!(snap.console_errors.is_empty());
+        assert_eq!(snap.screenshot_paths.len(), 2);
+
+        let recorded = methods.lock().unwrap().clone();
+        let runtime_pos = recorded.iter().position(|m| m == "Runtime.enable").unwrap();
+        let log_pos = recorded.iter().position(|m| m == "Log.enable").unwrap();
+        let first_nav_pos = recorded.iter().position(|m| m == "Page.navigate").unwrap();
+        assert!(runtime_pos < first_nav_pos);
+        assert!(log_pos < first_nav_pos);
+
+        let canonical_state = fs::canonicalize(state_tmp.path()).unwrap();
+        for png_path in &snap.screenshot_paths {
+            let p = Path::new(png_path);
+            assert!(p.starts_with(&canonical_state));
+            let bytes = fs::read(p).expect("read png");
+            assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = fs::metadata(p).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600);
+            }
+        }
+
+        assert!(
+            snap.log_tail.iter().any(|line| line.contains("server-ready")),
+            "expected 'server-ready' in log_tail: {:?}",
+            snap.log_tail
+        );
+
+        assert_worktree_git_clean(&fixture.linked_worktree);
+    }
+
+    #[tokio::test]
+    async fn tc03_electron_anti_spoofing_hash_route_and_file_root_escape() {
+        let fixture = GitWorktreeFixture::new();
+        let state_tmp = TempDir::new().unwrap();
+        let verifier = test_verifier(state_tmp.path().to_path_buf());
+
+        // 1. Plain browser binary rejected upfront
+        let bad_cmd_spec = IntegrationProbeSpec {
+            worktree: fixture.worktree_context(),
+            runtime_kind: AppRuntimeKind::Electron,
+            start_command: Some(vec!["google-chrome".into()]),
+            target_url_or_entry: None,
+            routes_or_scenarios: vec![],
+            capture_screenshots: false,
+            fail_on_console_error: true,
+            timeout_seconds: 15,
+        };
+        assert!(matches!(
+            verifier.dispatch_probe(bad_cmd_spec).await,
+            Err(SplitFlowError::ContractViolation(_))
+        ));
+
+        // 2. Spoofed Chrome/131.0.0.0 CDP endpoint fails closed
+        let (spoof_port, _, _srv1) = start_mock_cdp_server(MockCdpConfig {
+            browser: "Chrome/131.0.0.0".into(),
+            ..Default::default()
+        })
+        .await;
+        let spoof_spec = IntegrationProbeSpec {
+            worktree: fixture.worktree_context(),
+            runtime_kind: AppRuntimeKind::Electron,
+            start_command: None,
+            target_url_or_entry: Some(format!("http://127.0.0.1:{spoof_port}")),
+            routes_or_scenarios: vec![],
+            capture_screenshots: false,
+            fail_on_console_error: true,
+            timeout_seconds: 15,
+        };
+        let job_id = verifier.dispatch_probe(spoof_spec).await.unwrap();
+        let snap = wait_for_terminal(&verifier, &job_id, Duration::from_secs(10)).await;
+        assert_eq!(snap.status, JobStatus::Failed);
+        assert!(snap
+            .metadata
+            .get("failure_reason")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .contains("anti-spoofing"));
+
+        // 3. Real Electron/33.2.0 host with file://<worktree>/dist/index.html and #/deck hash route
+        let index_file = fixture.linked_worktree.join("dist/index.html");
+        let file_url = url::Url::from_file_path(&index_file).unwrap().to_string();
+        let (elec_port, _, _srv2) = start_mock_cdp_server(MockCdpConfig {
+            browser: "Electron/33.2.0".into(),
+            initial_href: file_url.clone(),
+            ..Default::default()
+        })
+        .await;
+
+        let ok_spec = IntegrationProbeSpec {
+            worktree: fixture.worktree_context(),
+            runtime_kind: AppRuntimeKind::Electron,
+            start_command: None,
+            target_url_or_entry: Some(format!("http://127.0.0.1:{elec_port}")),
+            routes_or_scenarios: vec!["#/deck".into()],
+            capture_screenshots: true,
+            fail_on_console_error: true,
+            timeout_seconds: 15,
+        };
+        let ok_job = verifier.dispatch_probe(ok_spec).await.unwrap();
+        let ok_snap = wait_for_terminal(&verifier, &ok_job, Duration::from_secs(10)).await;
+        assert_eq!(ok_snap.status, JobStatus::Succeeded, "metadata={:?}", ok_snap.metadata);
+        assert_eq!(ok_snap.screenshot_paths.len(), 1);
+        assert!(fs::read(&ok_snap.screenshot_paths[0])
+            .unwrap()
+            .starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        // 4. Root-relative "/etc/passwd" on file:// Electron origin fails closed
+        let escape_spec = IntegrationProbeSpec {
+            worktree: fixture.worktree_context(),
+            runtime_kind: AppRuntimeKind::Electron,
+            start_command: None,
+            target_url_or_entry: Some(format!("http://127.0.0.1:{elec_port}")),
+            routes_or_scenarios: vec!["/etc/passwd".into()],
+            capture_screenshots: false,
+            fail_on_console_error: true,
+            timeout_seconds: 15,
+        };
+        let esc_job = verifier.dispatch_probe(escape_spec).await.unwrap();
+        let esc_snap = wait_for_terminal(&verifier, &esc_job, Duration::from_secs(10)).await;
+        assert_eq!(esc_snap.status, JobStatus::Failed);
+        assert_worktree_git_clean(&fixture.linked_worktree);
+    }
+
+    #[tokio::test]
+    async fn tc04_cdp_fail_closed_exceptions_console_errors_log_and_nav_error() {
+        let fixture = GitWorktreeFixture::new();
+        let state_tmp = TempDir::new().unwrap();
+        let verifier = test_verifier(state_tmp.path().to_path_buf());
+
+        // (a) Runtime.exceptionThrown
+        let (p_a, _, _s_a) = start_mock_cdp_server(MockCdpConfig {
+            emit_exception: Some("TypeError: x is null".into()),
+            ..Default::default()
+        })
+        .await;
+        let job_a = verifier
+            .dispatch_probe(IntegrationProbeSpec {
+                worktree: fixture.worktree_context(),
+                runtime_kind: AppRuntimeKind::Web,
+                start_command: None,
+                target_url_or_entry: Some(format!("ws://127.0.0.1:{p_a}/devtools/page/1")),
+                routes_or_scenarios: vec!["/a".into()],
+                capture_screenshots: false,
+                fail_on_console_error: true,
+                timeout_seconds: 15,
+            })
+            .await
+            .unwrap();
+        let snap_a = wait_for_terminal(&verifier, &job_a, Duration::from_secs(10)).await;
+        assert_eq!(snap_a.status, JobStatus::Failed);
+        assert!(snap_a
+            .uncaught_exceptions
+            .iter()
+            .any(|e| e.contains("TypeError: x is null")));
+
+        // (b) console.error + Log.entryAdded with fail_on_console_error = true
+        let (p_b, _, _s_b) = start_mock_cdp_server(MockCdpConfig {
+            emit_console_error: Some("boom console error".into()),
+            emit_log_error: Some("boom log error".into()),
+            ..Default::default()
+        })
+        .await;
+        let job_b = verifier
+            .dispatch_probe(IntegrationProbeSpec {
+                worktree: fixture.worktree_context(),
+                runtime_kind: AppRuntimeKind::Web,
+                start_command: None,
+                target_url_or_entry: Some(format!("ws://127.0.0.1:{p_b}/devtools/page/1")),
+                routes_or_scenarios: vec!["/b".into()],
+                capture_screenshots: false,
+                fail_on_console_error: true,
+                timeout_seconds: 15,
+            })
+            .await
+            .unwrap();
+        let snap_b = wait_for_terminal(&verifier, &job_b, Duration::from_secs(10)).await;
+        assert_eq!(snap_b.status, JobStatus::Failed);
+        assert!(snap_b
+            .console_errors
+            .iter()
+            .any(|e| e.contains("boom console error")));
+        assert!(snap_b
+            .console_errors
+            .iter()
+            .any(|e| e.contains("boom log error")));
+
+        // (c) console.error with fail_on_console_error = false -> Succeeded, still recorded
+        let job_c = verifier
+            .dispatch_probe(IntegrationProbeSpec {
+                worktree: fixture.worktree_context(),
+                runtime_kind: AppRuntimeKind::Web,
+                start_command: None,
+                target_url_or_entry: Some(format!("ws://127.0.0.1:{p_b}/devtools/page/1")),
+                routes_or_scenarios: vec!["/c".into()],
+                capture_screenshots: false,
+                fail_on_console_error: false,
+                timeout_seconds: 15,
+            })
+            .await
+            .unwrap();
+        let snap_c = wait_for_terminal(&verifier, &job_c, Duration::from_secs(10)).await;
+        assert_eq!(snap_c.status, JobStatus::Succeeded);
+        assert!(snap_c
+            .console_errors
+            .iter()
+            .any(|e| e.contains("boom console error")));
+
+        // (d) Page.navigate errorText
+        let (p_d, _, _s_d) = start_mock_cdp_server(MockCdpConfig {
+            nav_error_text: Some("net::ERR_CONNECTION_REFUSED".into()),
+            ..Default::default()
+        })
+        .await;
+        let job_d = verifier
+            .dispatch_probe(IntegrationProbeSpec {
+                worktree: fixture.worktree_context(),
+                runtime_kind: AppRuntimeKind::Web,
+                start_command: None,
+                target_url_or_entry: Some(format!("ws://127.0.0.1:{p_d}/devtools/page/1")),
+                routes_or_scenarios: vec!["/d".into()],
+                capture_screenshots: false,
+                fail_on_console_error: true,
+                timeout_seconds: 15,
+            })
+            .await
+            .unwrap();
+        let snap_d = wait_for_terminal(&verifier, &job_d, Duration::from_secs(10)).await;
+        assert_eq!(snap_d.status, JobStatus::Failed);
+        assert!(snap_d
+            .uncaught_exceptions
+            .iter()
+            .any(|e| e.contains("net::ERR_CONNECTION_REFUSED")));
+    }
+
+    #[tokio::test]
+    async fn tc05_backend_service_http_smoke_and_cli_multi_scenario() {
+        let fixture = GitWorktreeFixture::new();
+        let state_tmp = TempDir::new().unwrap();
+        let witness_tmp = TempDir::new().unwrap();
+        let verifier = test_verifier(state_tmp.path().to_path_buf());
+
+        // Write a tiny Python HTTP server script outside the worktree that also spawns a `sleep 60` grandchild.
+        let server_script = witness_tmp.path().join("mock_backend.py");
+        let gc_pid_file = witness_tmp.path().join("grandchild.pid");
+        fs::write(
+            &server_script,
+            format!(
+                r#"import http.server, os, subprocess, sys
+port = int(sys.argv[1])
+gc = subprocess.Popen(["sleep", "60"])
+with open({gc_pid_file:?}, "w") as f:
+    f.write(str(gc.pid))
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path in ("/health", "/api/rooms"):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"ok")
+        else:
+            self.send_response(500)
+            self.end_headers()
+            self.wfile.write(b"err")
+    def log_message(self, *args):
+        pass
+http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
+"#
+            ),
+        )
+        .unwrap();
+
+        // 1a. BackendService 200 scenario -> Succeeded, grandchild killed, port re-bindable
+        let port_ok = allocate_ephemeral_loopback_port().unwrap();
+        let job_ok = verifier
+            .dispatch_probe(IntegrationProbeSpec {
+                worktree: fixture.worktree_context(),
+                runtime_kind: AppRuntimeKind::BackendService,
+                start_command: Some(vec![
+                    "python3".into(),
+                    server_script.to_string_lossy().to_string(),
+                    port_ok.to_string(),
+                ]),
+                target_url_or_entry: Some(format!("http://127.0.0.1:{port_ok}/health")),
+                routes_or_scenarios: vec!["/health".into(), "/api/rooms".into()],
+                capture_screenshots: false,
+                fail_on_console_error: true,
+                timeout_seconds: 15,
+            })
+            .await
+            .unwrap();
+        let snap_ok = wait_for_terminal(&verifier, &job_ok, Duration::from_secs(10)).await;
+        assert_eq!(snap_ok.status, JobStatus::Succeeded, "metadata={:?}", snap_ok.metadata);
+        let gc_pid: i32 = fs::read_to_string(&gc_pid_file).unwrap().trim().parse().unwrap();
+        assert_process_dead(gc_pid);
+        assert!(TcpListener::bind(("127.0.0.1", port_ok)).is_ok(), "port should be released");
+
+        // 1b. BackendService 500 scenario -> Failed, grandchild killed, port re-bindable
+        let port_err = allocate_ephemeral_loopback_port().unwrap();
+        let job_err = verifier
+            .dispatch_probe(IntegrationProbeSpec {
+                worktree: fixture.worktree_context(),
+                runtime_kind: AppRuntimeKind::BackendService,
+                start_command: Some(vec![
+                    "python3".into(),
+                    server_script.to_string_lossy().to_string(),
+                    port_err.to_string(),
+                ]),
+                target_url_or_entry: Some(format!("http://127.0.0.1:{port_err}/health")),
+                routes_or_scenarios: vec!["/api/fail".into()],
+                capture_screenshots: false,
+                fail_on_console_error: true,
+                timeout_seconds: 15,
+            })
+            .await
+            .unwrap();
+        let snap_err = wait_for_terminal(&verifier, &job_err, Duration::from_secs(10)).await;
+        assert_eq!(snap_err.status, JobStatus::Failed);
+        let gc_pid2: i32 = fs::read_to_string(&gc_pid_file).unwrap().trim().parse().unwrap();
+        assert_process_dead(gc_pid2);
+        assert!(TcpListener::bind(("127.0.0.1", port_err)).is_ok());
+
+        // 2. Cli multi-scenario: exit 0 vs exit 2
+        let cli_script = witness_tmp.path().join("mock_cli.sh");
+        fs::write(
+            &cli_script,
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'v1.0.0'; exit 0; else echo 'bad arg' >&2; exit 2; fi\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&cli_script, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let cli_ok = verifier
+            .dispatch_probe(IntegrationProbeSpec {
+                worktree: fixture.worktree_context(),
+                runtime_kind: AppRuntimeKind::Cli,
+                start_command: Some(vec![cli_script.to_string_lossy().to_string()]),
+                target_url_or_entry: None,
+                routes_or_scenarios: vec!["--version".into()],
+                capture_screenshots: false,
+                fail_on_console_error: true,
+                timeout_seconds: 15,
+            })
+            .await
+            .unwrap();
+        let cli_ok_snap = wait_for_terminal(&verifier, &cli_ok, Duration::from_secs(10)).await;
+        assert_eq!(cli_ok_snap.status, JobStatus::Succeeded);
+        assert_eq!(cli_ok_snap.exit_code, Some(0));
+
+        let cli_bad = verifier
+            .dispatch_probe(IntegrationProbeSpec {
+                worktree: fixture.worktree_context(),
+                runtime_kind: AppRuntimeKind::Cli,
+                start_command: Some(vec![cli_script.to_string_lossy().to_string()]),
+                target_url_or_entry: None,
+                routes_or_scenarios: vec!["--bad".into()],
+                capture_screenshots: false,
+                fail_on_console_error: true,
+                timeout_seconds: 15,
+            })
+            .await
+            .unwrap();
+        let cli_bad_snap = wait_for_terminal(&verifier, &cli_bad, Duration::from_secs(10)).await;
+        assert_eq!(cli_bad_snap.status, JobStatus::Failed);
+        assert_eq!(cli_bad_snap.exit_code, Some(2));
+
+        assert_worktree_git_clean(&fixture.linked_worktree);
+    }
+
+    #[tokio::test]
+    async fn tc06_timeout_watchdog_stop_job_and_worktree_pollution() {
+        let fixture = GitWorktreeFixture::new();
+        let state_tmp = TempDir::new().unwrap();
+        let witness_tmp = TempDir::new().unwrap();
+        let verifier = test_verifier(state_tmp.path().to_path_buf());
+
+        // 1a. Hanging SIGTERM-ignoring host script + grandchild -> TimedOut + SIGKILL + scratch cleanup
+        let hang_script = witness_tmp.path().join("hang.sh");
+        let pid_file_1 = witness_tmp.path().join("hang1.pid");
+        fs::write(
+            &hang_script,
+            "#!/bin/sh\ntrap '' TERM\nsleep 60 &\necho $! > \"$1\"\nwait\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&hang_script, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let start_t = Instant::now();
+        let job_to = verifier
+            .dispatch_probe(IntegrationProbeSpec {
+                worktree: fixture.worktree_context(),
+                runtime_kind: AppRuntimeKind::Cli,
+                start_command: Some(vec![
+                    hang_script.to_string_lossy().to_string(),
+                    pid_file_1.to_string_lossy().to_string(),
+                ]),
+                target_url_or_entry: None,
+                routes_or_scenarios: vec![],
+                capture_screenshots: false,
+                fail_on_console_error: true,
+                timeout_seconds: 1,
+            })
+            .await
+            .unwrap();
+        let snap_to = wait_for_terminal(&verifier, &job_to, Duration::from_secs(6)).await;
+        assert_eq!(snap_to.status, JobStatus::TimedOut);
+        assert!(start_t.elapsed() < Duration::from_secs(5));
+        if let Ok(raw) = fs::read_to_string(&pid_file_1) {
+            if let Ok(pid) = raw.trim().parse::<i32>() {
+                assert_process_dead(pid);
+            }
+        }
+        let job_dir_to = state_tmp.path().join(&job_to);
+        assert!(!job_dir_to.join("profile").exists());
+        assert!(!job_dir_to.join("tmp").exists());
+
+        // 1b. stop_job kill-switch on 60s probe -> Stopped + SIGKILL + scratch cleanup
+        let pid_file_2 = witness_tmp.path().join("hang2.pid");
+        let job_stop = verifier
+            .dispatch_probe(IntegrationProbeSpec {
+                worktree: fixture.worktree_context(),
+                runtime_kind: AppRuntimeKind::Cli,
+                start_command: Some(vec![
+                    hang_script.to_string_lossy().to_string(),
+                    pid_file_2.to_string_lossy().to_string(),
+                ]),
+                target_url_or_entry: None,
+                routes_or_scenarios: vec![],
+                capture_screenshots: false,
+                fail_on_console_error: true,
+                timeout_seconds: 60,
+            })
+            .await
+            .unwrap();
+        // Wait briefly for grandchild PID witness file to appear
+        for _ in 0..40 {
+            if pid_file_2.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let snap_stop = verifier
+            .supervisor()
+            .stop(&job_stop, "abort_probe")
+            .await
+            .unwrap();
+        assert_eq!(snap_stop.status, JobStatus::Stopped);
+        if let Ok(raw) = fs::read_to_string(&pid_file_2) {
+            if let Ok(pid) = raw.trim().parse::<i32>() {
+                assert_process_dead(pid);
+            }
+        }
+        let job_dir_stop = state_tmp.path().join(&job_stop);
+        assert!(!job_dir_stop.join("profile").exists());
+        assert!(!job_dir_stop.join("tmp").exists());
+
+        // 2. Worktree pollution detection: script writes leaked.txt and exits 0 -> Failed
+        let polluter = witness_tmp.path().join("pollute.sh");
+        fs::write(&polluter, "#!/bin/sh\necho leak > leaked.txt\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&polluter, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let job_pol = verifier
+            .dispatch_probe(IntegrationProbeSpec {
+                worktree: fixture.worktree_context(),
+                runtime_kind: AppRuntimeKind::Cli,
+                start_command: Some(vec![polluter.to_string_lossy().to_string()]),
+                target_url_or_entry: None,
+                routes_or_scenarios: vec![],
+                capture_screenshots: false,
+                fail_on_console_error: true,
+                timeout_seconds: 15,
+            })
+            .await
+            .unwrap();
+        let snap_pol = wait_for_terminal(&verifier, &job_pol, Duration::from_secs(10)).await;
+        assert_eq!(snap_pol.status, JobStatus::Failed);
+        let polluted = snap_pol
+            .metadata
+            .get("worktree_polluted_files")
+            .and_then(Value::as_array)
+            .expect("worktree_polluted_files metadata");
+        assert!(
+            polluted.iter().any(|v| v.as_str() == Some("leaked.txt")),
+            "expected leaked.txt in worktree_polluted_files: {polluted:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    fn assert_process_dead(pid: i32) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let rc = unsafe { libc::kill(pid, 0) };
+            if rc != 0 {
+                let errno = std::io::Error::last_os_error().raw_os_error();
+                if errno == Some(libc::ESRCH) {
+                    return;
+                }
+            }
+            if Instant::now() >= deadline {
+                panic!("process {pid} is still alive after teardown");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}

@@ -6,6 +6,7 @@ members = [
     "crates/splitflow-workspace",
     "crates/splitflow-supervisor",
     "crates/splitflow-coder",
+    "crates/splitflow-verifier-cdp",
     "crates/splitflowd",
 ]
 
@@ -23,6 +24,7 @@ axum = "0.8"
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 dotenvy = "0.15"
+futures-util = "0.3"
 jsonwebtoken = "9"
 libc = "0.2"
 rand = "0.8"
@@ -36,6 +38,7 @@ subtle = "2.6"
 tempfile = "3"
 thiserror = "1.0"
 tokio = { version = "1.40", features = ["macros", "net", "rt-multi-thread", "signal", "process", "sync", "time"] }
+tokio-tungstenite = "0.24"
 tokio-util = "0.7"
 tower = "0.5"
 tracing = "0.1"
