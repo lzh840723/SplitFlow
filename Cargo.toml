@@ -5,6 +5,7 @@ members = [
     "crates/splitflow-auth",
     "crates/splitflow-workspace",
     "crates/splitflow-supervisor",
+    "crates/splitflow-coder",
     "crates/splitflowd",
 ]
 
