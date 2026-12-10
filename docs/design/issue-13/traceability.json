@@ -1,0 +1,70 @@
+{
+  "issue": 13,
+  "repository": "lzh840723/SplitFlow",
+  "crate": "splitflow-coder",
+  "baseline_commit": "3ad4afb172bb3d5d6db12dbbc54d08175f00e53c",
+  "requirements": [
+    {
+      "id": "REQ-1",
+      "title": "Dual pre-dispatch hard gate: CoderTaskSpec validation, CLI option-injection prevention, isolated linked git worktree confinement (blocking $HOME and primary workspaces), and on-disk non-empty frozen spec verification",
+      "design_decisions": [
+        "DD-1"
+      ],
+      "test_cases": [
+        "TC-01",
+        "TC-02"
+      ]
+    },
+    {
+      "id": "REQ-2",
+      "title": "Deterministic compiled contract prompt and multi-engine headless CLI argv builder (Agy, Claude, Codex, Custom) locked to canonical worktree cwd",
+      "design_decisions": [
+        "DD-2"
+      ],
+      "test_cases": [
+        "TC-03",
+        "TC-05"
+      ]
+    },
+    {
+      "id": "REQ-3",
+      "title": "Streaming stream-json event extraction and verbose context-echo / delta suppression while preserving compiler and test diagnostics",
+      "design_decisions": [
+        "DD-3"
+      ],
+      "test_cases": [
+        "TC-04",
+        "TC-05"
+      ]
+    },
+    {
+      "id": "REQ-4",
+      "title": "Un-bypassable Post-Run Git Diff Guard covering uncommitted, untracked (-uall), renamed, symlinked, and committed (<pre_head>..<post_head>) changes with pre-run fingerprint baselines and forced Failed override on out-of-bounds writes",
+      "design_decisions": [
+        "DD-4"
+      ],
+      "test_cases": [
+        "TC-05",
+        "TC-06",
+        "TC-07",
+        "TC-08",
+        "TC-09"
+      ]
+    },
+    {
+      "id": "REQ-5",
+      "title": "Trait-decoupled CoderProcessSpawner + LocalTestSupervisor parallel architecture and offline real-Git worktree + fake executable CLI test suite",
+      "design_decisions": [
+        "DD-5",
+        "DD-6"
+      ],
+      "test_cases": [
+        "TC-05",
+        "TC-06",
+        "TC-07",
+        "TC-08",
+        "TC-09"
+      ]
+    }
+  ]
+}
