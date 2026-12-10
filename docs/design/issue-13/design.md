@@ -38,7 +38,7 @@
 | `REQ-1` | AC-1 & Out-of-Scope Guard | Dual pre-dispatch hard gate: (1) `spec.validate_contract()`, `max_runtime_seconds` & CLI flag-injection checks, and linked-worktree confinement rejecting `$HOME`, `/`, symlinks, and primary Git working trees; (2) when `SPLITFLOW_REQUIRE_FROZEN_SPEC=true`, verify `spec_path` exists on disk inside the worktree as a non-empty regular file (0 tokens consumed on rejection). |
 | `REQ-2` | AC-2 | Multi-engine headless CLI command construction (`Agy` default `agy -p <prompt> --output-format stream-json`, plus `Claude`, `Codex`, and `Custom` strategies) injecting a deterministic compiled contract prompt (`spec_path`, `allowed_paths`, `test_commands`, frozen-baseline prohibition) with `current_dir` locked to `canonical_worktree`. |
 | `REQ-3` | AC-3 | Streaming `stream-json` event condenser (`condense_coder_output_line`) extracting concise tool actions, command/test exit summaries, and errors while dropping verbose token deltas and raw context echoes. |
-| `REQ-4` | AC-4 | Un-bypassable Post-Run Git Diff Guard capturing pre-run `HEAD` & dirty-file SHA-256 baselines, collecting post-run uncommitted (`git status --porcelain=v1 -z -uall`) and committed (`<pre_head>..<post_head>`) file touches into `modified_files`, rejecting non-fast-forward history rewrites or escaping symlinks, and forcing `JobStatus::Failed` on any path outside component-wise `allowed_paths`. |
+| `REQ-4` | AC-4 | Un-bypassable Post-Run Git Diff Guard capturing pre-run `HEAD` & file SHA-256 baselines (including non-exempt `.gitignore`-ignored files like `.env`, `*.pem`, `*.key`), collecting post-run uncommitted (`git status --porcelain=v1 -z -uall --ignored=matching`) and committed (`--no-renames` across `<pre_head>..<post_head>`) file touches into `modified_files`, rejecting non-fast-forward history rewrites or escaping symlinks, and forcing `JobStatus::Failed` on any path outside component-wise `allowed_paths`. |
 | `REQ-5` | AC-5 | Trait-decoupled process spawning (`CoderProcessSpawner` + in-crate `LocalTestSupervisor` implementing `JobSupervisor` for parallel independence from `#12`) and offline `tempfile` Git worktree + fake shell-script integration tests (`cargo test -p splitflow-coder`). |
 
 ---
@@ -76,7 +76,7 @@
   - Produces a deterministic structured prompt (no timestamps or random nonces, making tests 100% reproducible) containing:
     1. `[SPLITFLOW FROZEN CODING CONTRACT]` header with `repo_name`, `issue_number`, and `branch_name`.
     2. `FROZEN_SPEC_PATH`: exact `spec.spec_path` (plus sibling `test-design.md` / `traceability.json` notice when located under the same parent directory).
-    3. `STRICT_ALLOWED_PATHS`: bullet list of normalized `spec.allowed_paths`, paired with explicit rules: *"You MUST ONLY create, modify, or delete files under `STRICT_ALLOWED_PATHS`. Modifying `docs/design/**`, `FROZEN_SPEC_PATH`, or any path outside `STRICT_ALLOWED_PATHS` will automatically fail the job in the Post-Run Git Diff Guard."*
+    3. `STRICT_ALLOWED_PATHS`: bullet list of normalized `spec.allowed_paths`, paired with explicit rules: *"You MUST ONLY create, modify, or delete files under `STRICT_ALLOWED_PATHS`. Modifying `docs/design/**`, `FROZEN_SPEC_PATH`, or any path (including ignored secret/config files) outside `STRICT_ALLOWED_PATHS` will automatically fail the job in the Post-Run Git Diff Guard."*
     4. `VERIFICATION_COMMANDS`: rendered `spec.test_commands` (when non-empty) that must pass before exit.
     5. `TASK_INSTRUCTION`: `spec.instruction.trim()`.
 - **Multi-Engine Argv Strategy (`build_engine_command(&CoderConfig, &CoderTaskSpec, &str) -> SplitFlowResult<(OsString, Vec<OsString>)>`)**:
@@ -117,22 +117,33 @@
   - **Plain-Text / `stderr` Diagnostic Path** (non-JSON lines, e.g. `rustc` errors, `test result: ok.`, CLI startup errors):
     - Return `Some(truncate_single_line(trimmed, 320))` so compiler and test diagnostics are always preserved.
 
-### `DD-4`: Un-Bypassable Post-Run Git Diff Guard (`diff_guard.rs`)
+### `DD-4`: Un-Bypassable Post-Run Git Diff & Ignored-File Boundary Guard (`diff_guard.rs`)
+- **Protected Ignored Files vs. Build-Output Directory Exemptions**:
+  - `.gitignore` commonly ignores high-risk config and secret files (`.env`, `.env.local`, `*.pem`, `*.key`) alongside compiler/test build caches (`target/`, `node_modules/`).
+  - Both pre-run baseline capture and post-run status scanning run **`git -C <canonical_worktree> status --porcelain=v1 -z -uall --ignored=matching`**, which emits individual ignored files (`!! .env`, `!! sub/dev.key`) while collapsing ignored directories into single `!! <dir>/` tokens without walking massive build caches:
+    - **Exempt Build-Cache Directory Names (`EXEMPT_IGNORED_BUILD_DIRS`)**: `{"target", "node_modules", ".next", "dist", "build", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".turbo", ".parcel-cache", "coverage"}`.
+    - When an ignored entry `!! <entry>` has any path component matching `EXEMPT_IGNORED_BUILD_DIRS`: verify `canonical_worktree.join(entry.trim_end_matches('/'))` is **not** a symlink (`symlink_metadata` check; if a symlink was planted at `target -> /outside`, record it as a violation!), and otherwise **exempt** it so legitimate `cargo test` / `pnpm test` / `pytest` runs during coding never fail the boundary guard.
+    - For **all non-exempt ignored entries `!! <entry>`**:
+      - If `<entry>` is a file or symlink (e.g., `.env`, `.env.local`, `certs/server.key`), include `<entry>` directly in the fingerprinted inventory.
+      - If `<entry>` ends with `'/'` (a non-exempt ignored directory such as `secrets/` or `.vscode/`), recursively enumerate its entries without following symlinks (bounded to `4,096` entries; exceeding the cap fails closed in post-run audit) and fingerprint every leaf file/symlink inside it.
 - **Pre-Spawn Worktree Baseline (`WorktreeBaseline::capture(&canonical_worktree)`)**:
-  - Executed right before spawning the headless CLI so hotfix dispatches on worktrees that already have uncommitted edits from an earlier Stage 3 run only audit changes **made during this job**, while still catching any mutation to pre-existing files or new commits:
+  - Executed right before spawning the headless CLI so Stage 4 narrow hotfixes on worktrees with pre-existing dirty/ignored files only audit changes **made during this job**, while catching any mutation to pre-existing files or new commits:
     1. `pre_head`: 40-hex SHA from `git -C <canonical_worktree> rev-parse --verify HEAD^{commit}`.
-    2. `pre_status`: parse `git -C <canonical_worktree> status --porcelain=v1 -z -uall` (`-uall` expands untracked directories into individual file paths; `-z` avoids C-quoting/escaping). For every pre-existing dirty/untracked relative path `p`, record `PreEntryFingerprint { index_stage_oid: Option<String>, disk_state: DiskFingerprint }` where `DiskFingerprint` is `Missing`, `Symlink(PathBuf)`, `RegularFile { len: u64, sha256: [u8; 32] }`, or `Other`.
+    2. `pre_status`: scan `git -C <canonical_worktree> status --porcelain=v1 -z -uall --ignored=matching` (expanding non-exempt ignored directories per above, and collecting both `orig_path` and `new_path` for `R`/`C` entries). For every pre-existing dirty, untracked, or non-exempt ignored relative path `p`, record `PreEntryFingerprint { index_stage_oid: Option<String>, disk_state: DiskFingerprint }` where `DiskFingerprint` is `Missing`, `Symlink(PathBuf)`, `RegularFile { len: u64, sha256: [u8; 32] }`, or `Other`.
 - **Post-Run Audit (`audit_post_run_changes(&canonical_worktree, &baseline, &allowed_paths) -> PostRunAuditOutcome`)**:
   - **Fail-Closed Git Integrity Check**:
     - If `canonical_worktree` is missing, `.git` was tampered with, or any `git` audit command exits non-zero, immediately return `PostRunAuditOutcome { passed: false, modified_files, violations: vec!["git worktree integrity check failed after coder exit".into()] }`.
-  - **History-Rewrite Lockout & Committed Touch Collection**:
+  - **History-Rewrite Lockout & Rename-Safe Committed Touch Collection**:
     - Read `post_head = git -C <canonical_worktree> rev-parse --verify HEAD^{commit}`.
     - If `post_head != baseline.pre_head`:
       - Verify `git -C <canonical_worktree> merge-base --is-ancestor <pre_head> <post_head>` exits `0`. If `pre_head` is NOT an ancestor of `post_head` (e.g. CLI ran `git reset --hard`, `git commit --amend`, or switched branches), **fail closed** (`passed = false`, recording history-rewrite violation).
-      - Collect all paths touched across `<pre_head>..<post_head>` via **both** `git diff --name-only -z <pre_head> <post_head>` **and** `git log --name-only --pretty=format: -z <pre_head>..<post_head>` (catching even modify-then-revert commits in intermediate history!).
-  - **Uncommitted & Untracked Touch Collection**:
-    - Parse current `git -C <canonical_worktree> status --porcelain=v1 -z -uall` (for rename/copy entries `R`/`C`, collect **both** `orig_path` and `new_path`!).
-    - Union current porcelain paths with `baseline.pre_status.keys()`. Include path `p` in `modified_files` if `p` was touched in `<pre_head>..<post_head>` OR its current `(index_stage_oid, disk_state)` differs from `baseline.pre_status.get(p)` (for paths absent from `baseline.pre_status`, any presence in current porcelain means newly touched).
+      - Collect all paths touched across `<pre_head>..<post_head>` with **rename detection disabled (`--no-renames`)** via **both**:
+        - `git -C <canonical_worktree> diff --no-renames --name-only -z <pre_head> <post_head>`, and
+        - `git -C <canonical_worktree> log --no-renames --name-only --pretty=format: -z <pre_head>..<post_head>`.
+        Disabling rename detection guarantees that a committed move such as `git mv docs/design/issue-13/design.md src/design.md` emits **both** the deleted forbidden source path (`docs/design/issue-13/design.md`) and the added destination path (`src/design.md`), preventing rename-into-allowed-dir bypasses as well as intermediate modify-then-revert commits.
+  - **Uncommitted, Untracked & Protected-Ignored Touch Collection**:
+    - Scan current `git -C <canonical_worktree> status --porcelain=v1 -z -uall --ignored=matching` (collecting both `orig_path` and `new_path` for `R`/`C`, exempting non-symlink `EXEMPT_IGNORED_BUILD_DIRS`, and expanding non-exempt ignored entries).
+    - Union current candidate paths with `baseline.pre_status.keys()`. Include path `p` in `modified_files` if `p` was touched in `<pre_head>..<post_head>` OR its current `(index_stage_oid, disk_state)` differs from `baseline.pre_status.get(p)` (for paths absent from `baseline.pre_status`, any presence in the current post-run scan means newly created/modified).
     - Sort and deduplicate `modified_files: Vec<String>`.
   - **Component-Wise Allowlist & Symlink Containment Audit**:
     - Normalize each `allowed` entry in `spec.allowed_paths` into a clean relative `PathBuf` of `Component::Normal` segments.
@@ -185,7 +196,7 @@
 
 ### `DD-6`: Workspace Dependencies & Crate Structure
 - Root `Cargo.toml`:
-  - Add `"crates/splitflow-coder"` to `[workspace.members]` (all required dependencies `async-trait`, `serde`, `serde_json`, `sha2`, `splitflow-core`, `tempfile`, `tokio`, `tracing`, `uuid` or atomic counter are already available in `[workspace.dependencies]`; zero new third-party crates needed!).
+  - Add `"crates/splitflow-coder"` to `[workspace.members]` (all required dependencies `async-trait`, `serde`, `serde_json`, `sha2`, `splitflow-core`, `tempfile`, `tokio`, `tracing` are already available in `[workspace.dependencies]`; zero new third-party crates needed!).
 - `crates/splitflow-coder/Cargo.toml`:
   - `[dependencies]`: `async-trait`, `serde`, `serde_json`, `sha2`, `splitflow-core`, `tokio` (`fs`, `io-util`, `macros`, `process`, `rt`, `sync`, `time`), `tracing`.
   - `[dev-dependencies]`: `tempfile`, `tokio` (`macros`, `rt-multi-thread`).

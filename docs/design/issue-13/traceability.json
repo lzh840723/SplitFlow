@@ -39,7 +39,7 @@
     },
     {
       "id": "REQ-4",
-      "title": "Un-bypassable Post-Run Git Diff Guard covering uncommitted, untracked (-uall), renamed, symlinked, and committed (<pre_head>..<post_head>) changes with pre-run fingerprint baselines and forced Failed override on out-of-bounds writes",
+      "title": "Un-bypassable Post-Run Git Diff Guard covering uncommitted, untracked (-uall), non-exempt ignored (.env/*.key), renamed (--no-renames), symlinked, and committed (<pre_head>..<post_head>) changes with pre-run SHA-256 baselines and forced Failed override",
       "design_decisions": [
         "DD-4"
       ],
