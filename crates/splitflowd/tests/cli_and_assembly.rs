@@ -474,18 +474,29 @@ exit 0
         .await
         .unwrap();
     assert_eq!(init_resp.status(), 200);
+    assert!(
+        init_resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .starts_with("application/json"),
+        "default stateless MCP mode should respond with application/json"
+    );
     let session_id = init_resp
         .headers()
         .get("mcp-session-id")
         .and_then(|v| v.to_str().ok())
-        .expect("mcp-session-id returned")
-        .to_owned();
+        .map(ToOwned::to_owned);
 
-    let initialized_resp = client
+    let mut initialized_req = client
         .post(format!("{base_url}/mcp"))
         .header("Authorization", format!("Bearer {bearer_jwt}"))
-        .header("Mcp-Session-Id", &session_id)
-        .header("Accept", "application/json, text/event-stream")
+        .header("Accept", "application/json, text/event-stream");
+    if let Some(ref sid) = session_id {
+        initialized_req = initialized_req.header("Mcp-Session-Id", sid);
+    }
+    let initialized_resp = initialized_req
         .json(&json!({
             "jsonrpc": "2.0",
             "method": "notifications/initialized"
@@ -496,11 +507,14 @@ exit 0
     assert!(initialized_resp.status().is_success());
 
     // workspace_prepare
-    let prep_resp = client
+    let mut prep_req = client
         .post(format!("{base_url}/mcp"))
         .header("Authorization", format!("Bearer {bearer_jwt}"))
-        .header("Mcp-Session-Id", &session_id)
-        .header("Accept", "application/json, text/event-stream")
+        .header("Accept", "application/json, text/event-stream");
+    if let Some(ref sid) = session_id {
+        prep_req = prep_req.header("Mcp-Session-Id", sid);
+    }
+    let prep_resp = prep_req
         .json(&json!({
             "jsonrpc": "2.0",
             "id": 2,
@@ -527,11 +541,14 @@ exit 0
     assert!(fixture.roots_dir.join("DemoRepo-wt-16").is_dir());
 
     // dispatch_coder_job
-    let dispatch_resp = client
+    let mut dispatch_req = client
         .post(format!("{base_url}/mcp"))
         .header("Authorization", format!("Bearer {bearer_jwt}"))
-        .header("Mcp-Session-Id", &session_id)
-        .header("Accept", "application/json, text/event-stream")
+        .header("Accept", "application/json, text/event-stream");
+    if let Some(ref sid) = session_id {
+        dispatch_req = dispatch_req.header("Mcp-Session-Id", sid);
+    }
+    let dispatch_resp = dispatch_req
         .json(&json!({
             "jsonrpc": "2.0",
             "id": 3,
@@ -569,11 +586,14 @@ exit 0
     // Poll until terminal Succeeded
     let deadline = Instant::now() + Duration::from_secs(10);
     let final_snap: Value = loop {
-        let poll_resp = client
+        let mut poll_req = client
             .post(format!("{base_url}/mcp"))
             .header("Authorization", format!("Bearer {bearer_jwt}"))
-            .header("Mcp-Session-Id", &session_id)
-            .header("Accept", "application/json, text/event-stream")
+            .header("Accept", "application/json, text/event-stream");
+        if let Some(ref sid) = session_id {
+            poll_req = poll_req.header("Mcp-Session-Id", sid);
+        }
+        let poll_resp = poll_req
             .json(&json!({
                 "jsonrpc": "2.0",
                 "id": 4,
@@ -659,7 +679,17 @@ async fn tc03_oauth_http_xss_cookie_and_invalid_grant_defense() {
         .await
         .unwrap();
     assert_eq!(get_resp.status(), 200);
-    assert!(get_resp.headers().contains_key("content-security-policy"));
+    let csp = get_resp
+        .headers()
+        .get("content-security-policy")
+        .and_then(|v| v.to_str().ok())
+        .expect("content-security-policy header present");
+    assert!(csp.contains("default-src 'none'"));
+    assert!(csp.contains("frame-ancestors 'none'"));
+    assert!(
+        !csp.contains("form-action"),
+        "CSP must not set form-action or browsers block multi-hop OAuth redirects: {csp}"
+    );
     let set_cookie = get_resp
         .headers()
         .get("set-cookie")

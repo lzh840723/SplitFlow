@@ -3,17 +3,20 @@ use std::sync::Arc;
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Query, State};
 use axum::http::header::{
-    CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, COOKIE, LOCATION, PRAGMA,
+    AUTHORIZATION, CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, COOKIE, LOCATION, PRAGMA,
     REFERRER_POLICY, SET_COOKIE, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
 };
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Form, Json, Router};
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine;
 use serde::Deserialize;
 use serde_json::json;
 use splitflow_auth::{AuthorizeRequest, SplitFlowAuthGuard, TokenRequest};
 use splitflow_core::SplitFlowError;
+use tracing::{info, warn};
 
 use crate::config::AuthProviderKind;
 use crate::state::GatewayState;
@@ -22,7 +25,7 @@ const OAUTH_BODY_LIMIT_BYTES: usize = 16 * 1024;
 const HTTPS_SESSION_COOKIE_NAME: &str = "__Host-splitflow_oauth_sid";
 const HTTP_SESSION_COOKIE_NAME: &str = "splitflow_oauth_sid";
 const CONSENT_CSP: &str =
-    "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'";
+    "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'";
 
 /// Shared state for unauthenticated health, discovery, and OAuth 2.1 routes (`DD-3`).
 #[derive(Clone)]
@@ -268,6 +271,7 @@ async fn oauth_callback_handler(
         .await
     {
         Ok(cb) => {
+            info!("oauth_callback_handler: GitHub allowlist verified, redirecting to MCP client");
             let Ok(location) = HeaderValue::from_str(&cb.redirect_url) else {
                 return error_html_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -286,14 +290,20 @@ async fn oauth_callback_handler(
             }
             resp
         }
-        Err(SplitFlowError::Unauthorized(_)) => error_html_response(
-            StatusCode::UNAUTHORIZED,
-            "GitHub OAuth callback verification failed.",
-        ),
-        Err(_) => error_html_response(
-            StatusCode::BAD_GATEWAY,
-            "Upstream GitHub OAuth verification failed.",
-        ),
+        Err(SplitFlowError::Unauthorized(reason)) => {
+            warn!(error = %reason, "oauth_callback_handler: unauthorized");
+            error_html_response(
+                StatusCode::UNAUTHORIZED,
+                "GitHub OAuth callback verification failed.",
+            )
+        }
+        Err(err) => {
+            warn!(error = %err, "oauth_callback_handler: upstream error");
+            error_html_response(
+                StatusCode::BAD_GATEWAY,
+                "Upstream GitHub OAuth verification failed.",
+            )
+        }
     }
 }
 
@@ -315,7 +325,8 @@ async fn oauth_token_handler(
     let token_req: TokenRequest = if content_type.starts_with("application/json") {
         match serde_json::from_slice(&body) {
             Ok(req) => req,
-            Err(_) => {
+            Err(err) => {
+                warn!(error = %err, "oauth_token_handler: malformed JSON token request");
                 return token_error_response(
                     StatusCode::BAD_REQUEST,
                     "invalid_request",
@@ -324,9 +335,19 @@ async fn oauth_token_handler(
             }
         }
     } else {
-        match parse_form_token_request(&body) {
+        let basic_client_id = extract_basic_auth_client_id(&headers);
+        let form_keys: Vec<String> = url::form_urlencoded::parse(&body)
+            .map(|(k, _)| k.into_owned())
+            .collect();
+        match parse_form_token_request(&body, basic_client_id) {
             Ok(req) => req,
-            Err(_) => {
+            Err(()) => {
+                warn!(
+                    content_type = %content_type,
+                    has_auth_header = headers.contains_key(AUTHORIZATION),
+                    form_keys = ?form_keys,
+                    "oauth_token_handler: malformed form token request"
+                );
                 return token_error_response(
                     StatusCode::BAD_REQUEST,
                     "invalid_request",
@@ -338,21 +359,45 @@ async fn oauth_token_handler(
 
     match guard.exchange_token(token_req) {
         Ok(resp_body) => {
+            info!("oauth_token_handler: issued MCP Bearer JWT");
             let mut resp = (StatusCode::OK, Json(resp_body)).into_response();
             let h = resp.headers_mut();
             h.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
             h.insert(PRAGMA, HeaderValue::from_static("no-cache"));
             resp
         }
-        Err(_) => token_error_response(
-            StatusCode::BAD_REQUEST,
-            "invalid_grant",
-            "token exchange rejected",
-        ),
+        Err(err) => {
+            warn!(error = %err, "oauth_token_handler: exchange_token rejected");
+            token_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_grant",
+                "token exchange rejected",
+            )
+        }
     }
 }
 
-fn parse_form_token_request(body: &[u8]) -> Result<TokenRequest, ()> {
+fn extract_basic_auth_client_id(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get(AUTHORIZATION)?.to_str().ok()?.trim();
+    let encoded = raw
+        .strip_prefix("Basic ")
+        .or_else(|| raw.strip_prefix("basic "))?
+        .trim();
+    let decoded = BASE64_STANDARD.decode(encoded).ok()?;
+    let decoded_str = String::from_utf8(decoded).ok()?;
+    let (client_id, _) = decoded_str.split_once(':')?;
+    let trimmed = client_id.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+fn parse_form_token_request(
+    body: &[u8],
+    basic_client_id: Option<String>,
+) -> Result<TokenRequest, ()> {
     let mut grant_type = None;
     let mut code = None;
     let mut client_id = None;
@@ -373,7 +418,7 @@ fn parse_form_token_request(body: &[u8]) -> Result<TokenRequest, ()> {
     Ok(TokenRequest {
         grant_type: grant_type.ok_or(())?,
         code: code.ok_or(())?,
-        client_id: client_id.ok_or(())?,
+        client_id: client_id.or(basic_client_id).ok_or(())?,
         redirect_uri: redirect_uri.ok_or(())?,
         code_verifier: code_verifier.ok_or(())?,
     })

@@ -118,6 +118,7 @@ pub struct DaemonConfig {
     pub bind_ip: IpAddr,
     pub port: u16,
     pub mcp_path: String,
+    pub mcp_stateful_sessions: bool,
     pub state_dir: PathBuf,
 
     // Section 2: Ingress Mode
@@ -197,6 +198,12 @@ impl DaemonConfig {
 
         let mcp_path = get_nonempty(&get, "SPLITFLOW_MCP_PATH").unwrap_or_else(|| "/mcp".into());
         validate_mcp_path(&mcp_path)?;
+
+        let mcp_stateful_sessions = parse_bool(
+            get_nonempty(&get, "SPLITFLOW_MCP_STATEFUL_SESSIONS").as_deref(),
+            "SPLITFLOW_MCP_STATEFUL_SESSIONS",
+            false,
+        )?;
 
         let state_dir_raw =
             get_nonempty(&get, "SPLITFLOW_STATE_DIR").unwrap_or_else(|| "~/.splitflow/jobs".into());
@@ -387,6 +394,7 @@ impl DaemonConfig {
             bind_ip,
             port,
             mcp_path,
+            mcp_stateful_sessions,
             state_dir,
             ingress_mode,
             public_base_url,

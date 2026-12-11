@@ -515,9 +515,8 @@ impl TestServer {
         let session_id = resp
             .headers()
             .get("mcp-session-id")
-            .expect("initialize must return Mcp-Session-Id header")
-            .to_str()
-            .unwrap()
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
             .to_owned();
         let init_json = parse_mcp_response_body(resp).await;
 
@@ -525,17 +524,16 @@ impl TestServer {
             "jsonrpc": "2.0",
             "method": "notifications/initialized"
         });
-        let notif_resp = self
+        let mut notif_req = self
             .client
             .post(self.mcp_url())
             .header(AUTHORIZATION, format!("Bearer {token}"))
-            .header("mcp-session-id", &session_id)
             .header(CONTENT_TYPE, "application/json")
-            .header(ACCEPT, "application/json, text/event-stream")
-            .json(&notif_body)
-            .send()
-            .await
-            .unwrap();
+            .header(ACCEPT, "application/json, text/event-stream");
+        if !session_id.is_empty() {
+            notif_req = notif_req.header("mcp-session-id", &session_id);
+        }
+        let notif_resp = notif_req.json(&notif_body).send().await.unwrap();
         assert!(
             notif_resp.status().is_success(),
             "notifications/initialized returned {}",
@@ -545,17 +543,16 @@ impl TestServer {
     }
 
     async fn mcp_rpc(&self, token: &str, session_id: &str, body: Value) -> (u16, Value) {
-        let resp = self
+        let mut req = self
             .client
             .post(self.mcp_url())
             .header(AUTHORIZATION, format!("Bearer {token}"))
-            .header("mcp-session-id", session_id)
             .header(CONTENT_TYPE, "application/json")
-            .header(ACCEPT, "application/json, text/event-stream")
-            .json(&body)
-            .send()
-            .await
-            .unwrap();
+            .header(ACCEPT, "application/json, text/event-stream");
+        if !session_id.is_empty() {
+            req = req.header("mcp-session-id", session_id);
+        }
+        let resp = req.json(&body).send().await.unwrap();
         let status = resp.status().as_u16();
         let parsed = parse_mcp_response_body(resp).await;
         (status, parsed)
@@ -817,7 +814,8 @@ async fn tc_04_unauthenticated_and_invalid_bearer_rejected_with_401() {
 // ---------------------------------------------------------------------------
 #[tokio::test]
 async fn tc_05_origin_rebinding_and_session_hijack_rejected_with_403() {
-    let env = full_env_map();
+    let mut env = full_env_map();
+    env.insert("SPLITFLOW_MCP_STATEFUL_SESSIONS".into(), "true".into());
     let cfg = DaemonConfig::from_lookup(|k| env.get(k).cloned()).unwrap();
     let server = TestServer::spawn(cfg, Arc::new(MockAuthGuard::default_users())).await;
 
@@ -852,6 +850,10 @@ async fn tc_05_origin_rebinding_and_session_hijack_rejected_with_403() {
 
     // (b) Session initialized by lzh840723 cannot be reused by alice
     let (session_id, _init) = server.mcp_initialize("tok-lzh").await;
+    assert!(
+        !session_id.is_empty(),
+        "stateful mode initialize must return Mcp-Session-Id header"
+    );
     let hijack_resp = server
         .client
         .post(server.mcp_url())
@@ -1596,9 +1598,8 @@ async fn tc_11_custom_mcp_path_canonicalizes_rfc9728_resource_and_challenge() {
     );
 
     // 4. Authenticated POST /v1/mcp initialize succeeds.
-    let (session_id, init_json) = server.mcp_initialize("tok-lzh").await;
-    assert!(!session_id.is_empty());
-    assert!(init_json["result"]["serverInfo"]["name"].is_string());
+    let (_session_id, init_json) = server.mcp_initialize("tok-lzh").await;
+    assert_eq!(init_json["result"]["serverInfo"]["name"], "splitflowd");
 
     server.shutdown().await.unwrap();
 }

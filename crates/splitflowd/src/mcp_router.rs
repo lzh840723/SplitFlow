@@ -1,9 +1,10 @@
 use std::future::{Future, IntoFuture};
 use std::sync::Arc;
 
-use axum::extract::State;
+use axum::extract::{Request, State};
+use axum::http::header::{CONTENT_TYPE, ORIGIN};
 use axum::http::StatusCode;
-use axum::middleware;
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
@@ -14,7 +15,7 @@ use splitflow_auth::SplitFlowAuthGuard;
 use splitflow_core::{SplitFlowError, SplitFlowResult};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
-use tracing::warn;
+use tracing::{info, warn};
 use url::Url;
 
 use crate::auth_middleware::mcp_security_middleware;
@@ -74,6 +75,35 @@ fn build_allowed_hosts(config: &DaemonConfig) -> Vec<String> {
     hosts
 }
 
+async fn http_access_log_middleware(request: Request, next: Next) -> Response {
+    let method = request.method().clone();
+    let path = request.uri().path().to_owned();
+    let origin = request
+        .headers()
+        .get(ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(ToOwned::to_owned);
+    let has_session_in = request.headers().contains_key("mcp-session-id");
+    let response = next.run(request).await;
+    let has_session_out = response.headers().contains_key("mcp-session-id");
+    let resp_ct = response
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(ToOwned::to_owned);
+    info!(
+        method = %method,
+        path = %path,
+        status = response.status().as_u16(),
+        origin = ?origin,
+        has_session_in,
+        has_session_out,
+        resp_ct = ?resp_ct,
+        "http request"
+    );
+    response
+}
+
 /// Assemble the Axum router mounting:
 /// - `GET /healthz` (unauthenticated)
 /// - `GET /.well-known/oauth-protected-resource` (unauthenticated)
@@ -91,6 +121,8 @@ pub fn build_router_with_oauth(
 
     let mut http_config = StreamableHttpServerConfig::default();
     http_config.cancellation_token = cancellation_token;
+    http_config.legacy_session_mode = state.config.mcp_stateful_sessions;
+    http_config.json_response = !state.config.mcp_stateful_sessions;
     http_config.allowed_hosts = build_allowed_hosts(&state.config);
     http_config.allowed_origins.clear();
 
@@ -122,6 +154,7 @@ pub fn build_router_with_oauth(
         .with_state(state)
         .merge(oauth_and_health)
         .merge(protected_mcp_router)
+        .layer(middleware::from_fn(http_access_log_middleware))
 }
 
 /// Backward-compatible Axum router constructor without OAuth HTTP endpoints (`DD-3`).

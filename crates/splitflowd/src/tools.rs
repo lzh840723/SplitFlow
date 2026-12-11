@@ -559,6 +559,7 @@ impl SplitFlowMcpHandler {
 
 impl ServerHandler for SplitFlowMcpHandler {
     fn get_info(&self) -> ServerConfig {
+        tracing::info!("mcp get_info called");
         let mut info = ServerConfig::default();
         info.server_info = Implementation::new("splitflowd", env!("CARGO_PKG_VERSION"));
         info.capabilities = ServerCapabilities::builder().enable_tools().build();
@@ -570,6 +571,7 @@ impl ServerHandler for SplitFlowMcpHandler {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
+        tracing::info!(tool_count = self.tools.len(), "mcp list_tools called");
         Ok(ListToolsResult {
             tools: (*self.tools).clone(),
             ..Default::default()

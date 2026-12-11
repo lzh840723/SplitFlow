@@ -37,6 +37,8 @@ See [com.splitflow.daemon.plist.example](./launchd/com.splitflow.daemon.plist.ex
 
 ### Option A — Tailscale Funnel (Zero Domain)
 
+> **Note (macOS Tailscale version)**: Ensure Tailscale is **v1.102.2 or newer** (e.g. `tailscale version`). Tailscale `v1.102.1` has an upstream bug (`peerapi: ingress: denied; no ingress cap`) that breaks Funnel TLS handshakes from the public internet.
+
 ```bash
 ./deploy/tunnels/tailscale-funnel.sh
 ./deploy/tunnels/tailscale-funnel.sh --status
@@ -52,6 +54,15 @@ cloudflared tunnel run splitflow
 
 ## 4. Register in Mobile/Web Gemini Custom MCP
 
-1. Run `splitflowd doctor --env-file ~/.splitflow/.env` (online) to verify `https://<your-host>/.well-known/oauth-protected-resource` returns `200 OK`.
-2. In your MCP client, register `https://<your-host>/mcp` with OAuth 2.1 (PKCE S256).
-3. Approve the consent screen and sign in with your allowlisted GitHub account.
+1. Create a GitHub OAuth App at `https://github.com/settings/applications/new` with:
+   - **Homepage URL**: `https://<your-host>`
+   - **Authorization callback URL**: `https://<your-host>/oauth/callback`
+   Copy the generated **Client ID** and **Client Secret** into `~/.splitflow/.env` (`GITHUB_OAUTH_CLIENT_ID` / `GITHUB_OAUTH_CLIENT_SECRET`).
+2. In Gemini (`https://gemini.google.com`) → **Connected Apps / Custom MCP**:
+   - **MCP Server URL**: `https://<your-host>/mcp` (must include the `/mcp` suffix).
+   - Expand **Other settings**:
+     - **OAuth Client ID**: any non-empty identifier (e.g. `gemini-mobile`).
+     - **OAuth Client Secret**: any non-empty placeholder (e.g. `gemini-secret`).
+     - Click **Copy Redirect URI** and add that exact URI to `SPLITFLOW_ALLOWED_REDIRECT_URIS` in `~/.splitflow/.env`, then restart `splitflowd` (`launchctl kickstart -k "gui/$(id -u)/com.splitflow.daemon"`).
+3. Run `splitflowd doctor --env-file ~/.splitflow/.env` (online) to verify `https://<your-host>/.well-known/oauth-protected-resource` returns `200 OK`.
+4. Click **Next / Connect**, approve the SplitFlow consent screen, and sign in with your allowlisted GitHub account.
