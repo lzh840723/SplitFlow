@@ -1,0 +1,31 @@
+{
+  "issue": 34,
+  "title": "feat(splitflowd): single-MCP built-in slim GitHub toolset, MCP instructions & poll_job long-polling",
+  "baseline_commit": "0253f0ececcba9e43d37702810f1531c67912057",
+  "requirements": [
+    {
+      "id": "REQ-34-1",
+      "summary": "MCP InitializeResult.instructions workflow & guardrail summary injection",
+      "designs": ["DD-34-1"],
+      "tests": ["TC-34-01"]
+    },
+    {
+      "id": "REQ-34-2",
+      "summary": "poll_job server-side short long-polling via wait_seconds (0..=30)",
+      "designs": ["DD-34-2"],
+      "tests": ["TC-34-02", "TC-34-03"]
+    },
+    {
+      "id": "REQ-34-3",
+      "summary": "Opt-in built-in slim 9-tool GitHub control plane (gh CLI + owner allowlist + input sanitization)",
+      "designs": ["DD-34-3", "DD-34-4"],
+      "tests": ["TC-34-04", "TC-34-05", "TC-34-06", "TC-34-07"]
+    },
+    {
+      "id": "REQ-34-4",
+      "summary": "splitflowd doctor gh CLI verification, SKILL.md single-MCP routing & deployment docs",
+      "designs": ["DD-34-5"],
+      "tests": ["TC-34-08"]
+    }
+  ]
+}
