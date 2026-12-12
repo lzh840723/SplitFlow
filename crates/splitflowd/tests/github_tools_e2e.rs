@@ -273,7 +273,7 @@ EOF
         exit 0
         ;;
       GET:repos/lzh840723/SplitFlow/pulls/35)
-        printf '{"number":35,"title":"docs: issue 34 dplan","state":"open","merged":false,"mergeable":true,"mergeable_state":"clean","head":{"ref":"docs/34-dplan","sha":"commit-sha-34"},"base":{"ref":"main"},"additions":42,"deletions":2,"changed_files":2,"html_url":"https://github.com/lzh840723/SplitFlow/pull/35","body":"Refs #34"}\n'
+        printf '{"number":35,"title":"docs: issue 34 dplan","state":"open","merged":false,"mergeable":true,"mergeable_state":"clean","head":{"ref":"docs/34-dplan","sha":"commit-sha-34","repo":{"full_name":"lzh840723/SplitFlow"}},"base":{"ref":"main"},"additions":42,"deletions":2,"changed_files":2,"html_url":"https://github.com/lzh840723/SplitFlow/pull/35","body":"Refs #34"}\n'
         exit 0
         ;;
       GET:repos/lzh840723/SplitFlow/pulls/35/reviews)
@@ -286,6 +286,30 @@ EOF
         ;;
       PUT:repos/lzh840723/SplitFlow/pulls/35/merge)
         printf '{"merged":true,"sha":"merge-commit-sha-35","message":"Pull Request successfully merged"}\n'
+        exit 0
+        ;;
+      GET:repos/lzh840723/SplitFlow/pulls/36)
+        printf '{"number":36,"title":"feat: fork PR with paginated reviews","state":"open","merged":false,"mergeable":true,"mergeable_state":"clean","head":{"ref":"docs/34-dplan","sha":"fork-sha","repo":{"full_name":"someone-else/SplitFlow"}},"base":{"ref":"main"},"additions":10,"deletions":1,"changed_files":1,"html_url":"https://github.com/lzh840723/SplitFlow/pull/36","body":"Fork PR"}\n'
+        exit 0
+        ;;
+      GET:repos/lzh840723/SplitFlow/pulls/36/reviews)
+        printf '[[{"id":711,"user":{"login":"reviewer-p1"},"state":"COMMENTED","body":"Page 1 review","submitted_at":"2026-12-12T01:00:00Z"}],[{"id":712,"user":{"login":"reviewer-p2"},"state":"APPROVED","body":"Page 2 approval","submitted_at":"2026-12-12T02:00:00Z"}]]\n'
+        exit 0
+        ;;
+      GET:repos/lzh840723/SplitFlow/pulls/36/comments)
+        printf '[[{"id":811,"user":{"login":"reviewer-p1"},"path":"crates/splitflowd/src/github_tools.rs","line":10,"body":"Page 1 comment","created_at":"2026-12-12T01:00:00Z"}],[{"id":812,"user":{"login":"reviewer-p2"},"path":"crates/splitflowd/src/github_tools.rs","line":20,"body":"Page 2 comment","created_at":"2026-12-12T02:00:00Z"}]]\n'
+        exit 0
+        ;;
+      PUT:repos/lzh840723/SplitFlow/pulls/36/merge)
+        printf '{"merged":true,"sha":"merge-commit-sha-36","message":"Fork Pull Request successfully merged"}\n'
+        exit 0
+        ;;
+      GET:repos/lzh840723/SplitFlow/pulls/37)
+        printf '{"number":37,"title":"feat: deleted fork PR","state":"open","merged":false,"mergeable":true,"mergeable_state":"clean","head":{"ref":"docs/34-dplan","sha":"deleted-fork-sha","repo":null},"base":{"ref":"main"},"additions":5,"deletions":0,"changed_files":1,"html_url":"https://github.com/lzh840723/SplitFlow/pull/37","body":"Deleted fork PR"}\n'
+        exit 0
+        ;;
+      PUT:repos/lzh840723/SplitFlow/pulls/37/merge)
+        printf '{"merged":true,"sha":"merge-commit-sha-37","message":"Deleted fork Pull Request successfully merged"}\n'
         exit 0
         ;;
       DELETE:repos/lzh840723/SplitFlow/git/refs/heads/docs/34-dplan)
@@ -973,6 +997,144 @@ async fn tc_34_07_all_9_gh_tools_end_to_end() {
             .iter()
             .any(|l| l.contains("git/refs/heads/docs/34-dplan") && l.contains("--method DELETE")),
         "expected DELETE git/refs/heads/docs/34-dplan in log: {merge_logs:?}"
+    );
+
+    server.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Regression: Fork PR Merge Must Not Delete Same-Named Base Repo Branch (P1)
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn tc_34_08_fork_pr_merge_skips_base_repo_branch_deletion() {
+    let harness = FakeGhHarness::new();
+    let server = GhTestServer::spawn(&harness.gh_bin).await;
+    let session_id = server.mcp_initialize().await;
+
+    // Fork PR (#36) has head.ref="docs/34-dplan" but head.repo.full_name="someone-else/SplitFlow"
+    let log_before_fork_merge = harness.read_log_lines().len();
+    let fork_merge_res = unwrap_tool_ok_json(
+        &server
+            .call_tool(
+                &session_id,
+                201,
+                "gh_pr_merge",
+                json!({
+                    "repo": "SplitFlow",
+                    "pull_number": 36,
+                    "merge_method": "squash",
+                    "delete_branch": true
+                }),
+            )
+            .await,
+        "gh_pr_merge(fork)",
+    );
+    assert_eq!(fork_merge_res["merged"], json!(true));
+    assert_eq!(fork_merge_res["pull_number"], json!(36));
+    assert_eq!(fork_merge_res["sha"], json!("merge-commit-sha-36"));
+
+    let fork_logs = &harness.read_log_lines()[log_before_fork_merge..];
+    assert!(
+        fork_logs
+            .iter()
+            .any(|l| l.contains("pulls/36/merge") && l.contains("--method PUT")),
+        "expected PUT pulls/36/merge in log: {fork_logs:?}"
+    );
+    assert!(
+        !fork_logs
+            .iter()
+            .any(|l| l.contains("git/refs/heads/") && l.contains("--method DELETE")),
+        "fork PR merge must issue ZERO DELETE git/refs/heads calls, got: {fork_logs:?}"
+    );
+
+    // Deleted-fork PR (#37) has head.repo=null -> must also skip DELETE
+    let log_before_null_repo_merge = harness.read_log_lines().len();
+    let null_repo_merge_res = unwrap_tool_ok_json(
+        &server
+            .call_tool(
+                &session_id,
+                202,
+                "gh_pr_merge",
+                json!({
+                    "repo": "SplitFlow",
+                    "pull_number": 37,
+                    "merge_method": "squash",
+                    "delete_branch": true
+                }),
+            )
+            .await,
+        "gh_pr_merge(null-head-repo)",
+    );
+    assert_eq!(null_repo_merge_res["merged"], json!(true));
+    assert_eq!(null_repo_merge_res["pull_number"], json!(37));
+
+    let null_repo_logs = &harness.read_log_lines()[log_before_null_repo_merge..];
+    assert!(
+        !null_repo_logs
+            .iter()
+            .any(|l| l.contains("git/refs/heads/") && l.contains("--method DELETE")),
+        "PR merge with null head.repo must issue ZERO DELETE git/refs/heads calls, got: {null_repo_logs:?}"
+    );
+
+    server.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Regression: gh_pr_read Paginates & Flattens Multi-Page Reviews/Comments (P2)
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn tc_34_09_pr_read_flattens_paginated_slurped_reviews_and_comments() {
+    let harness = FakeGhHarness::new();
+    let server = GhTestServer::spawn(&harness.gh_bin).await;
+    let session_id = server.mcp_initialize().await;
+
+    let pr_read_res = unwrap_tool_ok_json(
+        &server
+            .call_tool(
+                &session_id,
+                301,
+                "gh_pr_read",
+                json!({
+                    "repo": "SplitFlow",
+                    "pull_number": 36,
+                    "include_diff": false,
+                    "include_reviews": true
+                }),
+            )
+            .await,
+        "gh_pr_read(paginated)",
+    );
+
+    let reviews = pr_read_res["reviews"].as_array().unwrap();
+    assert_eq!(reviews.len(), 2, "expected both pages of reviews: {reviews:?}");
+    assert_eq!(reviews[0]["id"], json!(711));
+    assert_eq!(reviews[0]["user"], json!("reviewer-p1"));
+    assert_eq!(reviews[1]["id"], json!(712));
+    assert_eq!(reviews[1]["state"], json!("APPROVED"));
+
+    let comments = pr_read_res["review_comments"].as_array().unwrap();
+    assert_eq!(comments.len(), 2, "expected both pages of review comments: {comments:?}");
+    assert_eq!(comments[0]["id"], json!(811));
+    assert_eq!(comments[0]["body"], json!("Page 1 comment"));
+    assert_eq!(comments[1]["id"], json!(812));
+    assert_eq!(comments[1]["body"], json!("Page 2 comment"));
+
+    let logs = harness.read_log_lines();
+    assert!(
+        logs.iter().any(|l| {
+            l.contains("pulls/36/reviews")
+                && l.contains("--paginate")
+                && l.contains("--slurp")
+        }),
+        "expected --paginate --slurp for pulls/36/reviews, got: {logs:?}"
+    );
+    assert!(
+        logs.iter().any(|l| {
+            l.contains("pulls/36/comments")
+                && l.contains("--paginate")
+                && l.contains("--slurp")
+        }),
+        "expected --paginate --slurp for pulls/36/comments, got: {logs:?}"
     );
 
     server.shutdown().await;

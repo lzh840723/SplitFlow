@@ -888,15 +888,14 @@ impl GhCliControlPlane {
                 format!("repos/{owner}/{repo}/pulls/{}/reviews", args.pull_number),
                 "--method".to_owned(),
                 "GET".to_owned(),
+                "--paginate".to_owned(),
+                "--slurp".to_owned(),
             ];
             let reviews_raw = self
                 .run_gh_json(&reviews_args, None)
                 .await
                 .map_err(GitHubToolError::Domain)?;
-            let reviews: Vec<Value> = reviews_raw
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
+            let reviews: Vec<Value> = flatten_paginated_json_array(reviews_raw)
                 .into_iter()
                 .map(|r| {
                     json!({
@@ -914,15 +913,14 @@ impl GhCliControlPlane {
                 format!("repos/{owner}/{repo}/pulls/{}/comments", args.pull_number),
                 "--method".to_owned(),
                 "GET".to_owned(),
+                "--paginate".to_owned(),
+                "--slurp".to_owned(),
             ];
             let comments_raw = self
                 .run_gh_json(&comments_args, None)
                 .await
                 .map_err(GitHubToolError::Domain)?;
-            let review_comments: Vec<Value> = comments_raw
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
+            let review_comments: Vec<Value> = flatten_paginated_json_array(comments_raw)
                 .into_iter()
                 .map(|c| {
                     json!({
@@ -1026,24 +1024,36 @@ impl GhCliControlPlane {
                 "GET".to_owned(),
             ];
             if let Ok(pr_info) = self.run_gh_json(&pr_args, None).await {
-                if let Some(head_ref) = pr_info
+                let expected_full_name = format!("{owner}/{repo}");
+                let is_same_repo = pr_info
                     .get("head")
-                    .and_then(|h| h.get("ref"))
+                    .and_then(|h| h.get("repo"))
+                    .and_then(|r| r.get("full_name"))
                     .and_then(Value::as_str)
-                {
-                    if head_ref != "main" && head_ref != "master" {
-                        if let Ok(valid_ref) = validate_git_ref_or_branch(head_ref, "head_ref") {
-                            let del_args = vec![
-                                "api".to_owned(),
-                                format!(
-                                    "repos/{owner}/{repo}/git/refs/heads/{}",
-                                    encode_path_segments(&valid_ref)
-                                ),
-                                "--method".to_owned(),
-                                "DELETE".to_owned(),
-                            ];
-                            // Best-effort cleanup: ignore 404/422 if already auto-deleted by GitHub.
-                            let _ = self.run_gh_raw(&del_args, None).await;
+                    .map(|name| name.eq_ignore_ascii_case(&expected_full_name))
+                    .unwrap_or(false);
+
+                if is_same_repo {
+                    if let Some(head_ref) = pr_info
+                        .get("head")
+                        .and_then(|h| h.get("ref"))
+                        .and_then(Value::as_str)
+                    {
+                        if head_ref != "main" && head_ref != "master" {
+                            if let Ok(valid_ref) = validate_git_ref_or_branch(head_ref, "head_ref")
+                            {
+                                let del_args = vec![
+                                    "api".to_owned(),
+                                    format!(
+                                        "repos/{owner}/{repo}/git/refs/heads/{}",
+                                        encode_path_segments(&valid_ref)
+                                    ),
+                                    "--method".to_owned(),
+                                    "DELETE".to_owned(),
+                                ];
+                                // Best-effort cleanup: ignore 404/422 if already auto-deleted by GitHub.
+                                let _ = self.run_gh_raw(&del_args, None).await;
+                            }
                         }
                     }
                 }
@@ -1098,6 +1108,25 @@ fn summarize_gh_error(out: &GhCommandOutput) -> String {
 fn is_not_found_output(out: &GhCommandOutput) -> bool {
     let combined = format!("{}\n{}", out.stderr, out.stdout);
     combined.contains("404") || combined.contains("Not Found")
+}
+
+/// Flatten `gh api --paginate --slurp` output (`[[page1...], [page2...]]`) into a single
+/// `Vec<Value>`, while also accepting an already-flat JSON array of items directly.
+fn flatten_paginated_json_array(val: Value) -> Vec<Value> {
+    let Value::Array(items) = val else {
+        return Vec::new();
+    };
+    if items.iter().all(Value::is_array) {
+        let mut flattened = Vec::new();
+        for page in items {
+            if let Value::Array(page_items) = page {
+                flattened.extend(page_items);
+            }
+        }
+        flattened
+    } else {
+        items
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1620,4 +1649,31 @@ pub fn build_github_tool_definitions() -> Vec<Tool> {
             })),
         ),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flatten_paginated_json_array_flattens_slurped_pages_and_preserves_flat_arrays() {
+        let slurped = json!([
+            [{"id": 1}, {"id": 2}],
+            [{"id": 3}]
+        ]);
+        let flat = flatten_paginated_json_array(slurped);
+        assert_eq!(flat, vec![json!({"id": 1}), json!({"id": 2}), json!({"id": 3})]);
+
+        let single_empty_page = json!([[]]);
+        assert!(flatten_paginated_json_array(single_empty_page).is_empty());
+
+        let already_flat = json!([{"id": 10}, {"id": 11}]);
+        assert_eq!(
+            flatten_paginated_json_array(already_flat),
+            vec![json!({"id": 10}), json!({"id": 11})]
+        );
+
+        assert!(flatten_paginated_json_array(json!([])).is_empty());
+        assert!(flatten_paginated_json_array(json!({"unexpected": true})).is_empty());
+    }
 }
