@@ -1,0 +1,979 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
+use reqwest::{Client, Response};
+use serde_json::{json, Value};
+use splitflow_core::{
+    AuthGuardAdapter, GuiPlaybookSpec, IntegrationProbeSpec, JobSnapshot, JobStatus, JobSupervisor,
+    LocalVerifierAdapter, NotificationHookAdapter, SplitFlowError, SplitFlowResult,
+    WorkspaceInspection, WorkspaceManagerAdapter, WorktreeContext,
+};
+use splitflowd::{
+    serve_gateway_with_shutdown, DaemonConfig, GatewayAdapters, GhCliControlPlane,
+    GitHubControlPlaneAdapter,
+};
+use tempfile::TempDir;
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+
+// ---------------------------------------------------------------------------
+// Minimal Stub Adapters for Focused GitHub Control-Plane E2E Tests
+// ---------------------------------------------------------------------------
+
+struct StubAuthGuard;
+
+#[async_trait]
+impl AuthGuardAdapter for StubAuthGuard {
+    async fn verify_bearer_token(&self, token: &str) -> SplitFlowResult<String> {
+        if token == "tok-lzh" {
+            Ok("lzh840723".into())
+        } else {
+            Err(SplitFlowError::Unauthorized("invalid token".into()))
+        }
+    }
+
+    fn oauth_protected_resource_metadata(&self, public_base_url: &str) -> Value {
+        let base = public_base_url.trim_end_matches('/');
+        json!({
+            "resource": format!("{base}/mcp"),
+            "authorization_servers": [base],
+            "bearer_methods_supported": ["header"],
+            "scopes_supported": ["mcp:tools"]
+        })
+    }
+}
+
+struct StubWorkspace;
+
+#[async_trait]
+impl WorkspaceManagerAdapter for StubWorkspace {
+    async fn prepare(
+        &self,
+        repo_name: &str,
+        issue_number: u64,
+        branch_name: &str,
+        _install_deps: bool,
+    ) -> SplitFlowResult<WorktreeContext> {
+        Ok(WorktreeContext {
+            repo_name: repo_name.to_owned(),
+            issue_number,
+            branch_name: branch_name.to_owned(),
+            worktree_path: PathBuf::from(format!("/tmp/{repo_name}-wt-{issue_number}")),
+            base_commit: "0000000".into(),
+            head_commit: "0000000".into(),
+        })
+    }
+
+    async fn inspect(
+        &self,
+        repo_name: &str,
+        issue_number: Option<u64>,
+        _log_relpath: Option<&str>,
+        _tail_lines: usize,
+    ) -> SplitFlowResult<WorkspaceInspection> {
+        Ok(WorkspaceInspection {
+            repo_name: repo_name.to_owned(),
+            issue_number,
+            active_worktrees: vec![],
+            head_commit: None,
+            diff_stat: None,
+            log_tail: vec![],
+        })
+    }
+
+    async fn cleanup(
+        &self,
+        repo_name: &str,
+        issue_number: u64,
+        sync_main: bool,
+    ) -> SplitFlowResult<Value> {
+        Ok(json!({ "repo": repo_name, "issue_number": issue_number, "sync_main": sync_main }))
+    }
+}
+
+struct StubVerifier;
+
+#[async_trait]
+impl LocalVerifierAdapter for StubVerifier {
+    fn verifier_name(&self) -> &'static str {
+        "stub"
+    }
+
+    async fn dispatch_probe(&self, _spec: IntegrationProbeSpec) -> SplitFlowResult<String> {
+        Ok("probe-1".into())
+    }
+
+    async fn dispatch_gui_playbook(&self, _spec: GuiPlaybookSpec) -> SplitFlowResult<String> {
+        Ok("gui-1".into())
+    }
+}
+
+struct StubSupervisor;
+
+#[async_trait]
+impl JobSupervisor for StubSupervisor {
+    async fn poll(&self, job_id: &str, _tail_lines: usize) -> SplitFlowResult<JobSnapshot> {
+        Err(SplitFlowError::JobNotFound(job_id.to_owned()))
+    }
+
+    async fn stop(&self, job_id: &str, _reason: &str) -> SplitFlowResult<JobSnapshot> {
+        Ok(JobSnapshot {
+            job_id: job_id.to_owned(),
+            channel: "stub".into(),
+            engine: "stub".into(),
+            status: JobStatus::Stopped,
+            started_at: "2026-12-12T00:00:00Z".into(),
+            finished_at: None,
+            exit_code: None,
+            modified_files: vec![],
+            screenshot_paths: vec![],
+            uncaught_exceptions: vec![],
+            console_errors: vec![],
+            log_tail: vec![],
+            metadata: BTreeMap::new(),
+        })
+    }
+}
+
+struct StubNotify;
+
+#[async_trait]
+impl NotificationHookAdapter for StubNotify {
+    async fn notify_job_completed(&self, _snapshot: &JobSnapshot) -> SplitFlowResult<()> {
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic Local Fake `gh` Executable Harness
+// ---------------------------------------------------------------------------
+
+struct FakeGhHarness {
+    _tmp: TempDir,
+    gh_bin: PathBuf,
+    log_path: PathBuf,
+}
+
+impl FakeGhHarness {
+    fn new() -> Self {
+        let tmp = TempDir::new().expect("create tempdir");
+        let base = fs::canonicalize(tmp.path()).expect("canonicalize tempdir");
+        let gh_bin = base.join("fake-gh");
+        let log_path = base.join("gh-invocations.log");
+
+        // Deterministic POSIX sh fake `gh` CLI recording every invocation and
+        // returning canned GitHub REST / CLI JSON responses.
+        let script = r#"#!/bin/sh
+set -eu
+LOG="__LOG__"
+
+STDIN_DATA=""
+HAS_INPUT=0
+for arg in "$@"; do
+  if [ "$arg" = "-" ]; then
+    HAS_INPUT=1
+  fi
+done
+if [ "$HAS_INPUT" = "1" ]; then
+  STDIN_DATA="$(cat)"
+fi
+
+printf '%s\t%s\n' "$*" "$STDIN_DATA" >> "$LOG"
+
+case "$1" in
+  issue)
+    case "$2" in
+      list)
+        cat <<'EOF'
+[{"number":34,"title":"Single-MCP built-in GitHub tools","state":"OPEN","labels":[{"name":"enhancement"}],"updatedAt":"2026-12-12T00:00:00Z","url":"https://github.com/lzh840723/SplitFlow/issues/34"}]
+EOF
+        exit 0
+        ;;
+      view)
+        cat <<'EOF'
+{"number":34,"title":"Single-MCP built-in GitHub tools","state":"OPEN","stateReason":null,"body":"Issue body","labels":[],"url":"https://github.com/lzh840723/SplitFlow/issues/34","createdAt":"2026-12-12T00:00:00Z","updatedAt":"2026-12-12T00:00:00Z","comments":[{"body":"first comment"}]}
+EOF
+        exit 0
+        ;;
+    esac
+    ;;
+  pr)
+    if [ "$2" = "diff" ]; then
+      printf 'diff --git a/README.md b/README.md\n+hello splitflow diff\n'
+      exit 0
+    fi
+    ;;
+  api)
+    ENDPOINT="$2"
+    METHOD="GET"
+    shift 2
+    while [ "$#" -gt 0 ]; do
+      if [ "$1" = "--method" ]; then
+        METHOD="$2"
+        shift 2
+      else
+        shift 1
+      fi
+    done
+
+    case "$METHOD:$ENDPOINT" in
+      POST:repos/lzh840723/SplitFlow/issues)
+        printf '{"number":99,"html_url":"https://github.com/lzh840723/SplitFlow/issues/99","state":"open","title":"Created Issue"}\n'
+        exit 0
+        ;;
+      PATCH:repos/lzh840723/SplitFlow/issues/99)
+        printf '{"number":99,"html_url":"https://github.com/lzh840723/SplitFlow/issues/99","state":"closed","state_reason":"completed","title":"Updated Issue"}\n'
+        exit 0
+        ;;
+      POST:repos/lzh840723/SplitFlow/issues/99/comments)
+        printf '{"id":5001,"html_url":"https://github.com/lzh840723/SplitFlow/issues/99#issuecomment-5001"}\n'
+        exit 0
+        ;;
+      GET:repos/lzh840723/SplitFlow/contents/hello.txt*)
+        # base64("hello splitflow\n") = "aGVsbG8gc3BsaXRmbG93Cg=="
+        printf '%s\n' '{"type":"file","path":"hello.txt","sha":"blob-sha-1","size":16,"content":"aGVsbG8g\nc3BsaXRmbG93Cg==\n"}'
+        exit 0
+        ;;
+      GET:repos/lzh840723/SplitFlow/contents)
+        printf '[{"name":"README.md","path":"README.md","type":"file","size":123,"sha":"sha-readme"},{"name":"crates","path":"crates","type":"dir","size":0,"sha":"sha-crates"}]\n'
+        exit 0
+        ;;
+      GET:repos/lzh840723/SplitFlow/git/ref/heads/docs/34-dplan)
+        echo "gh: Not Found (HTTP 404)" >&2
+        exit 1
+        ;;
+      GET:repos/lzh840723/SplitFlow/git/ref/heads/main)
+        printf '{"ref":"refs/heads/main","object":{"sha":"base-main-sha-001"}}\n'
+        exit 0
+        ;;
+      GET:repos/lzh840723/SplitFlow/git/commits/base-main-sha-001)
+        printf '{"sha":"base-main-sha-001","tree":{"sha":"base-tree-sha-001"}}\n'
+        exit 0
+        ;;
+      POST:repos/lzh840723/SplitFlow/git/trees)
+        printf '{"sha":"new-tree-sha-34"}\n'
+        exit 0
+        ;;
+      POST:repos/lzh840723/SplitFlow/git/commits)
+        printf '{"sha":"commit-sha-34"}\n'
+        exit 0
+        ;;
+      POST:repos/lzh840723/SplitFlow/git/refs)
+        printf '{"ref":"refs/heads/docs/34-dplan","object":{"sha":"commit-sha-34"}}\n'
+        exit 0
+        ;;
+      POST:repos/lzh840723/SplitFlow/pulls)
+        printf '{"number":35,"html_url":"https://github.com/lzh840723/SplitFlow/pull/35","state":"open","head":{"sha":"commit-sha-34","ref":"docs/34-dplan"}}\n'
+        exit 0
+        ;;
+      GET:repos/lzh840723/SplitFlow/pulls/35)
+        printf '{"number":35,"title":"docs: issue 34 dplan","state":"open","merged":false,"mergeable":true,"mergeable_state":"clean","head":{"ref":"docs/34-dplan","sha":"commit-sha-34"},"base":{"ref":"main"},"additions":42,"deletions":2,"changed_files":2,"html_url":"https://github.com/lzh840723/SplitFlow/pull/35","body":"Refs #34"}\n'
+        exit 0
+        ;;
+      GET:repos/lzh840723/SplitFlow/pulls/35/reviews)
+        printf '[{"id":701,"user":{"login":"reviewer-bot"},"state":"APPROVED","body":"LGTM","submitted_at":"2026-12-12T01:00:00Z"}]\n'
+        exit 0
+        ;;
+      GET:repos/lzh840723/SplitFlow/pulls/35/comments)
+        printf '[{"id":801,"user":{"login":"reviewer-bot"},"path":"docs/design/issue-34/design.md","line":10,"body":"Nice spec","created_at":"2026-12-12T01:00:00Z"}]\n'
+        exit 0
+        ;;
+      PUT:repos/lzh840723/SplitFlow/pulls/35/merge)
+        printf '{"merged":true,"sha":"merge-commit-sha-35","message":"Pull Request successfully merged"}\n'
+        exit 0
+        ;;
+      DELETE:repos/lzh840723/SplitFlow/git/refs/heads/docs/34-dplan)
+        exit 0
+        ;;
+    esac
+    ;;
+esac
+
+echo "unexpected fake-gh invocation: $*" >&2
+exit 2
+"#
+        .replace("__LOG__", &log_path.display().to_string());
+
+        fs::write(&gh_bin, script).expect("write fake-gh");
+        fs::set_permissions(&gh_bin, fs::Permissions::from_mode(0o755)).expect("chmod fake-gh");
+
+        Self {
+            _tmp: tmp,
+            gh_bin,
+            log_path,
+        }
+    }
+
+    fn read_log_lines(&self) -> Vec<String> {
+        if !self.log_path.exists() {
+            return Vec::new();
+        }
+        fs::read_to_string(&self.log_path)
+            .unwrap()
+            .lines()
+            .map(ToOwned::to_owned)
+            .collect()
+    }
+}
+
+struct GhTestServer {
+    base_url: String,
+    client: Client,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    server_task: tokio::task::JoinHandle<SplitFlowResult<()>>,
+}
+
+impl GhTestServer {
+    async fn spawn(gh_bin: &Path) -> Self {
+        let env: BTreeMap<String, String> = BTreeMap::from([
+            ("HOME".into(), "/Users/tester".into()),
+            ("SPLITFLOW_HOST".into(), "127.0.0.1".into()),
+            ("SPLITFLOW_PORT".into(), "8765".into()),
+            ("SPLITFLOW_MCP_PATH".into(), "/mcp".into()),
+            ("SPLITFLOW_STATE_DIR".into(), "/tmp/sf-gh-e2e-state".into()),
+            ("SPLITFLOW_INGRESS_MODE".into(), "tailscale".into()),
+            (
+                "SPLITFLOW_PUBLIC_BASE_URL".into(),
+                "https://mac-mini.tail99.ts.net".into(),
+            ),
+            ("SPLITFLOW_AUTH_PROVIDER".into(), "github_oauth".into()),
+            ("GITHUB_OAUTH_CLIENT_ID".into(), "cid".into()),
+            ("GITHUB_OAUTH_CLIENT_SECRET".into(), "csec".into()),
+            ("SPLITFLOW_ALLOWED_GITHUB_USERS".into(), "lzh840723".into()),
+            (
+                "SPLITFLOW_JWT_SIGNING_SECRET".into(),
+                "0123456789abcdef0123456789abcdef".into(),
+            ),
+            ("SPLITFLOW_REPO_ROOTS".into(), "/tmp".into()),
+            ("SPLITFLOW_ENABLE_BUILTIN_GITHUB_TOOLS".into(), "true".into()),
+            ("SPLITFLOW_GH_BIN".into(), gh_bin.display().to_string()),
+        ]);
+
+        let cfg = DaemonConfig::from_lookup(|k| env.get(k).cloned()).unwrap();
+        let gh_plane: Arc<dyn GitHubControlPlaneAdapter> =
+            Arc::new(GhCliControlPlane::new(&cfg));
+
+        let adapters = GatewayAdapters {
+            auth_guard: Arc::new(StubAuthGuard),
+            workspace_manager: Arc::new(StubWorkspace),
+            probe_verifier: Arc::new(StubVerifier),
+            gui_verifier: Arc::new(StubVerifier),
+            coder_engines: BTreeMap::new(),
+            job_supervisor: Arc::new(StubSupervisor),
+            notification_hook: Arc::new(StubNotify),
+            shutdown_hook: None,
+            github_control_plane: Some(gh_plane),
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = oneshot::channel::<()>();
+
+        let server_task = tokio::spawn(async move {
+            serve_gateway_with_shutdown(listener, cfg, adapters, async move {
+                let _ = rx.await;
+            })
+            .await
+        });
+
+        Self {
+            base_url: format!("http://{addr}"),
+            client: Client::new(),
+            shutdown_tx: Some(tx),
+            server_task,
+        }
+    }
+
+    async fn mcp_initialize(&self) -> String {
+        let resp = self
+            .client
+            .post(format!("{}/mcp", self.base_url))
+            .header(AUTHORIZATION, "Bearer tok-lzh")
+            .header(CONTENT_TYPE, "application/json")
+            .header(ACCEPT, "application/json, text/event-stream")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": { "name": "gh-e2e-test", "version": "1.0.0" }
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let session_id = resp
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        let _ = parse_mcp_body(resp).await;
+
+        let mut notif = self
+            .client
+            .post(format!("{}/mcp", self.base_url))
+            .header(AUTHORIZATION, "Bearer tok-lzh")
+            .header(CONTENT_TYPE, "application/json")
+            .header(ACCEPT, "application/json, text/event-stream");
+        if !session_id.is_empty() {
+            notif = notif.header("mcp-session-id", &session_id);
+        }
+        let notif_resp = notif
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/initialized"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert!(notif_resp.status().is_success());
+        session_id
+    }
+
+    async fn mcp_rpc(&self, session_id: &str, body: Value) -> (u16, Value) {
+        let mut req = self
+            .client
+            .post(format!("{}/mcp", self.base_url))
+            .header(AUTHORIZATION, "Bearer tok-lzh")
+            .header(CONTENT_TYPE, "application/json")
+            .header(ACCEPT, "application/json, text/event-stream");
+        if !session_id.is_empty() {
+            req = req.header("mcp-session-id", session_id);
+        }
+        let resp = req.json(&body).send().await.unwrap();
+        let status = resp.status().as_u16();
+        let parsed = parse_mcp_body(resp).await;
+        (status, parsed)
+    }
+
+    async fn call_tool(&self, session_id: &str, id: u64, name: &str, arguments: Value) -> Value {
+        let (status, resp) = self
+            .mcp_rpc(
+                session_id,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "tools/call",
+                    "params": {
+                        "name": name,
+                        "arguments": arguments
+                    }
+                }),
+            )
+            .await;
+        assert_eq!(status, 200, "HTTP status for tool {name} must be 200");
+        resp
+    }
+
+    async fn shutdown(mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        tokio::time::timeout(Duration::from_secs(2), self.server_task)
+            .await
+            .expect("server shutdown timeout")
+            .expect("server join")
+            .expect("server result");
+    }
+}
+
+async fn parse_mcp_body(resp: Response) -> Value {
+    let ct = resp
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_owned();
+    let text = resp.text().await.unwrap();
+    if ct.contains("text/event-stream") {
+        let mut last_json = None;
+        for line in text.lines() {
+            if let Some(data) = line.strip_prefix("data:") {
+                let trimmed = data.trim();
+                if !trimmed.is_empty() {
+                    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                        last_json = Some(val);
+                    }
+                }
+            }
+        }
+        last_json.unwrap_or_else(|| panic!("no JSON-RPC payload in SSE: {text}"))
+    } else {
+        serde_json::from_str(&text)
+            .unwrap_or_else(|e| panic!("failed to parse JSON ({e}): {text}"))
+    }
+}
+
+fn unwrap_tool_ok_json(resp: &Value, tool_name: &str) -> Value {
+    assert!(
+        resp.get("error").is_none(),
+        "{tool_name} returned JSON-RPC error: {resp}"
+    );
+    assert_ne!(
+        resp["result"]["isError"],
+        json!(true),
+        "{tool_name} returned isError=true: {resp}"
+    );
+    let text = resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{tool_name} missing text content: {resp}"));
+    serde_json::from_str(text)
+        .unwrap_or_else(|e| panic!("{tool_name} returned invalid JSON ({e}): {text}"))
+}
+
+// ---------------------------------------------------------------------------
+// TC-34-05: 17-Tool Registration (8 core + 9 gh_*) & Schema Parity
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn tc_34_05_17_tools_registration_and_schema_parity() {
+    let schema_path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../contracts/mcp-tools.schema.json");
+    let contract_json: Value =
+        serde_json::from_str(&fs::read_to_string(&schema_path).unwrap()).unwrap();
+    let expected_core = contract_json["tools"].as_array().unwrap();
+    let expected_gh = contract_json["optionalGithubTools"].as_array().unwrap();
+    assert_eq!(expected_core.len(), 8);
+    assert_eq!(expected_gh.len(), 9);
+
+    let harness = FakeGhHarness::new();
+    let server = GhTestServer::spawn(&harness.gh_bin).await;
+    let session_id = server.mcp_initialize().await;
+
+    let (status, resp) = server
+        .mcp_rpc(
+            &session_id,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/list",
+                "params": {}
+            }),
+        )
+        .await;
+    assert_eq!(status, 200);
+
+    let actual_tools = resp["result"]["tools"].as_array().unwrap();
+    assert_eq!(actual_tools.len(), 17);
+
+    let actual_by_name: BTreeMap<&str, &Value> = actual_tools
+        .iter()
+        .map(|t| (t["name"].as_str().unwrap(), t))
+        .collect();
+
+    let expected_gh_names: BTreeSet<&str> = expected_gh
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    let actual_gh_names: BTreeSet<&str> = actual_tools
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .filter(|name| name.starts_with("gh_"))
+        .collect();
+    assert_eq!(actual_gh_names, expected_gh_names);
+
+    for expected in expected_gh {
+        let name = expected["name"].as_str().unwrap();
+        let actual = actual_by_name[name];
+
+        let exp_req: BTreeSet<&str> = expected["inputSchema"]["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        let act_req: BTreeSet<&str> = actual["inputSchema"]["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(act_req, exp_req, "required mismatch for '{name}'");
+
+        let exp_props: BTreeSet<&str> = expected["inputSchema"]["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let act_props: BTreeSet<&str> = actual["inputSchema"]["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(act_props, exp_props, "properties mismatch for '{name}'");
+    }
+
+    server.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// TC-34-06: Owner Allowlist & Input Injection / Path Traversal Rejection
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn tc_34_06_owner_allowlist_and_input_sanitization_fail_closed() {
+    let harness = FakeGhHarness::new();
+    let server = GhTestServer::spawn(&harness.gh_bin).await;
+    let session_id = server.mcp_initialize().await;
+
+    // (a) Unauthorized owner -> tool error (isError: true, error: "unauthorized"), 0 gh calls
+    let unauth_resp = server
+        .call_tool(
+            &session_id,
+            10,
+            "gh_issue_list",
+            json!({
+                "owner": "evil-org",
+                "repo": "SplitFlow"
+            }),
+        )
+        .await;
+    assert_eq!(unauth_resp["result"]["isError"], json!(true));
+    let unauth_payload: Value =
+        serde_json::from_str(unauth_resp["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap();
+    assert_eq!(unauth_payload["error"], json!("unauthorized"));
+
+    // (b) Path traversal & .git rejection in gh_branch_push -> JSON-RPC -32602
+    for (id, bad_path) in [(11, "../etc/passwd"), (12, ".git/config"), (13, "/abs/path")] {
+        let resp = server
+            .call_tool(
+                &session_id,
+                id,
+                "gh_branch_push",
+                json!({
+                    "repo": "SplitFlow",
+                    "branch": "docs/34-bad",
+                    "message": "bad push",
+                    "files": [{ "path": bad_path, "content": "nope" }]
+                }),
+            )
+            .await;
+        assert_eq!(
+            resp["error"]["code"],
+            json!(-32602),
+            "expected -32602 for bad file path '{bad_path}', got {resp}"
+        );
+    }
+
+    // (c) Flag-like repo / ref_name / branch rejection -> JSON-RPC -32602
+    let bad_repo = server
+        .call_tool(
+            &session_id,
+            14,
+            "gh_repo_read",
+            json!({ "repo": "--help", "path": "README.md" }),
+        )
+        .await;
+    assert_eq!(bad_repo["error"]["code"], json!(-32602));
+
+    let bad_ref = server
+        .call_tool(
+            &session_id,
+            15,
+            "gh_repo_read",
+            json!({ "repo": "SplitFlow", "path": "README.md", "ref_name": "-f" }),
+        )
+        .await;
+    assert_eq!(bad_ref["error"]["code"], json!(-32602));
+
+    let bad_branch = server
+        .call_tool(
+            &session_id,
+            16,
+            "gh_branch_push",
+            json!({
+                "repo": "SplitFlow",
+                "branch": "-f",
+                "message": "bad branch",
+                "files": [{ "path": "README.md", "content": "x" }]
+            }),
+        )
+        .await;
+    assert_eq!(bad_branch["error"]["code"], json!(-32602));
+
+    // Confirm fake `gh` binary received ZERO invocations across all rejected calls.
+    assert!(
+        harness.read_log_lines().is_empty(),
+        "fake gh must receive 0 invocations on rejected inputs, got: {:?}",
+        harness.read_log_lines()
+    );
+
+    server.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// TC-34-07: End-to-End Execution of All 9 gh_* Tools Against Fake `gh`
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn tc_34_07_all_9_gh_tools_end_to_end() {
+    let harness = FakeGhHarness::new();
+    let server = GhTestServer::spawn(&harness.gh_bin).await;
+    let session_id = server.mcp_initialize().await;
+
+    // 1. gh_issue_list (omitting owner -> resolves to lzh840723)
+    let list_res = unwrap_tool_ok_json(
+        &server
+            .call_tool(
+                &session_id,
+                101,
+                "gh_issue_list",
+                json!({ "repo": "SplitFlow", "state": "open", "limit": 10 }),
+            )
+            .await,
+        "gh_issue_list",
+    );
+    assert_eq!(list_res["owner"], json!("lzh840723"));
+    assert_eq!(list_res["issues"][0]["number"], json!(34));
+
+    // 2. gh_issue_read
+    let read_res = unwrap_tool_ok_json(
+        &server
+            .call_tool(
+                &session_id,
+                102,
+                "gh_issue_read",
+                json!({ "repo": "SplitFlow", "issue_number": 34, "include_comments": true }),
+            )
+            .await,
+        "gh_issue_read",
+    );
+    assert_eq!(read_res["number"], json!(34));
+    assert_eq!(read_res["comments"][0]["body"], json!("first comment"));
+
+    // 3a. gh_issue_write (create)
+    let create_res = unwrap_tool_ok_json(
+        &server
+            .call_tool(
+                &session_id,
+                103,
+                "gh_issue_write",
+                json!({
+                    "repo": "SplitFlow",
+                    "action": "create",
+                    "title": "Created Issue",
+                    "body": "Issue details",
+                    "labels": ["enhancement"]
+                }),
+            )
+            .await,
+        "gh_issue_write(create)",
+    );
+    assert_eq!(create_res["number"], json!(99));
+    assert_eq!(create_res["state"], json!("open"));
+
+    // 3b. gh_issue_write (update)
+    let update_res = unwrap_tool_ok_json(
+        &server
+            .call_tool(
+                &session_id,
+                104,
+                "gh_issue_write",
+                json!({
+                    "repo": "SplitFlow",
+                    "action": "update",
+                    "issue_number": 99,
+                    "state": "closed",
+                    "state_reason": "completed"
+                }),
+            )
+            .await,
+        "gh_issue_write(update)",
+    );
+    assert_eq!(update_res["number"], json!(99));
+    assert_eq!(update_res["state"], json!("closed"));
+    assert_eq!(update_res["state_reason"], json!("completed"));
+
+    // 4. gh_issue_comment
+    let comment_res = unwrap_tool_ok_json(
+        &server
+            .call_tool(
+                &session_id,
+                105,
+                "gh_issue_comment",
+                json!({
+                    "repo": "SplitFlow",
+                    "issue_number": 99,
+                    "body": "Acceptance summary recorded."
+                }),
+            )
+            .await,
+        "gh_issue_comment",
+    );
+    assert_eq!(comment_res["id"], json!(5001));
+
+    // 5a. gh_repo_read (base64 file decoded to UTF-8 inline)
+    let file_res = unwrap_tool_ok_json(
+        &server
+            .call_tool(
+                &session_id,
+                106,
+                "gh_repo_read",
+                json!({ "repo": "SplitFlow", "path": "hello.txt", "ref_name": "main" }),
+            )
+            .await,
+        "gh_repo_read(file)",
+    );
+    assert_eq!(file_res["content"], json!("hello splitflow\n"));
+    assert_eq!(file_res["truncated"], json!(false));
+    assert_eq!(file_res["sha"], json!("blob-sha-1"));
+
+    // 5b. gh_repo_read (directory listing)
+    let dir_res = unwrap_tool_ok_json(
+        &server
+            .call_tool(
+                &session_id,
+                107,
+                "gh_repo_read",
+                json!({ "repo": "SplitFlow", "path": "" }),
+            )
+            .await,
+        "gh_repo_read(dir)",
+    );
+    assert_eq!(dir_res["kind"], json!("dir"));
+    let entries = dir_res["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0]["name"], json!("README.md"));
+    assert_eq!(entries[1]["kind"], json!("dir"));
+
+    // 6. gh_branch_push (5-step Git Data REST API sequence)
+    let log_before_push = harness.read_log_lines().len();
+    let push_res = unwrap_tool_ok_json(
+        &server
+            .call_tool(
+                &session_id,
+                108,
+                "gh_branch_push",
+                json!({
+                    "repo": "SplitFlow",
+                    "branch": "docs/34-dplan",
+                    "message": "docs(issue-34): freeze design package",
+                    "files": [
+                        { "path": "docs/design/issue-34/design.md", "content": "# Design\n" },
+                        { "path": "docs/design/issue-34/test-design.md", "content": "# Tests\n" }
+                    ],
+                    "base_branch": "main",
+                    "create_branch": true
+                }),
+            )
+            .await,
+        "gh_branch_push",
+    );
+    assert_eq!(
+        push_res,
+        json!({
+            "branch": "docs/34-dplan",
+            "commit_sha": "commit-sha-34",
+            "created_branch": true,
+            "file_count": 2
+        })
+    );
+
+    let push_logs = &harness.read_log_lines()[log_before_push..];
+    // Step 1a (404 check on target branch), Step 1b (GET base main ref),
+    // Step 2 (GET parent commit), Step 3 (POST git/trees),
+    // Step 4 (POST git/commits), Step 5 (POST git/refs).
+    assert_eq!(push_logs.len(), 6, "unexpected push log sequence: {push_logs:?}");
+    assert!(push_logs[0].contains("git/ref/heads/docs/34-dplan"));
+    assert!(push_logs[1].contains("git/ref/heads/main"));
+    assert!(push_logs[2].contains("git/commits/base-main-sha-001"));
+    assert!(push_logs[3].contains("git/trees") && push_logs[3].contains("--method POST"));
+    assert!(push_logs[4].contains("git/commits") && push_logs[4].contains("--method POST"));
+    assert!(push_logs[5].contains("git/refs") && push_logs[5].contains("--method POST"));
+
+    // 7. gh_pr_create
+    let pr_create_res = unwrap_tool_ok_json(
+        &server
+            .call_tool(
+                &session_id,
+                109,
+                "gh_pr_create",
+                json!({
+                    "repo": "SplitFlow",
+                    "title": "docs: issue 34 dplan",
+                    "head": "docs/34-dplan",
+                    "base": "main",
+                    "body": "Refs #34"
+                }),
+            )
+            .await,
+        "gh_pr_create",
+    );
+    assert_eq!(pr_create_res["number"], json!(35));
+    assert_eq!(pr_create_res["head_sha"], json!("commit-sha-34"));
+
+    // 8. gh_pr_read (metadata + reviews + review_comments + bounded diff)
+    let pr_read_res = unwrap_tool_ok_json(
+        &server
+            .call_tool(
+                &session_id,
+                110,
+                "gh_pr_read",
+                json!({
+                    "repo": "SplitFlow",
+                    "pull_number": 35,
+                    "include_diff": true,
+                    "include_reviews": true
+                }),
+            )
+            .await,
+        "gh_pr_read",
+    );
+    assert_eq!(pr_read_res["number"], json!(35));
+    assert_eq!(pr_read_res["mergeable"], json!(true));
+    assert_eq!(pr_read_res["reviews"][0]["state"], json!("APPROVED"));
+    assert_eq!(pr_read_res["review_comments"][0]["id"], json!(801));
+    assert!(pr_read_res["diff"]
+        .as_str()
+        .unwrap()
+        .contains("+hello splitflow diff"));
+    assert_eq!(pr_read_res["diff_truncated"], json!(false));
+
+    // 9. gh_pr_merge (squash + delete head branch ref)
+    let log_before_merge = harness.read_log_lines().len();
+    let merge_res = unwrap_tool_ok_json(
+        &server
+            .call_tool(
+                &session_id,
+                111,
+                "gh_pr_merge",
+                json!({
+                    "repo": "SplitFlow",
+                    "pull_number": 35,
+                    "merge_method": "squash",
+                    "delete_branch": true
+                }),
+            )
+            .await,
+        "gh_pr_merge",
+    );
+    assert_eq!(merge_res["merged"], json!(true));
+    assert_eq!(merge_res["pull_number"], json!(35));
+    assert_eq!(merge_res["sha"], json!("merge-commit-sha-35"));
+
+    let merge_logs = &harness.read_log_lines()[log_before_merge..];
+    assert!(
+        merge_logs
+            .iter()
+            .any(|l| l.contains("pulls/35/merge") && l.contains("--method PUT")),
+        "expected PUT pulls/35/merge in log: {merge_logs:?}"
+    );
+    assert!(
+        merge_logs
+            .iter()
+            .any(|l| l.contains("git/refs/heads/docs/34-dplan") && l.contains("--method DELETE")),
+        "expected DELETE git/refs/heads/docs/34-dplan in log: {merge_logs:?}"
+    );
+
+    server.shutdown().await;
+}

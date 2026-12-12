@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -251,6 +251,7 @@ impl CoderEngineAdapter for MockCoderEngine {
 
 struct MockJobSupervisor {
     statuses: Mutex<BTreeMap<String, JobStatus>>,
+    status_sequences: Mutex<BTreeMap<String, VecDeque<JobStatus>>>,
     poll_calls: Mutex<Vec<(String, usize)>>,
     stop_calls: Mutex<Vec<(String, String)>>,
 }
@@ -259,6 +260,7 @@ impl MockJobSupervisor {
     fn new() -> Self {
         Self {
             statuses: Mutex::new(BTreeMap::new()),
+            status_sequences: Mutex::new(BTreeMap::new()),
             poll_calls: Mutex::new(Vec::new()),
             stop_calls: Mutex::new(Vec::new()),
         }
@@ -269,6 +271,13 @@ impl MockJobSupervisor {
             .lock()
             .unwrap()
             .insert(job_id.to_owned(), status);
+    }
+
+    fn set_status_sequence(&self, job_id: &str, seq: Vec<JobStatus>) {
+        self.status_sequences
+            .lock()
+            .unwrap()
+            .insert(job_id.to_owned(), VecDeque::from(seq));
     }
 
     fn snapshot(job_id: &str, status: JobStatus) -> JobSnapshot {
@@ -297,6 +306,15 @@ impl JobSupervisor for MockJobSupervisor {
             .lock()
             .unwrap()
             .push((job_id.to_owned(), tail_lines));
+        if let Some(seq) = self.status_sequences.lock().unwrap().get_mut(job_id) {
+            if let Some(next) = if seq.len() > 1 {
+                seq.pop_front()
+            } else {
+                seq.front().copied()
+            } {
+                return Ok(Self::snapshot(job_id, next));
+            }
+        }
         let status = self
             .statuses
             .lock()
@@ -457,6 +475,7 @@ impl TestServer {
             job_supervisor: Arc::clone(&supervisor) as Arc<dyn JobSupervisor>,
             notification_hook: Arc::new(MockNotificationHook),
             shutdown_hook: Some(Arc::clone(&shutdown_hook) as Arc<dyn ShutdownHook>),
+            github_control_plane: None,
         };
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1602,4 +1621,295 @@ async fn tc_11_custom_mcp_path_canonicalizes_rfc9728_resource_and_challenge() {
     assert_eq!(init_json["result"]["serverInfo"]["name"], "splitflowd");
 
     server.shutdown().await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// TC-34-01: MCP initialize Returns Workflow instructions (DD-34-1)
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn tc_34_01_initialize_returns_workflow_instructions() {
+    assert!(
+        splitflowd::SPLITFLOW_MCP_INSTRUCTIONS.len() <= 1200,
+        "SPLITFLOW_MCP_INSTRUCTIONS must be <= 1200 bytes, got {}",
+        splitflowd::SPLITFLOW_MCP_INSTRUCTIONS.len()
+    );
+
+    let env = full_env_map();
+    let cfg = DaemonConfig::from_lookup(|k| env.get(k).cloned()).unwrap();
+    let server = TestServer::spawn(cfg, Arc::new(MockAuthGuard::default_users())).await;
+
+    let (_session_id, init_resp) = server.mcp_initialize("tok-lzh").await;
+    let instructions = init_resp["result"]["instructions"]
+        .as_str()
+        .expect("initialize result.instructions must be a non-empty string");
+
+    assert!(!instructions.is_empty());
+    assert!(
+        instructions.len() <= 1500,
+        "instructions byte length {} exceeds 1500",
+        instructions.len()
+    );
+    for required_token in [
+        "dplan",
+        "dtask",
+        "DAccept",
+        "dclose",
+        "allowed_paths",
+        "wait_seconds",
+        "gh_*",
+    ] {
+        assert!(
+            instructions.contains(required_token),
+            "instructions missing required token '{required_token}': {instructions}"
+        );
+    }
+
+    server.shutdown().await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// TC-34-02: Backward-Compatible 8 Core Tools + poll_job.wait_seconds Schema
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn tc_34_02_default_config_exposes_8_core_tools_with_wait_seconds() {
+    let env = full_env_map();
+    let cfg = DaemonConfig::from_lookup(|k| env.get(k).cloned()).unwrap();
+    assert!(!cfg.enable_builtin_github_tools);
+    let server = TestServer::spawn(cfg, Arc::new(MockAuthGuard::default_users())).await;
+
+    let (session_id, _) = server.mcp_initialize("tok-lzh").await;
+    let (status, resp) = server
+        .mcp_rpc(
+            "tok-lzh",
+            &session_id,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3402,
+                "method": "tools/list",
+                "params": {}
+            }),
+        )
+        .await;
+    assert_eq!(status, 200);
+
+    let tools = resp["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 8);
+
+    let poll_tool = tools
+        .iter()
+        .find(|t| t["name"] == "poll_job")
+        .expect("poll_job tool present");
+    let props = poll_tool["inputSchema"]["properties"].as_object().unwrap();
+    assert!(props.contains_key("job_id"));
+    assert!(props.contains_key("tail_lines"));
+    let wait_prop = props
+        .get("wait_seconds")
+        .expect("poll_job must expose wait_seconds property");
+    assert_eq!(wait_prop["default"], json!(0));
+    assert_eq!(wait_prop["minimum"], json!(0));
+    assert_eq!(wait_prop["maximum"], json!(30));
+
+    server.shutdown().await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// TC-34-03: poll_job Server-Side Long-Polling (wait_seconds)
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn tc_34_03_poll_job_long_poll_wakes_early_and_bounds_timeout() {
+    let env = full_env_map();
+    let cfg = DaemonConfig::from_lookup(|k| env.get(k).cloned()).unwrap();
+    let server = TestServer::spawn(cfg, Arc::new(MockAuthGuard::default_users())).await;
+    let (session_id, _) = server.mcp_initialize("tok-lzh").await;
+
+    // Prepare and dispatch a coder job ("job-running") so it is tracked as active.
+    let _ = server
+        .mcp_rpc(
+            "tok-lzh",
+            &session_id,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 34030,
+                "method": "tools/call",
+                "params": {
+                    "name": "workspace_prepare",
+                    "arguments": {
+                        "repo": "SplitFlow",
+                        "issue_number": 34,
+                        "branch": "feat/34"
+                    }
+                }
+            }),
+        )
+        .await;
+    let _ = server
+        .mcp_rpc(
+            "tok-lzh",
+            &session_id,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 34031,
+                "method": "tools/call",
+                "params": {
+                    "name": "dispatch_coder_job",
+                    "arguments": {
+                        "repo": "SplitFlow",
+                        "issue_number": 34,
+                        "spec_path": "docs/design/issue-34/design.md",
+                        "allowed_paths": ["crates/splitflowd"],
+                        "instruction": "Implement long poll"
+                    }
+                }
+            }),
+        )
+        .await;
+
+    // (a) Transitions RUNNING -> RUNNING -> SUCCEEDED; wait_seconds=5 exits early (< 2.5s) and evicts job.
+    server.supervisor.set_status_sequence(
+        "job-running",
+        vec![JobStatus::Running, JobStatus::Running, JobStatus::Succeeded],
+    );
+    let start_a = std::time::Instant::now();
+    let (status_a, resp_a) = server
+        .mcp_rpc(
+            "tok-lzh",
+            &session_id,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 34032,
+                "method": "tools/call",
+                "params": {
+                    "name": "poll_job",
+                    "arguments": {
+                        "job_id": "job-running",
+                        "wait_seconds": 5
+                    }
+                }
+            }),
+        )
+        .await;
+    let elapsed_a = start_a.elapsed();
+    assert_eq!(status_a, 200);
+    assert_ne!(resp_a["result"]["isError"], json!(true));
+    let snap_a: Value =
+        serde_json::from_str(resp_a["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(snap_a["status"], json!("SUCCEEDED"));
+    assert!(
+        elapsed_a < Duration::from_millis(2500),
+        "expected early wakeup < 2.5s, took {elapsed_a:?}"
+    );
+
+    // (b) Stays RUNNING; wait_seconds=1 returns RUNNING after >= 0.9s and < 2.5s.
+    server.supervisor.set_status("job-still-running", JobStatus::Running);
+    let start_b = std::time::Instant::now();
+    let (status_b, resp_b) = server
+        .mcp_rpc(
+            "tok-lzh",
+            &session_id,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 34033,
+                "method": "tools/call",
+                "params": {
+                    "name": "poll_job",
+                    "arguments": {
+                        "job_id": "job-still-running",
+                        "wait_seconds": 1
+                    }
+                }
+            }),
+        )
+        .await;
+    let elapsed_b = start_b.elapsed();
+    assert_eq!(status_b, 200);
+    assert_ne!(resp_b["result"]["isError"], json!(true));
+    let snap_b: Value =
+        serde_json::from_str(resp_b["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(snap_b["status"], json!("RUNNING"));
+    assert!(
+        elapsed_b >= Duration::from_millis(900) && elapsed_b < Duration::from_millis(2500),
+        "expected 0.9s <= elapsed < 2.5s for wait_seconds=1, got {elapsed_b:?}"
+    );
+
+    // (c) wait_seconds=31 -> JSON-RPC -32602 Invalid params
+    let (_, resp_c) = server
+        .mcp_rpc(
+            "tok-lzh",
+            &session_id,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 34034,
+                "method": "tools/call",
+                "params": {
+                    "name": "poll_job",
+                    "arguments": {
+                        "job_id": "job-still-running",
+                        "wait_seconds": 31
+                    }
+                }
+            }),
+        )
+        .await;
+    assert_eq!(resp_c["error"]["code"], json!(-32602));
+
+    // Verify "job-running" was evicted upon SUCCEEDED so shutdown does not stop it.
+    let supervisor = Arc::clone(&server.supervisor);
+    server.shutdown().await.unwrap();
+    assert!(
+        supervisor.stop_calls.lock().unwrap().is_empty(),
+        "completed job should have been evicted from active_jobs: {:?}",
+        supervisor.stop_calls.lock().unwrap()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// TC-34-04: Built-in GitHub Config Parsing & Fail-Closed Allowlist Invariants
+// ---------------------------------------------------------------------------
+#[test]
+fn tc_34_04_builtin_github_config_fail_closed_and_owner_resolution() {
+    // (a) enable_builtin_github_tools=true on tailscale with empty owners & users -> ContractViolation
+    {
+        let mut env = full_env_map();
+        env.insert("SPLITFLOW_INGRESS_MODE".into(), "tailscale".into());
+        env.insert("SPLITFLOW_ENABLE_BUILTIN_GITHUB_TOOLS".into(), "true".into());
+        env.insert("SPLITFLOW_ALLOWED_GITHUB_USERS".into(), "".into());
+        env.insert("SPLITFLOW_ALLOWED_GITHUB_OWNERS".into(), "".into());
+        let err = DaemonConfig::from_lookup(|k| env.get(k).cloned()).unwrap_err();
+        assert!(
+            matches!(err, SplitFlowError::ContractViolation(_)),
+            "expected ContractViolation for empty allowlist on non-local ingress, got {err:?}"
+        );
+    }
+
+    // (b) SPLITFLOW_GITHUB_DEFAULT_OWNER=mallory when allowed users=lzh840723 -> ContractViolation
+    {
+        let mut env = full_env_map();
+        env.insert("SPLITFLOW_ENABLE_BUILTIN_GITHUB_TOOLS".into(), "true".into());
+        env.insert("SPLITFLOW_ALLOWED_GITHUB_USERS".into(), "lzh840723".into());
+        env.insert("SPLITFLOW_GITHUB_DEFAULT_OWNER".into(), "mallory".into());
+        let err = DaemonConfig::from_lookup(|k| env.get(k).cloned()).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                SplitFlowError::ContractViolation(_) | SplitFlowError::Unauthorized(_)
+            ),
+            "expected fail-closed error for default owner outside allowlist, got {err:?}"
+        );
+    }
+
+    // (c) Single allowed user lzh840723 with owner omitted -> resolves deterministically to "lzh840723"
+    {
+        let mut env = full_env_map();
+        env.insert("SPLITFLOW_ENABLE_BUILTIN_GITHUB_TOOLS".into(), "true".into());
+        env.insert("SPLITFLOW_ALLOWED_GITHUB_USERS".into(), "lzh840723".into());
+        let cfg = DaemonConfig::from_lookup(|k| env.get(k).cloned()).unwrap();
+        assert_eq!(cfg.effective_allowed_github_owners(), vec!["lzh840723"]);
+        assert_eq!(cfg.resolve_github_owner(None).unwrap(), "lzh840723");
+        assert_eq!(
+            cfg.resolve_github_owner(Some("LZH840723")).unwrap(),
+            "LZH840723"
+        );
+        let unauth = cfg.resolve_github_owner(Some("evil-org")).unwrap_err();
+        assert!(matches!(unauth, SplitFlowError::Unauthorized(_)));
+    }
 }

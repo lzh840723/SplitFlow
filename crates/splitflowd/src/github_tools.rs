@@ -1,0 +1,1623 @@
+use std::borrow::Cow;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine;
+use rmcp::model::{JsonObject, Tool};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use splitflow_core::SplitFlowError;
+use tokio::io::AsyncWriteExt;
+use tokio::process::Command;
+
+use crate::config::{validate_resolved_github_owner, DaemonConfig};
+
+/// Default timeout for each `gh` CLI invocation (`DD-34-4`).
+pub const GH_CLI_TIMEOUT_SECONDS: u64 = 30;
+
+/// Exact list of the 9 built-in slim GitHub control-plane MCP tool names (`DD-34-4`).
+pub const GITHUB_TOOL_NAMES: [&str; 9] = [
+    "gh_issue_list",
+    "gh_issue_read",
+    "gh_issue_write",
+    "gh_issue_comment",
+    "gh_repo_read",
+    "gh_branch_push",
+    "gh_pr_create",
+    "gh_pr_read",
+    "gh_pr_merge",
+];
+
+/// Returns `true` if `name` is one of the 9 built-in slim `gh_*` tools.
+pub fn is_github_tool_name(name: &str) -> bool {
+    GITHUB_TOOL_NAMES.contains(&name)
+}
+
+/// Structured error returned by [`GitHubControlPlaneAdapter`] (`DD-34-4`).
+#[derive(Debug)]
+pub enum GitHubToolError {
+    /// Maps to JSON-RPC `-32602` (`Invalid params`).
+    InvalidParams(String),
+    /// Maps to structured MCP tool error (`isError: true`).
+    Domain(SplitFlowError),
+}
+
+/// Pluggable built-in slim GitHub control-plane adapter (`Channel 0`, `DD-34-4`).
+#[async_trait]
+pub trait GitHubControlPlaneAdapter: Send + Sync {
+    async fn execute_gh_tool(&self, tool_name: &str, args: Value) -> Result<Value, GitHubToolError>;
+}
+
+/// `gh` CLI-backed implementation of [`GitHubControlPlaneAdapter`] (`DD-34-4`).
+///
+/// Invokes `tokio::process::Command::new(&self.gh_bin)` directly without any shell,
+/// enforces a 30-second execution timeout with `kill_on_drop(true)`, and validates
+/// all owner/repo/ref/path parameters before spawning a subprocess.
+#[derive(Debug, Clone)]
+pub struct GhCliControlPlane {
+    gh_bin: PathBuf,
+    config: DaemonConfig,
+    timeout: Duration,
+}
+
+impl GhCliControlPlane {
+    pub fn new(config: &DaemonConfig) -> Self {
+        Self {
+            gh_bin: config.gh_bin.clone(),
+            config: config.clone(),
+            timeout: Duration::from_secs(GH_CLI_TIMEOUT_SECONDS),
+        }
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    fn resolve_owner(&self, explicit_owner: Option<&str>) -> Result<String, GitHubToolError> {
+        if let Some(raw) = explicit_owner {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                validate_resolved_github_owner(trimmed).map_err(|err| {
+                    GitHubToolError::InvalidParams(err.to_string())
+                })?;
+            }
+        }
+        self.config
+            .resolve_github_owner(explicit_owner)
+            .map_err(|err| match err {
+                SplitFlowError::ContractViolation(msg) => GitHubToolError::InvalidParams(msg),
+                other => GitHubToolError::Domain(other),
+            })
+    }
+
+    async fn run_gh_raw(
+        &self,
+        args: &[String],
+        stdin_json: Option<&Value>,
+    ) -> Result<GhCommandOutput, SplitFlowError> {
+        let stdin_bytes = match stdin_json {
+            Some(val) => Some(serde_json::to_vec(val).map_err(|err| {
+                SplitFlowError::ContractViolation(format!(
+                    "failed to serialize JSON stdin for gh CLI: {err}"
+                ))
+            })?),
+            None => None,
+        };
+
+        let mut cmd = Command::new(&self.gh_bin);
+        cmd.args(args)
+            .stdin(if stdin_bytes.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        let mut child = cmd.spawn().map_err(|err| {
+            SplitFlowError::ProcessSupervision(format!(
+                "failed to spawn gh CLI '{}': {err}",
+                self.gh_bin.display()
+            ))
+        })?;
+
+        let timeout = self.timeout;
+        let output = tokio::time::timeout(timeout, async move {
+            if let Some(bytes) = stdin_bytes {
+                if let Some(mut stdin) = child.stdin.take() {
+                    stdin.write_all(&bytes).await?;
+                    stdin.flush().await?;
+                    drop(stdin);
+                }
+            }
+            child.wait_with_output().await
+        })
+        .await
+        .map_err(|_| {
+            SplitFlowError::ProcessSupervision(format!(
+                "gh CLI command timed out after {}s",
+                timeout.as_secs()
+            ))
+        })?
+        .map_err(|err| {
+            SplitFlowError::ProcessSupervision(format!("failed waiting for gh CLI: {err}"))
+        })?;
+
+        Ok(GhCommandOutput {
+            success: output.status.success(),
+            exit_code: output.status.code(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        })
+    }
+
+    async fn run_gh_json(
+        &self,
+        args: &[String],
+        stdin_json: Option<&Value>,
+    ) -> Result<Value, SplitFlowError> {
+        let out = self.run_gh_raw(args, stdin_json).await?;
+        if !out.success {
+            return Err(SplitFlowError::ProcessSupervision(format!(
+                "gh exited with code {:?}: {}",
+                out.exit_code,
+                summarize_gh_error(&out)
+            )));
+        }
+        serde_json::from_str(&out.stdout).map_err(|err| {
+            SplitFlowError::ProcessSupervision(format!(
+                "failed to parse JSON output from gh CLI: {err}"
+            ))
+        })
+    }
+
+    async fn handle_issue_list(&self, raw: Value) -> Result<Value, GitHubToolError> {
+        let args: GhIssueListArgs = parse_gh_args(raw)?;
+        let owner = self.resolve_owner(args.owner.as_deref())?;
+        let repo = validate_repo_name(&args.repo)?;
+        if !matches!(args.state.as_str(), "open" | "closed" | "all") {
+            return Err(GitHubToolError::InvalidParams(format!(
+                "parameter 'state' must be one of: open, closed, all; got '{}'",
+                args.state
+            )));
+        }
+        if !(1..=50).contains(&args.limit) {
+            return Err(GitHubToolError::InvalidParams(format!(
+                "parameter 'limit' ({}) must be in 1..=50",
+                args.limit
+            )));
+        }
+
+        let mut cmd_args = vec![
+            "issue".to_owned(),
+            "list".to_owned(),
+            "-R".to_owned(),
+            format!("{owner}/{repo}"),
+            "--state".to_owned(),
+            args.state,
+            "--limit".to_owned(),
+            args.limit.to_string(),
+            "--json".to_owned(),
+            "number,title,state,labels,updatedAt,url".to_owned(),
+        ];
+
+        if let Some(search) = args.search.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if search.chars().any(char::is_control) {
+                return Err(GitHubToolError::InvalidParams(
+                    "parameter 'search' must not contain control characters".into(),
+                ));
+            }
+            cmd_args.push("--search".to_owned());
+            cmd_args.push(search.to_owned());
+        }
+
+        let issues = self
+            .run_gh_json(&cmd_args, None)
+            .await
+            .map_err(GitHubToolError::Domain)?;
+        Ok(json!({
+            "owner": owner,
+            "repo": repo,
+            "issues": issues,
+        }))
+    }
+
+    async fn handle_issue_read(&self, raw: Value) -> Result<Value, GitHubToolError> {
+        let args: GhIssueReadArgs = parse_gh_args(raw)?;
+        let owner = self.resolve_owner(args.owner.as_deref())?;
+        let repo = validate_repo_name(&args.repo)?;
+        require_positive_number(args.issue_number, "issue_number")?;
+
+        let fields = if args.include_comments {
+            "number,title,state,stateReason,body,labels,url,createdAt,updatedAt,comments"
+        } else {
+            "number,title,state,stateReason,body,labels,url,createdAt,updatedAt"
+        };
+
+        let cmd_args = vec![
+            "issue".to_owned(),
+            "view".to_owned(),
+            args.issue_number.to_string(),
+            "-R".to_owned(),
+            format!("{owner}/{repo}"),
+            "--json".to_owned(),
+            fields.to_owned(),
+        ];
+
+        self.run_gh_json(&cmd_args, None)
+            .await
+            .map_err(GitHubToolError::Domain)
+    }
+
+    async fn handle_issue_write(&self, raw: Value) -> Result<Value, GitHubToolError> {
+        let args: GhIssueWriteArgs = parse_gh_args(raw)?;
+        let owner = self.resolve_owner(args.owner.as_deref())?;
+        let repo = validate_repo_name(&args.repo)?;
+
+        match args.action.as_str() {
+            "create" => {
+                let title = args
+                    .title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        GitHubToolError::InvalidParams(
+                            "parameter 'title' is required and must be non-blank when action='create'"
+                                .into(),
+                        )
+                    })?;
+
+                let mut payload = Map::new();
+                payload.insert("title".to_owned(), json!(title));
+                if let Some(body) = args.body {
+                    payload.insert("body".to_owned(), json!(body));
+                }
+                if let Some(labels) = args.labels {
+                    payload.insert("labels".to_owned(), json!(labels));
+                }
+
+                let endpoint = format!("repos/{owner}/{repo}/issues");
+                let cmd_args = vec![
+                    "api".to_owned(),
+                    endpoint,
+                    "--method".to_owned(),
+                    "POST".to_owned(),
+                    "--input".to_owned(),
+                    "-".to_owned(),
+                ];
+
+                let resp = self
+                    .run_gh_json(&cmd_args, Some(&Value::Object(payload)))
+                    .await
+                    .map_err(GitHubToolError::Domain)?;
+
+                Ok(json!({
+                    "number": resp.get("number").cloned().unwrap_or(Value::Null),
+                    "html_url": resp.get("html_url").cloned().unwrap_or(Value::Null),
+                    "state": resp.get("state").cloned().unwrap_or(Value::Null),
+                    "title": resp.get("title").cloned().unwrap_or(Value::Null),
+                }))
+            }
+            "update" => {
+                let issue_number = args.issue_number.ok_or_else(|| {
+                    GitHubToolError::InvalidParams(
+                        "parameter 'issue_number' is required when action='update'".into(),
+                    )
+                })?;
+                require_positive_number(issue_number, "issue_number")?;
+
+                if let Some(ref state) = args.state {
+                    if !matches!(state.as_str(), "open" | "closed") {
+                        return Err(GitHubToolError::InvalidParams(format!(
+                            "parameter 'state' must be 'open' or 'closed'; got '{state}'"
+                        )));
+                    }
+                }
+                if let Some(ref reason) = args.state_reason {
+                    if !matches!(reason.as_str(), "completed" | "not_planned") {
+                        return Err(GitHubToolError::InvalidParams(format!(
+                            "parameter 'state_reason' must be 'completed' or 'not_planned'; got '{reason}'"
+                        )));
+                    }
+                }
+
+                let mut payload = Map::new();
+                if let Some(title) = args.title {
+                    payload.insert("title".to_owned(), json!(title));
+                }
+                if let Some(body) = args.body {
+                    payload.insert("body".to_owned(), json!(body));
+                }
+                if let Some(state) = args.state {
+                    payload.insert("state".to_owned(), json!(state));
+                }
+                if let Some(state_reason) = args.state_reason {
+                    payload.insert("state_reason".to_owned(), json!(state_reason));
+                }
+                if let Some(labels) = args.labels {
+                    payload.insert("labels".to_owned(), json!(labels));
+                }
+                if payload.is_empty() {
+                    return Err(GitHubToolError::InvalidParams(
+                        "at least one updatable field (title, body, state, state_reason, labels) must be provided when action='update'"
+                            .into(),
+                    ));
+                }
+
+                let endpoint = format!("repos/{owner}/{repo}/issues/{issue_number}");
+                let cmd_args = vec![
+                    "api".to_owned(),
+                    endpoint,
+                    "--method".to_owned(),
+                    "PATCH".to_owned(),
+                    "--input".to_owned(),
+                    "-".to_owned(),
+                ];
+
+                let resp = self
+                    .run_gh_json(&cmd_args, Some(&Value::Object(payload)))
+                    .await
+                    .map_err(GitHubToolError::Domain)?;
+
+                Ok(json!({
+                    "number": resp.get("number").cloned().unwrap_or(Value::Null),
+                    "html_url": resp.get("html_url").cloned().unwrap_or(Value::Null),
+                    "state": resp.get("state").cloned().unwrap_or(Value::Null),
+                    "state_reason": resp.get("state_reason").cloned().unwrap_or(Value::Null),
+                    "title": resp.get("title").cloned().unwrap_or(Value::Null),
+                }))
+            }
+            other => Err(GitHubToolError::InvalidParams(format!(
+                "parameter 'action' must be 'create' or 'update'; got '{other}'"
+            ))),
+        }
+    }
+
+    async fn handle_issue_comment(&self, raw: Value) -> Result<Value, GitHubToolError> {
+        let args: GhIssueCommentArgs = parse_gh_args(raw)?;
+        let owner = self.resolve_owner(args.owner.as_deref())?;
+        let repo = validate_repo_name(&args.repo)?;
+        require_positive_number(args.issue_number, "issue_number")?;
+        if args.body.trim().is_empty() {
+            return Err(GitHubToolError::InvalidParams(
+                "parameter 'body' must not be blank".into(),
+            ));
+        }
+
+        let endpoint = format!("repos/{owner}/{repo}/issues/{}/comments", args.issue_number);
+        let cmd_args = vec![
+            "api".to_owned(),
+            endpoint,
+            "--method".to_owned(),
+            "POST".to_owned(),
+            "--input".to_owned(),
+            "-".to_owned(),
+        ];
+
+        let resp = self
+            .run_gh_json(&cmd_args, Some(&json!({ "body": args.body })))
+            .await
+            .map_err(GitHubToolError::Domain)?;
+
+        Ok(json!({
+            "id": resp.get("id").cloned().unwrap_or(Value::Null),
+            "html_url": resp.get("html_url").cloned().unwrap_or(Value::Null),
+        }))
+    }
+
+    async fn handle_repo_read(&self, raw: Value) -> Result<Value, GitHubToolError> {
+        let args: GhRepoReadArgs = parse_gh_args(raw)?;
+        let owner = self.resolve_owner(args.owner.as_deref())?;
+        let repo = validate_repo_name(&args.repo)?;
+        let relpath = validate_repo_relpath(&args.path, true, "path")?;
+        if !(1024..=262_144).contains(&args.max_bytes) {
+            return Err(GitHubToolError::InvalidParams(format!(
+                "parameter 'max_bytes' ({}) must be in 1024..=262144",
+                args.max_bytes
+            )));
+        }
+
+        let validated_ref = match args.ref_name.as_deref().map(str::trim) {
+            Some(r) if !r.is_empty() => Some(validate_git_ref_or_branch(r, "ref_name")?),
+            _ => None,
+        };
+
+        let mut endpoint = if relpath.is_empty() {
+            format!("repos/{owner}/{repo}/contents")
+        } else {
+            format!(
+                "repos/{owner}/{repo}/contents/{}",
+                encode_path_segments(&relpath)
+            )
+        };
+        if let Some(ref ref_name) = validated_ref {
+            endpoint.push_str("?ref=");
+            endpoint.push_str(&encode_query_component(ref_name));
+        }
+
+        let cmd_args = vec![
+            "api".to_owned(),
+            endpoint,
+            "--method".to_owned(),
+            "GET".to_owned(),
+        ];
+
+        let resp = self
+            .run_gh_json(&cmd_args, None)
+            .await
+            .map_err(GitHubToolError::Domain)?;
+
+        match resp {
+            Value::Array(items) => {
+                let entries: Vec<Value> = items
+                    .into_iter()
+                    .map(|item| {
+                        json!({
+                            "name": item.get("name").cloned().unwrap_or(Value::Null),
+                            "path": item.get("path").cloned().unwrap_or(Value::Null),
+                            "kind": item.get("type").cloned().unwrap_or(Value::Null),
+                            "size": item.get("size").cloned().unwrap_or(Value::Null),
+                            "sha": item.get("sha").cloned().unwrap_or(Value::Null),
+                        })
+                    })
+                    .collect();
+                Ok(json!({
+                    "path": relpath,
+                    "kind": "dir",
+                    "entries": entries,
+                }))
+            }
+            Value::Object(obj) => {
+                let item_type = obj.get("type").and_then(Value::as_str).unwrap_or("");
+                if item_type != "file" {
+                    return Err(GitHubToolError::Domain(SplitFlowError::ContractViolation(
+                        format!("unsupported GitHub content type '{item_type}' for path '{relpath}'"),
+                    )));
+                }
+                let encoded = obj
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        GitHubToolError::Domain(SplitFlowError::ContractViolation(
+                            "GitHub file response missing 'content' field".into(),
+                        ))
+                    })?;
+                let compact_b64: String = encoded
+                    .chars()
+                    .filter(|c| !c.is_ascii_whitespace())
+                    .collect();
+                let decoded_bytes = BASE64_STANDARD.decode(&compact_b64).map_err(|err| {
+                    GitHubToolError::Domain(SplitFlowError::ContractViolation(format!(
+                        "failed to base64-decode GitHub file content: {err}"
+                    )))
+                })?;
+                let text = String::from_utf8(decoded_bytes).map_err(|_| {
+                    GitHubToolError::Domain(SplitFlowError::ContractViolation(format!(
+                        "file '{relpath}' is binary or not valid UTF-8 text"
+                    )))
+                })?;
+                let (content, truncated) = truncate_utf8_bytes(&text, args.max_bytes);
+                Ok(json!({
+                    "path": obj.get("path").cloned().unwrap_or_else(|| json!(relpath)),
+                    "sha": obj.get("sha").cloned().unwrap_or(Value::Null),
+                    "size": obj.get("size").cloned().unwrap_or(Value::Null),
+                    "truncated": truncated,
+                    "content": content,
+                }))
+            }
+            _ => Err(GitHubToolError::Domain(SplitFlowError::ContractViolation(
+                "unexpected JSON shape from GitHub contents API".into(),
+            ))),
+        }
+    }
+
+    async fn handle_branch_push(&self, raw: Value) -> Result<Value, GitHubToolError> {
+        let args: GhBranchPushArgs = parse_gh_args(raw)?;
+        let owner = self.resolve_owner(args.owner.as_deref())?;
+        let repo = validate_repo_name(&args.repo)?;
+        let branch = validate_git_ref_or_branch(&args.branch, "branch")?;
+        let base_branch = validate_git_ref_or_branch(&args.base_branch, "base_branch")?;
+        if args.message.trim().is_empty() {
+            return Err(GitHubToolError::InvalidParams(
+                "parameter 'message' must not be blank".into(),
+            ));
+        }
+        if args.files.is_empty() {
+            return Err(GitHubToolError::InvalidParams(
+                "parameter 'files' must contain at least one file".into(),
+            ));
+        }
+
+        let mut validated_files = Vec::with_capacity(args.files.len());
+        for file in args.files {
+            let clean_path = validate_repo_relpath(&file.path, false, "files[].path")?;
+            validated_files.push((clean_path, file.content));
+        }
+
+        // Step 1: Resolve target ref or fall back to base_branch when create_branch=true.
+        let target_ref_endpoint = format!(
+            "repos/{owner}/{repo}/git/ref/heads/{}",
+            encode_path_segments(&branch)
+        );
+        let target_ref_args = vec![
+            "api".to_owned(),
+            target_ref_endpoint,
+            "--method".to_owned(),
+            "GET".to_owned(),
+        ];
+        let target_ref_out = self
+            .run_gh_raw(&target_ref_args, None)
+            .await
+            .map_err(GitHubToolError::Domain)?;
+
+        let (parent_sha, branch_exists) = if target_ref_out.success {
+            let parsed: Value = serde_json::from_str(&target_ref_out.stdout).map_err(|err| {
+                GitHubToolError::Domain(SplitFlowError::ProcessSupervision(format!(
+                    "failed to parse target ref JSON: {err}"
+                )))
+            })?;
+            let sha = extract_ref_sha(&parsed, &branch)?;
+            (sha, true)
+        } else if is_not_found_output(&target_ref_out) {
+            if !args.create_branch {
+                return Err(GitHubToolError::Domain(SplitFlowError::Worktree(format!(
+                    "branch '{branch}' does not exist on {owner}/{repo} and create_branch=false"
+                ))));
+            }
+            let base_ref_endpoint = format!(
+                "repos/{owner}/{repo}/git/ref/heads/{}",
+                encode_path_segments(&base_branch)
+            );
+            let base_ref_args = vec![
+                "api".to_owned(),
+                base_ref_endpoint,
+                "--method".to_owned(),
+                "GET".to_owned(),
+            ];
+            let base_json = self
+                .run_gh_json(&base_ref_args, None)
+                .await
+                .map_err(GitHubToolError::Domain)?;
+            let sha = extract_ref_sha(&base_json, &base_branch)?;
+            (sha, false)
+        } else {
+            return Err(GitHubToolError::Domain(SplitFlowError::ProcessSupervision(
+                format!(
+                    "failed to inspect branch '{branch}': {}",
+                    summarize_gh_error(&target_ref_out)
+                ),
+            )));
+        };
+
+        validate_sha_segment(&parent_sha, "parent_sha")?;
+
+        // Step 2: Fetch parent commit to obtain base_tree_sha.
+        let parent_commit_args = vec![
+            "api".to_owned(),
+            format!("repos/{owner}/{repo}/git/commits/{parent_sha}"),
+            "--method".to_owned(),
+            "GET".to_owned(),
+        ];
+        let parent_commit_json = self
+            .run_gh_json(&parent_commit_args, None)
+            .await
+            .map_err(GitHubToolError::Domain)?;
+        let base_tree_sha = parent_commit_json
+            .get("tree")
+            .and_then(|t| t.get("sha"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| {
+                GitHubToolError::Domain(SplitFlowError::ProcessSupervision(
+                    "parent commit response missing tree.sha".into(),
+                ))
+            })?
+            .to_owned();
+
+        // Step 3: Create tree with inline file blob contents.
+        let tree_entries: Vec<Value> = validated_files
+            .iter()
+            .map(|(path, content)| {
+                json!({
+                    "path": path,
+                    "mode": "100644",
+                    "type": "blob",
+                    "content": content,
+                })
+            })
+            .collect();
+        let create_tree_args = vec![
+            "api".to_owned(),
+            format!("repos/{owner}/{repo}/git/trees"),
+            "--method".to_owned(),
+            "POST".to_owned(),
+            "--input".to_owned(),
+            "-".to_owned(),
+        ];
+        let tree_json = self
+            .run_gh_json(
+                &create_tree_args,
+                Some(&json!({
+                    "base_tree": base_tree_sha,
+                    "tree": tree_entries,
+                })),
+            )
+            .await
+            .map_err(GitHubToolError::Domain)?;
+        let new_tree_sha = tree_json
+            .get("sha")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| {
+                GitHubToolError::Domain(SplitFlowError::ProcessSupervision(
+                    "git/trees response missing sha".into(),
+                ))
+            })?
+            .to_owned();
+
+        // Step 4: Create commit pointing at new_tree_sha with parent_sha.
+        let create_commit_args = vec![
+            "api".to_owned(),
+            format!("repos/{owner}/{repo}/git/commits"),
+            "--method".to_owned(),
+            "POST".to_owned(),
+            "--input".to_owned(),
+            "-".to_owned(),
+        ];
+        let commit_json = self
+            .run_gh_json(
+                &create_commit_args,
+                Some(&json!({
+                    "message": args.message,
+                    "tree": new_tree_sha,
+                    "parents": [parent_sha],
+                })),
+            )
+            .await
+            .map_err(GitHubToolError::Domain)?;
+        let commit_sha = commit_json
+            .get("sha")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| {
+                GitHubToolError::Domain(SplitFlowError::ProcessSupervision(
+                    "git/commits response missing sha".into(),
+                ))
+            })?
+            .to_owned();
+
+        // Step 5: Update existing ref or create new branch ref.
+        if branch_exists {
+            let patch_ref_args = vec![
+                "api".to_owned(),
+                format!(
+                    "repos/{owner}/{repo}/git/refs/heads/{}",
+                    encode_path_segments(&branch)
+                ),
+                "--method".to_owned(),
+                "PATCH".to_owned(),
+                "--input".to_owned(),
+                "-".to_owned(),
+            ];
+            let _ = self
+                .run_gh_json(
+                    &patch_ref_args,
+                    Some(&json!({
+                        "sha": commit_sha,
+                        "force": false,
+                    })),
+                )
+                .await
+                .map_err(GitHubToolError::Domain)?;
+        } else {
+            let post_ref_args = vec![
+                "api".to_owned(),
+                format!("repos/{owner}/{repo}/git/refs"),
+                "--method".to_owned(),
+                "POST".to_owned(),
+                "--input".to_owned(),
+                "-".to_owned(),
+            ];
+            let _ = self
+                .run_gh_json(
+                    &post_ref_args,
+                    Some(&json!({
+                        "ref": format!("refs/heads/{branch}"),
+                        "sha": commit_sha,
+                    })),
+                )
+                .await
+                .map_err(GitHubToolError::Domain)?;
+        }
+
+        Ok(json!({
+            "branch": branch,
+            "commit_sha": commit_sha,
+            "created_branch": !branch_exists,
+            "file_count": validated_files.len(),
+        }))
+    }
+
+    async fn handle_pr_create(&self, raw: Value) -> Result<Value, GitHubToolError> {
+        let args: GhPrCreateArgs = parse_gh_args(raw)?;
+        let owner = self.resolve_owner(args.owner.as_deref())?;
+        let repo = validate_repo_name(&args.repo)?;
+        if args.title.trim().is_empty() {
+            return Err(GitHubToolError::InvalidParams(
+                "parameter 'title' must not be blank".into(),
+            ));
+        }
+        let head = validate_git_ref_or_branch(&args.head, "head")?;
+        let base = validate_git_ref_or_branch(&args.base, "base")?;
+
+        let cmd_args = vec![
+            "api".to_owned(),
+            format!("repos/{owner}/{repo}/pulls"),
+            "--method".to_owned(),
+            "POST".to_owned(),
+            "--input".to_owned(),
+            "-".to_owned(),
+        ];
+
+        let resp = self
+            .run_gh_json(
+                &cmd_args,
+                Some(&json!({
+                    "title": args.title,
+                    "head": head,
+                    "base": base,
+                    "body": args.body,
+                    "draft": args.draft,
+                })),
+            )
+            .await
+            .map_err(GitHubToolError::Domain)?;
+
+        Ok(json!({
+            "number": resp.get("number").cloned().unwrap_or(Value::Null),
+            "html_url": resp.get("html_url").cloned().unwrap_or(Value::Null),
+            "state": resp.get("state").cloned().unwrap_or(Value::Null),
+            "head_sha": resp
+                .get("head")
+                .and_then(|h| h.get("sha"))
+                .cloned()
+                .unwrap_or(Value::Null),
+        }))
+    }
+
+    async fn handle_pr_read(&self, raw: Value) -> Result<Value, GitHubToolError> {
+        let args: GhPrReadArgs = parse_gh_args(raw)?;
+        let owner = self.resolve_owner(args.owner.as_deref())?;
+        let repo = validate_repo_name(&args.repo)?;
+        require_positive_number(args.pull_number, "pull_number")?;
+        if !(1024..=262_144).contains(&args.max_diff_bytes) {
+            return Err(GitHubToolError::InvalidParams(format!(
+                "parameter 'max_diff_bytes' ({}) must be in 1024..=262144",
+                args.max_diff_bytes
+            )));
+        }
+
+        let pr_args = vec![
+            "api".to_owned(),
+            format!("repos/{owner}/{repo}/pulls/{}", args.pull_number),
+            "--method".to_owned(),
+            "GET".to_owned(),
+        ];
+        let pr = self
+            .run_gh_json(&pr_args, None)
+            .await
+            .map_err(GitHubToolError::Domain)?;
+
+        let mut out = Map::new();
+        out.insert(
+            "number".to_owned(),
+            pr.get("number").cloned().unwrap_or(Value::Null),
+        );
+        out.insert(
+            "title".to_owned(),
+            pr.get("title").cloned().unwrap_or(Value::Null),
+        );
+        out.insert(
+            "state".to_owned(),
+            pr.get("state").cloned().unwrap_or(Value::Null),
+        );
+        out.insert(
+            "merged".to_owned(),
+            pr.get("merged").cloned().unwrap_or(Value::Null),
+        );
+        out.insert(
+            "mergeable".to_owned(),
+            pr.get("mergeable").cloned().unwrap_or(Value::Null),
+        );
+        out.insert(
+            "mergeable_state".to_owned(),
+            pr.get("mergeable_state").cloned().unwrap_or(Value::Null),
+        );
+        out.insert(
+            "head_ref".to_owned(),
+            pr.get("head")
+                .and_then(|h| h.get("ref"))
+                .cloned()
+                .unwrap_or(Value::Null),
+        );
+        out.insert(
+            "head_sha".to_owned(),
+            pr.get("head")
+                .and_then(|h| h.get("sha"))
+                .cloned()
+                .unwrap_or(Value::Null),
+        );
+        out.insert(
+            "base_ref".to_owned(),
+            pr.get("base")
+                .and_then(|b| b.get("ref"))
+                .cloned()
+                .unwrap_or(Value::Null),
+        );
+        out.insert(
+            "additions".to_owned(),
+            pr.get("additions").cloned().unwrap_or(Value::Null),
+        );
+        out.insert(
+            "deletions".to_owned(),
+            pr.get("deletions").cloned().unwrap_or(Value::Null),
+        );
+        out.insert(
+            "changed_files".to_owned(),
+            pr.get("changed_files").cloned().unwrap_or(Value::Null),
+        );
+        out.insert(
+            "html_url".to_owned(),
+            pr.get("html_url").cloned().unwrap_or(Value::Null),
+        );
+        out.insert(
+            "body".to_owned(),
+            pr.get("body").cloned().unwrap_or(Value::Null),
+        );
+
+        if args.include_reviews {
+            let reviews_args = vec![
+                "api".to_owned(),
+                format!("repos/{owner}/{repo}/pulls/{}/reviews", args.pull_number),
+                "--method".to_owned(),
+                "GET".to_owned(),
+            ];
+            let reviews_raw = self
+                .run_gh_json(&reviews_args, None)
+                .await
+                .map_err(GitHubToolError::Domain)?;
+            let reviews: Vec<Value> = reviews_raw
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|r| {
+                    json!({
+                        "id": r.get("id").cloned().unwrap_or(Value::Null),
+                        "user": r.get("user").and_then(|u| u.get("login")).cloned().unwrap_or(Value::Null),
+                        "state": r.get("state").cloned().unwrap_or(Value::Null),
+                        "body": r.get("body").cloned().unwrap_or(Value::Null),
+                        "submitted_at": r.get("submitted_at").cloned().unwrap_or(Value::Null),
+                    })
+                })
+                .collect();
+
+            let comments_args = vec![
+                "api".to_owned(),
+                format!("repos/{owner}/{repo}/pulls/{}/comments", args.pull_number),
+                "--method".to_owned(),
+                "GET".to_owned(),
+            ];
+            let comments_raw = self
+                .run_gh_json(&comments_args, None)
+                .await
+                .map_err(GitHubToolError::Domain)?;
+            let review_comments: Vec<Value> = comments_raw
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|c| {
+                    json!({
+                        "id": c.get("id").cloned().unwrap_or(Value::Null),
+                        "user": c.get("user").and_then(|u| u.get("login")).cloned().unwrap_or(Value::Null),
+                        "path": c.get("path").cloned().unwrap_or(Value::Null),
+                        "line": c.get("line").cloned().unwrap_or(Value::Null),
+                        "body": c.get("body").cloned().unwrap_or(Value::Null),
+                        "created_at": c.get("created_at").cloned().unwrap_or(Value::Null),
+                    })
+                })
+                .collect();
+
+            out.insert("reviews".to_owned(), Value::Array(reviews));
+            out.insert("review_comments".to_owned(), Value::Array(review_comments));
+        }
+
+        if args.include_diff {
+            let diff_args = vec![
+                "pr".to_owned(),
+                "diff".to_owned(),
+                args.pull_number.to_string(),
+                "-R".to_owned(),
+                format!("{owner}/{repo}"),
+            ];
+            let diff_out = self
+                .run_gh_raw(&diff_args, None)
+                .await
+                .map_err(GitHubToolError::Domain)?;
+            if !diff_out.success {
+                return Err(GitHubToolError::Domain(SplitFlowError::ProcessSupervision(
+                    format!(
+                        "gh pr diff failed with code {:?}: {}",
+                        diff_out.exit_code,
+                        summarize_gh_error(&diff_out)
+                    ),
+                )));
+            }
+            let (diff, diff_truncated) = truncate_utf8_bytes(&diff_out.stdout, args.max_diff_bytes);
+            out.insert("diff".to_owned(), json!(diff));
+            out.insert("diff_truncated".to_owned(), json!(diff_truncated));
+        }
+
+        Ok(Value::Object(out))
+    }
+
+    async fn handle_pr_merge(&self, raw: Value) -> Result<Value, GitHubToolError> {
+        let args: GhPrMergeArgs = parse_gh_args(raw)?;
+        let owner = self.resolve_owner(args.owner.as_deref())?;
+        let repo = validate_repo_name(&args.repo)?;
+        require_positive_number(args.pull_number, "pull_number")?;
+        if !matches!(args.merge_method.as_str(), "squash" | "merge" | "rebase") {
+            return Err(GitHubToolError::InvalidParams(format!(
+                "parameter 'merge_method' must be one of: squash, merge, rebase; got '{}'",
+                args.merge_method
+            )));
+        }
+
+        let mut payload = Map::new();
+        payload.insert("merge_method".to_owned(), json!(args.merge_method));
+        if let Some(title) = args.commit_title {
+            payload.insert("commit_title".to_owned(), json!(title));
+        }
+        if let Some(message) = args.commit_message {
+            payload.insert("commit_message".to_owned(), json!(message));
+        }
+        if let Some(sha) = args.expected_head_sha {
+            let trimmed = sha.trim();
+            if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+                return Err(GitHubToolError::InvalidParams(
+                    "parameter 'expected_head_sha' must be non-blank without control characters"
+                        .into(),
+                ));
+            }
+            payload.insert("sha".to_owned(), json!(trimmed));
+        }
+
+        let merge_args = vec![
+            "api".to_owned(),
+            format!("repos/{owner}/{repo}/pulls/{}/merge", args.pull_number),
+            "--method".to_owned(),
+            "PUT".to_owned(),
+            "--input".to_owned(),
+            "-".to_owned(),
+        ];
+        let merge_resp = self
+            .run_gh_json(&merge_args, Some(&Value::Object(payload)))
+            .await
+            .map_err(GitHubToolError::Domain)?;
+
+        let merged = merge_resp
+            .get("merged")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        if merged && args.delete_branch {
+            let pr_args = vec![
+                "api".to_owned(),
+                format!("repos/{owner}/{repo}/pulls/{}", args.pull_number),
+                "--method".to_owned(),
+                "GET".to_owned(),
+            ];
+            if let Ok(pr_info) = self.run_gh_json(&pr_args, None).await {
+                if let Some(head_ref) = pr_info
+                    .get("head")
+                    .and_then(|h| h.get("ref"))
+                    .and_then(Value::as_str)
+                {
+                    if head_ref != "main" && head_ref != "master" {
+                        if let Ok(valid_ref) = validate_git_ref_or_branch(head_ref, "head_ref") {
+                            let del_args = vec![
+                                "api".to_owned(),
+                                format!(
+                                    "repos/{owner}/{repo}/git/refs/heads/{}",
+                                    encode_path_segments(&valid_ref)
+                                ),
+                                "--method".to_owned(),
+                                "DELETE".to_owned(),
+                            ];
+                            // Best-effort cleanup: ignore 404/422 if already auto-deleted by GitHub.
+                            let _ = self.run_gh_raw(&del_args, None).await;
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(json!({
+            "merged": merged,
+            "sha": merge_resp.get("sha").cloned().unwrap_or(Value::Null),
+            "message": merge_resp.get("message").cloned().unwrap_or(Value::Null),
+            "pull_number": args.pull_number,
+        }))
+    }
+}
+
+#[async_trait]
+impl GitHubControlPlaneAdapter for GhCliControlPlane {
+    async fn execute_gh_tool(&self, tool_name: &str, args: Value) -> Result<Value, GitHubToolError> {
+        match tool_name {
+            "gh_issue_list" => self.handle_issue_list(args).await,
+            "gh_issue_read" => self.handle_issue_read(args).await,
+            "gh_issue_write" => self.handle_issue_write(args).await,
+            "gh_issue_comment" => self.handle_issue_comment(args).await,
+            "gh_repo_read" => self.handle_repo_read(args).await,
+            "gh_branch_push" => self.handle_branch_push(args).await,
+            "gh_pr_create" => self.handle_pr_create(args).await,
+            "gh_pr_read" => self.handle_pr_read(args).await,
+            "gh_pr_merge" => self.handle_pr_merge(args).await,
+            unknown => Err(GitHubToolError::InvalidParams(format!(
+                "unknown GitHub MCP tool '{unknown}'"
+            ))),
+        }
+    }
+}
+
+struct GhCommandOutput {
+    success: bool,
+    exit_code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+fn summarize_gh_error(out: &GhCommandOutput) -> String {
+    let err = out.stderr.trim();
+    if !err.is_empty() {
+        err.to_owned()
+    } else {
+        out.stdout.trim().to_owned()
+    }
+}
+
+fn is_not_found_output(out: &GhCommandOutput) -> bool {
+    let combined = format!("{}\n{}", out.stderr, out.stdout);
+    combined.contains("404") || combined.contains("Not Found")
+}
+
+// ---------------------------------------------------------------------------
+// Argument Structs
+// ---------------------------------------------------------------------------
+
+fn default_issue_state() -> String {
+    "open".to_owned()
+}
+
+fn default_issue_limit() -> usize {
+    20
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_repo_read_max_bytes() -> usize {
+    131_072
+}
+
+fn default_main_branch() -> String {
+    "main".to_owned()
+}
+
+fn default_pr_diff_max_bytes() -> usize {
+    65_536
+}
+
+fn default_merge_method() -> String {
+    "squash".to_owned()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct GhIssueListArgs {
+    repo: String,
+    owner: Option<String>,
+    #[serde(default = "default_issue_state")]
+    state: String,
+    search: Option<String>,
+    #[serde(default = "default_issue_limit")]
+    limit: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct GhIssueReadArgs {
+    repo: String,
+    issue_number: u64,
+    owner: Option<String>,
+    #[serde(default = "default_true")]
+    include_comments: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct GhIssueWriteArgs {
+    repo: String,
+    action: String,
+    owner: Option<String>,
+    issue_number: Option<u64>,
+    title: Option<String>,
+    body: Option<String>,
+    state: Option<String>,
+    state_reason: Option<String>,
+    labels: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct GhIssueCommentArgs {
+    repo: String,
+    issue_number: u64,
+    body: String,
+    owner: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct GhRepoReadArgs {
+    repo: String,
+    #[serde(default)]
+    path: String,
+    ref_name: Option<String>,
+    owner: Option<String>,
+    #[serde(default = "default_repo_read_max_bytes")]
+    max_bytes: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BranchPushFile {
+    path: String,
+    content: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct GhBranchPushArgs {
+    repo: String,
+    branch: String,
+    message: String,
+    files: Vec<BranchPushFile>,
+    #[serde(default = "default_main_branch")]
+    base_branch: String,
+    #[serde(default = "default_true")]
+    create_branch: bool,
+    owner: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct GhPrCreateArgs {
+    repo: String,
+    title: String,
+    head: String,
+    #[serde(default = "default_main_branch")]
+    base: String,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    draft: bool,
+    owner: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct GhPrReadArgs {
+    repo: String,
+    pull_number: u64,
+    #[serde(default = "default_true")]
+    include_diff: bool,
+    #[serde(default = "default_true")]
+    include_reviews: bool,
+    #[serde(default = "default_pr_diff_max_bytes")]
+    max_diff_bytes: usize,
+    owner: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct GhPrMergeArgs {
+    repo: String,
+    pull_number: u64,
+    #[serde(default = "default_merge_method")]
+    merge_method: String,
+    commit_title: Option<String>,
+    commit_message: Option<String>,
+    expected_head_sha: Option<String>,
+    #[serde(default = "default_true")]
+    delete_branch: bool,
+    owner: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Input Sanitizers & Encoding Helpers
+// ---------------------------------------------------------------------------
+
+fn parse_gh_args<T: for<'de> Deserialize<'de>>(value: Value) -> Result<T, GitHubToolError> {
+    serde_json::from_value(value)
+        .map_err(|err| GitHubToolError::InvalidParams(format!("invalid tool arguments: {err}")))
+}
+
+fn require_positive_number(num: u64, field: &str) -> Result<(), GitHubToolError> {
+    if num == 0 {
+        return Err(GitHubToolError::InvalidParams(format!(
+            "parameter '{field}' must be >= 1"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate a GitHub repository name (`DD-34-4`): non-empty, <= 100 chars, `[A-Za-z0-9_.-]`,
+/// must not start with `-`, and must not be `.` or `..` or contain `..`.
+pub fn validate_repo_name(repo: &str) -> Result<String, GitHubToolError> {
+    let trimmed = repo.trim();
+    if trimmed.is_empty() || trimmed.len() > 100 {
+        return Err(GitHubToolError::InvalidParams(format!(
+            "parameter 'repo' ('{trimmed}') must be 1..=100 characters"
+        )));
+    }
+    if trimmed.starts_with('-')
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains("..")
+    {
+        return Err(GitHubToolError::InvalidParams(format!(
+            "parameter 'repo' ('{trimmed}') contains disallowed prefix or traversal sequence"
+        )));
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+    {
+        return Err(GitHubToolError::InvalidParams(format!(
+            "parameter 'repo' ('{trimmed}') must match [A-Za-z0-9_.-]"
+        )));
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Validate a git branch or ref name (`DD-34-4`): non-empty, <= 200 chars, no leading `-`,
+/// no `..`, whitespace, `\0`, `~`, `^`, `:`, `?`, `*`, `[`, `\`, or control chars.
+pub fn validate_git_ref_or_branch(raw: &str, field: &str) -> Result<String, GitHubToolError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 200 {
+        return Err(GitHubToolError::InvalidParams(format!(
+            "parameter '{field}' ('{trimmed}') must be 1..=200 characters"
+        )));
+    }
+    if trimmed.starts_with('-')
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('.')
+        || trimmed.ends_with('/')
+        || trimmed.ends_with('.')
+        || trimmed.ends_with(".lock")
+        || trimmed.contains("..")
+        || trimmed.contains("//")
+        || trimmed.contains("@{")
+    {
+        return Err(GitHubToolError::InvalidParams(format!(
+            "parameter '{field}' ('{trimmed}') is not a valid git ref or branch name"
+        )));
+    }
+    if trimmed.chars().any(|c| {
+        c.is_whitespace()
+            || c.is_control()
+            || matches!(c, '\0' | '~' | '^' | ':' | '?' | '*' | '[' | '\\')
+    }) {
+        return Err(GitHubToolError::InvalidParams(format!(
+            "parameter '{field}' ('{trimmed}') contains disallowed git ref characters"
+        )));
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Validate a repository-relative path (`DD-34-4`).
+///
+/// When `allow_root == true` (`gh_repo_read`), `""` or `"/"` normalizes to `""`.
+/// Always rejects leading `/` (except lone `"/"` when `allow_root`), `\`, `\0`, `..`, `.`,
+/// and `.git` segments.
+pub fn validate_repo_relpath(
+    raw: &str,
+    allow_root: bool,
+    field: &str,
+) -> Result<String, GitHubToolError> {
+    let trimmed = raw.trim();
+    if allow_root && (trimmed.is_empty() || trimmed == "/") {
+        return Ok(String::new());
+    }
+    if trimmed.is_empty() {
+        return Err(GitHubToolError::InvalidParams(format!(
+            "parameter '{field}' must not be empty"
+        )));
+    }
+    if trimmed.starts_with('/') || trimmed.contains('\\') || trimmed.chars().any(char::is_control) {
+        return Err(GitHubToolError::InvalidParams(format!(
+            "parameter '{field}' ('{trimmed}') must be a relative repository path"
+        )));
+    }
+
+    let normalized = if allow_root {
+        trimmed.trim_end_matches('/')
+    } else {
+        if trimmed.ends_with('/') {
+            return Err(GitHubToolError::InvalidParams(format!(
+                "parameter '{field}' ('{trimmed}') must be a file path, not a directory"
+            )));
+        }
+        trimmed
+    };
+
+    if normalized.is_empty() {
+        return Err(GitHubToolError::InvalidParams(format!(
+            "parameter '{field}' must not be empty"
+        )));
+    }
+
+    for seg in normalized.split('/') {
+        if seg.is_empty()
+            || seg == "."
+            || seg == ".."
+            || seg.eq_ignore_ascii_case(".git")
+        {
+            return Err(GitHubToolError::InvalidParams(format!(
+                "parameter '{field}' ('{trimmed}') contains disallowed path segment '{seg}'"
+            )));
+        }
+    }
+
+    Ok(normalized.to_owned())
+}
+
+fn validate_sha_segment(sha: &str, field: &str) -> Result<(), GitHubToolError> {
+    if sha.is_empty()
+        || sha.len() > 100
+        || sha.starts_with('-')
+        || sha.contains('/')
+        || sha.contains('\\')
+        || sha.contains("..")
+        || sha.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(GitHubToolError::Domain(SplitFlowError::ProcessSupervision(
+            format!("invalid {field} returned by GitHub API: '{sha}'"),
+        )));
+    }
+    Ok(())
+}
+
+fn extract_ref_sha(parsed: &Value, ref_label: &str) -> Result<String, GitHubToolError> {
+    parsed
+        .get("object")
+        .and_then(|o| o.get("sha"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| {
+            GitHubToolError::Domain(SplitFlowError::ProcessSupervision(format!(
+                "GitHub ref response for '{ref_label}' missing object.sha"
+            )))
+        })
+}
+
+fn percent_encode_unreserved(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn encode_path_segments(path: &str) -> String {
+    path.split('/')
+        .map(percent_encode_unreserved)
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn encode_query_component(value: &str) -> String {
+    percent_encode_unreserved(value)
+}
+
+fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> (String, bool) {
+    if text.len() <= max_bytes {
+        return (text.to_owned(), false);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    (text[..end].to_owned(), true)
+}
+
+// ---------------------------------------------------------------------------
+// 9 Built-in Slim GitHub MCP Tool Definitions
+// ---------------------------------------------------------------------------
+
+fn schema_object(value: Value) -> Arc<JsonObject> {
+    let map = value
+        .as_object()
+        .cloned()
+        .expect("static MCP tool schema must be a JSON object");
+    Arc::new(map)
+}
+
+/// Build the 9 opt-in built-in slim GitHub control-plane MCP tool definitions
+/// aligned 1:1 with `contracts/mcp-tools.schema.json["optionalGithubTools"]` (`DD-34-4`).
+pub fn build_github_tool_definitions() -> Vec<Tool> {
+    vec![
+        Tool::new(
+            Cow::Borrowed("gh_issue_list"),
+            Cow::Borrowed("List or search repository issues with compact fields (number, title, state, labels, updatedAt, url)."),
+            schema_object(json!({
+                "type": "object",
+                "properties": {
+                    "owner": { "type": "string", "description": "Optional GitHub owner/org; defaults to configured single allowed owner." },
+                    "repo": { "type": "string", "description": "GitHub repository name." },
+                    "state": { "type": "string", "enum": ["open", "closed", "all"], "default": "open" },
+                    "search": { "type": "string", "description": "Optional GitHub issue search query." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 20 }
+                },
+                "required": ["repo"]
+            })),
+        ),
+        Tool::new(
+            Cow::Borrowed("gh_issue_read"),
+            Cow::Borrowed("Read a single GitHub issue's metadata, body, labels, and optional comments."),
+            schema_object(json!({
+                "type": "object",
+                "properties": {
+                    "owner": { "type": "string" },
+                    "repo": { "type": "string" },
+                    "issue_number": { "type": "integer", "minimum": 1 },
+                    "include_comments": { "type": "boolean", "default": true }
+                },
+                "required": ["repo", "issue_number"]
+            })),
+        ),
+        Tool::new(
+            Cow::Borrowed("gh_issue_write"),
+            Cow::Borrowed("Create a new GitHub issue or update an existing issue's title, body, state, state_reason, or labels."),
+            schema_object(json!({
+                "type": "object",
+                "properties": {
+                    "owner": { "type": "string" },
+                    "repo": { "type": "string" },
+                    "action": { "type": "string", "enum": ["create", "update"] },
+                    "issue_number": { "type": "integer", "minimum": 1 },
+                    "title": { "type": "string" },
+                    "body": { "type": "string" },
+                    "state": { "type": "string", "enum": ["open", "closed"] },
+                    "state_reason": { "type": "string", "enum": ["completed", "not_planned"] },
+                    "labels": { "type": "array", "items": { "type": "string" } }
+                },
+                "required": ["repo", "action"]
+            })),
+        ),
+        Tool::new(
+            Cow::Borrowed("gh_issue_comment"),
+            Cow::Borrowed("Post a comment on a GitHub issue or pull request."),
+            schema_object(json!({
+                "type": "object",
+                "properties": {
+                    "owner": { "type": "string" },
+                    "repo": { "type": "string" },
+                    "issue_number": { "type": "integer", "minimum": 1 },
+                    "body": { "type": "string" }
+                },
+                "required": ["repo", "issue_number", "body"]
+            })),
+        ),
+        Tool::new(
+            Cow::Borrowed("gh_repo_read"),
+            Cow::Borrowed("Read a repository text file (decoded UTF-8 inline) or list a directory at an optional git ref."),
+            schema_object(json!({
+                "type": "object",
+                "properties": {
+                    "owner": { "type": "string" },
+                    "repo": { "type": "string" },
+                    "path": { "type": "string", "default": "" },
+                    "ref_name": { "type": "string" },
+                    "max_bytes": { "type": "integer", "minimum": 1024, "maximum": 262144, "default": 131072 }
+                },
+                "required": ["repo"]
+            })),
+        ),
+        Tool::new(
+            Cow::Borrowed("gh_branch_push"),
+            Cow::Borrowed("Atomically commit one or more UTF-8 files to a new or existing remote branch via the GitHub Git Data API in one call."),
+            schema_object(json!({
+                "type": "object",
+                "properties": {
+                    "owner": { "type": "string" },
+                    "repo": { "type": "string" },
+                    "branch": { "type": "string" },
+                    "message": { "type": "string" },
+                    "files": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "path": { "type": "string" },
+                                "content": { "type": "string" }
+                            },
+                            "required": ["path", "content"]
+                        }
+                    },
+                    "base_branch": { "type": "string", "default": "main" },
+                    "create_branch": { "type": "boolean", "default": true }
+                },
+                "required": ["repo", "branch", "message", "files"]
+            })),
+        ),
+        Tool::new(
+            Cow::Borrowed("gh_pr_create"),
+            Cow::Borrowed("Create a GitHub pull request."),
+            schema_object(json!({
+                "type": "object",
+                "properties": {
+                    "owner": { "type": "string" },
+                    "repo": { "type": "string" },
+                    "title": { "type": "string" },
+                    "head": { "type": "string" },
+                    "base": { "type": "string", "default": "main" },
+                    "body": { "type": "string", "default": "" },
+                    "draft": { "type": "boolean", "default": false }
+                },
+                "required": ["repo", "title", "head"]
+            })),
+        ),
+        Tool::new(
+            Cow::Borrowed("gh_pr_read"),
+            Cow::Borrowed("Inspect a pull request in one call: metadata, mergeability, reviews, review comments, and optional bounded diff."),
+            schema_object(json!({
+                "type": "object",
+                "properties": {
+                    "owner": { "type": "string" },
+                    "repo": { "type": "string" },
+                    "pull_number": { "type": "integer", "minimum": 1 },
+                    "include_diff": { "type": "boolean", "default": true },
+                    "include_reviews": { "type": "boolean", "default": true },
+                    "max_diff_bytes": { "type": "integer", "minimum": 1024, "maximum": 262144, "default": 65536 }
+                },
+                "required": ["repo", "pull_number"]
+            })),
+        ),
+        Tool::new(
+            Cow::Borrowed("gh_pr_merge"),
+            Cow::Borrowed("Merge a pull request (squash default) and optionally delete the head branch ref."),
+            schema_object(json!({
+                "type": "object",
+                "properties": {
+                    "owner": { "type": "string" },
+                    "repo": { "type": "string" },
+                    "pull_number": { "type": "integer", "minimum": 1 },
+                    "merge_method": { "type": "string", "enum": ["squash", "merge", "rebase"], "default": "squash" },
+                    "commit_title": { "type": "string" },
+                    "commit_message": { "type": "string" },
+                    "expected_head_sha": { "type": "string" },
+                    "delete_branch": { "type": "boolean", "default": true }
+                },
+                "required": ["repo", "pull_number"]
+            })),
+        ),
+    ]
+}

@@ -978,6 +978,57 @@ async fn tc05_doctor_diagnostics_and_secret_redaction() {
     );
 }
 
+/// TC-34-08: `splitflowd doctor` validates `SPLITFLOW_GH_BIN` when built-in GitHub tools are enabled.
+#[tokio::test]
+async fn tc_34_08_doctor_validates_gh_bin_when_builtin_github_tools_enabled() {
+    let fixture = GitFixture::new("#!/bin/sh\nexit 0\n");
+
+    // (a) Missing /nonexistent/gh -> local_toolchains Fail mentioning gh
+    let mut missing_gh_env = fixture.base_env("http://127.0.0.1:8765");
+    missing_gh_env.insert("SPLITFLOW_ENABLE_BUILTIN_GITHUB_TOOLS".into(), "true".into());
+    missing_gh_env.insert("SPLITFLOW_GH_BIN".into(), "/nonexistent/gh".into());
+    let missing_cfg = DaemonConfig::from_lookup(|k| missing_gh_env.get(k).cloned()).unwrap();
+    let missing_report = run_doctor(&missing_cfg, true).await;
+    let missing_toolchains = missing_report
+        .checks
+        .iter()
+        .find(|c| c.name == "local_toolchains")
+        .expect("local_toolchains check present");
+    assert_eq!(missing_toolchains.severity, CheckSeverity::Fail);
+    assert!(
+        missing_toolchains.detail.contains("gh"),
+        "expected failure detail to mention gh, got: {}",
+        missing_toolchains.detail
+    );
+
+    // (b) Executable fake gh script -> local_toolchains != Fail and summary contains "gh("
+    let fake_gh_dir = TempDir::new().unwrap();
+    let fake_gh = fake_gh_dir.path().join("gh");
+    fs::write(&fake_gh, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&fake_gh, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut ok_gh_env = fixture.base_env("http://127.0.0.1:8765");
+    ok_gh_env.insert("SPLITFLOW_ENABLE_BUILTIN_GITHUB_TOOLS".into(), "true".into());
+    ok_gh_env.insert("SPLITFLOW_GH_BIN".into(), fake_gh.display().to_string());
+    let ok_cfg = DaemonConfig::from_lookup(|k| ok_gh_env.get(k).cloned()).unwrap();
+    let ok_report = run_doctor(&ok_cfg, true).await;
+    let ok_toolchains = ok_report
+        .checks
+        .iter()
+        .find(|c| c.name == "local_toolchains")
+        .expect("local_toolchains check present");
+    assert_ne!(
+        ok_toolchains.severity,
+        CheckSeverity::Fail,
+        "expected local_toolchains not to fail: {ok_toolchains:?}"
+    );
+    assert!(
+        ok_toolchains.summary.contains("gh("),
+        "expected local_toolchains summary to include 'gh(', got: {}",
+        ok_toolchains.summary
+    );
+}
+
 /// TC-06: `print-launchd` XML escaping, `--caffeinate` wrapper, and relative-path rejection.
 #[test]
 fn tc06_print_launchd_xml_escaping_caffeinate_and_relative_rejection() {

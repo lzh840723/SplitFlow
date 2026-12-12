@@ -107,7 +107,14 @@
         "type": "object",
         "properties": {
           "job_id": { "type": "string" },
-          "tail_lines": { "type": "integer", "default": 40, "maximum": 200 }
+          "tail_lines": { "type": "integer", "default": 40, "maximum": 200 },
+          "wait_seconds": {
+            "type": "integer",
+            "default": 0,
+            "minimum": 0,
+            "maximum": 30,
+            "description": "Optional server-side long-poll duration in seconds (0..=30) before returning if the job is still QUEUED or RUNNING."
+          }
         },
         "required": ["job_id"]
       }
@@ -123,6 +130,173 @@
           "reason": { "type": "string", "default": "user_requested" }
         },
         "required": ["job_id"]
+      }
+    }
+  ],
+  "optionalGithubTools": [
+    {
+      "name": "gh_issue_list",
+      "channel": "github_control_plane",
+      "description": "List or search repository issues with compact fields (number, title, state, labels, updatedAt, url).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "owner": { "type": "string", "description": "Optional GitHub owner/org; defaults to configured single allowed owner." },
+          "repo": { "type": "string", "description": "GitHub repository name." },
+          "state": { "type": "string", "enum": ["open", "closed", "all"], "default": "open" },
+          "search": { "type": "string", "description": "Optional GitHub issue search query." },
+          "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 20 }
+        },
+        "required": ["repo"]
+      }
+    },
+    {
+      "name": "gh_issue_read",
+      "channel": "github_control_plane",
+      "description": "Read a single GitHub issue's metadata, body, labels, and optional comments.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "owner": { "type": "string" },
+          "repo": { "type": "string" },
+          "issue_number": { "type": "integer", "minimum": 1 },
+          "include_comments": { "type": "boolean", "default": true }
+        },
+        "required": ["repo", "issue_number"]
+      }
+    },
+    {
+      "name": "gh_issue_write",
+      "channel": "github_control_plane",
+      "description": "Create a new GitHub issue or update an existing issue's title, body, state, state_reason, or labels.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "owner": { "type": "string" },
+          "repo": { "type": "string" },
+          "action": { "type": "string", "enum": ["create", "update"] },
+          "issue_number": { "type": "integer", "minimum": 1 },
+          "title": { "type": "string" },
+          "body": { "type": "string" },
+          "state": { "type": "string", "enum": ["open", "closed"] },
+          "state_reason": { "type": "string", "enum": ["completed", "not_planned"] },
+          "labels": { "type": "array", "items": { "type": "string" } }
+        },
+        "required": ["repo", "action"]
+      }
+    },
+    {
+      "name": "gh_issue_comment",
+      "channel": "github_control_plane",
+      "description": "Post a comment on a GitHub issue or pull request.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "owner": { "type": "string" },
+          "repo": { "type": "string" },
+          "issue_number": { "type": "integer", "minimum": 1 },
+          "body": { "type": "string" }
+        },
+        "required": ["repo", "issue_number", "body"]
+      }
+    },
+    {
+      "name": "gh_repo_read",
+      "channel": "github_control_plane",
+      "description": "Read a repository text file (decoded UTF-8 inline) or list a directory at an optional git ref.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "owner": { "type": "string" },
+          "repo": { "type": "string" },
+          "path": { "type": "string", "default": "" },
+          "ref_name": { "type": "string" },
+          "max_bytes": { "type": "integer", "minimum": 1024, "maximum": 262144, "default": 131072 }
+        },
+        "required": ["repo"]
+      }
+    },
+    {
+      "name": "gh_branch_push",
+      "channel": "github_control_plane",
+      "description": "Atomically commit one or more UTF-8 files to a new or existing remote branch via the GitHub Git Data API in one call.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "owner": { "type": "string" },
+          "repo": { "type": "string" },
+          "branch": { "type": "string" },
+          "message": { "type": "string" },
+          "files": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "properties": {
+                "path": { "type": "string" },
+                "content": { "type": "string" }
+              },
+              "required": ["path", "content"]
+            }
+          },
+          "base_branch": { "type": "string", "default": "main" },
+          "create_branch": { "type": "boolean", "default": true }
+        },
+        "required": ["repo", "branch", "message", "files"]
+      }
+    },
+    {
+      "name": "gh_pr_create",
+      "channel": "github_control_plane",
+      "description": "Create a GitHub pull request.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "owner": { "type": "string" },
+          "repo": { "type": "string" },
+          "title": { "type": "string" },
+          "head": { "type": "string" },
+          "base": { "type": "string", "default": "main" },
+          "body": { "type": "string", "default": "" },
+          "draft": { "type": "boolean", "default": false }
+        },
+        "required": ["repo", "title", "head"]
+      }
+    },
+    {
+      "name": "gh_pr_read",
+      "channel": "github_control_plane",
+      "description": "Inspect a pull request in one call: metadata, mergeability, reviews, review comments, and optional bounded diff.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "owner": { "type": "string" },
+          "repo": { "type": "string" },
+          "pull_number": { "type": "integer", "minimum": 1 },
+          "include_diff": { "type": "boolean", "default": true },
+          "include_reviews": { "type": "boolean", "default": true },
+          "max_diff_bytes": { "type": "integer", "minimum": 1024, "maximum": 262144, "default": 65536 }
+        },
+        "required": ["repo", "pull_number"]
+      }
+    },
+    {
+      "name": "gh_pr_merge",
+      "channel": "github_control_plane",
+      "description": "Merge a pull request (squash default) and optionally delete the head branch ref.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "owner": { "type": "string" },
+          "repo": { "type": "string" },
+          "pull_number": { "type": "integer", "minimum": 1 },
+          "merge_method": { "type": "string", "enum": ["squash", "merge", "rebase"], "default": "squash" },
+          "commit_title": { "type": "string" },
+          "commit_message": { "type": "string" },
+          "expected_head_sha": { "type": "string" },
+          "delete_branch": { "type": "boolean", "default": true }
+        },
+        "required": ["repo", "pull_number"]
       }
     }
   ]

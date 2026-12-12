@@ -131,8 +131,16 @@ flowchart TB
 | **通道二：测试与画面** | `run_integration_probe` | 异步 (`job_id`) | 启动真实应用宿主（Electron CDP / Web / CLI / Server），执行冒烟断言、抓截图与全链路日志 |
 | **通道二：测试与画面** | `dispatch_local_gemini_gui` | 异步 (`job_id`) | （可选）通过 GUI 桥接驱动本机 `Gemini for macOS` 执行探索性画面交互测试并回收报告 |
 | **通道三：编码与控制** | `dispatch_coder_job` | 异步 (`job_id`) | 在指定隔离 worktree 中唤醒无头编码引擎（默认 `agy -p`），强制校验 `CoderTaskSpec::validate_contract()` |
-| **通道三：编码与控制** | `poll_job` | 同步 | 查询任意异步任务的运行状态、阶段进度、已修改文件清单、截图产物及尾部日志 |
+| **通道三：编码与控制** | `poll_job` | 同步 / 短长轮询 | 查询任意异步任务的运行状态、阶段进度、已修改文件清单、截图产物及尾部日志；支持可选 `wait_seconds`（`0..=30`，推荐 `20`）服务端长轮询并在终态立即返回 |
 | **通道三：编码与控制** | `stop_job` | 同步 | 向指定 `job_id` 的后台进程组发送 `SIGTERM`/`SIGKILL` 熔断中止，并清理残留测试子进程 |
+
+### 5.1.1 可选单 MCP 模式：内置精简 GitHub 控制面（通道零 `gh_*`）
+
+在 `~/.splitflow/.env` 中开启 `SPLITFLOW_ENABLE_BUILTIN_GITHUB_TOOLS=true`（并确认本机 `gh auth status` 已登录、`SPLITFLOW_ALLOWED_GITHUB_OWNERS` / `SPLITFLOW_ALLOWED_GITHUB_USERS` 已配置白名单）后，`splitflowd` 会在 `tools/list` 中额外暴露 9 个精简 GitHub 工具（总计 17 个工具，完整 Schema 见 [`contracts/mcp-tools.schema.json`](contracts/mcp-tools.schema.json) 的 `optionalGithubTools`），并结合 MCP `InitializeResult.instructions` 自动引导手机端 Gemini 完成端到端闭环，无需再额外挂载独立的 GitHub MCP：
+
+- **Issue 管理**：`gh_issue_list`、`gh_issue_read`、`gh_issue_write`、`gh_issue_comment`
+- **仓库与原子推送**：`gh_repo_read`（直接内联解码 UTF-8 文本或列目录）、`gh_branch_push`（单次调用通过 Git Data API 原子建分支并提交多文件）
+- **PR 评审与合并**：`gh_pr_create`、`gh_pr_read`（一次聚合元数据 + Review + 截断保护 Diff）、`gh_pr_merge`（默认 Squash 并可选清理远端分支）
 
 ### 5.2 核心可插拔 Rust Traits (`splitflow-core::traits`)
 

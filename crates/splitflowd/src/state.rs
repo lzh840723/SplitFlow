@@ -9,6 +9,7 @@ use splitflow_core::{
 };
 
 use crate::config::DaemonConfig;
+use crate::github_tools::GitHubControlPlaneAdapter;
 use crate::shutdown::ShutdownHook;
 
 /// Maximum number of active job IDs tracked in memory for shutdown reclamation (`DD-2`).
@@ -51,7 +52,7 @@ impl From<CoderEngineKind> for CoderEngineKey {
     }
 }
 
-/// Dependency-injection container for all pluggable SplitFlow adapters (`DD-2`).
+/// Dependency-injection container for all pluggable SplitFlow adapters (`DD-2`, `DD-34-4`).
 pub struct GatewayAdapters {
     pub auth_guard: Arc<dyn AuthGuardAdapter>,
     pub workspace_manager: Arc<dyn WorkspaceManagerAdapter>,
@@ -61,6 +62,7 @@ pub struct GatewayAdapters {
     pub job_supervisor: Arc<dyn JobSupervisor>,
     pub notification_hook: Arc<dyn NotificationHookAdapter>,
     pub shutdown_hook: Option<Arc<dyn ShutdownHook>>,
+    pub github_control_plane: Option<Arc<dyn GitHubControlPlaneAdapter>>,
 }
 
 impl GatewayAdapters {
