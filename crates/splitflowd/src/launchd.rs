@@ -110,17 +110,23 @@ pub fn render_launchd_plist(options: &LaunchdOptions) -> SplitFlowResult<String>
         args_xml.push_str(&format!("        <string>{}</string>\n", xml_escape(arg)));
     }
 
+    let valid_home = options
+        .home_dir
+        .as_deref()
+        .and_then(|home| validate_abs_path(home, "HOME").ok());
+    let path_env = match &valid_home {
+        Some(home_str) => format!("{home_str}/.cargo/bin:{DEFAULT_LAUNCHD_PATH_ENV}"),
+        None => DEFAULT_LAUNCHD_PATH_ENV.to_owned(),
+    };
     let mut env_xml = format!(
         "        <key>PATH</key>\n        <string>{}</string>\n",
-        xml_escape(DEFAULT_LAUNCHD_PATH_ENV)
+        xml_escape(&path_env)
     );
-    if let Some(home) = &options.home_dir {
-        if let Ok(home_str) = validate_abs_path(home, "HOME") {
-            env_xml.push_str(&format!(
-                "        <key>HOME</key>\n        <string>{}</string>\n",
-                xml_escape(&home_str)
-            ));
-        }
+    if let Some(home_str) = valid_home {
+        env_xml.push_str(&format!(
+            "        <key>HOME</key>\n        <string>{}</string>\n",
+            xml_escape(&home_str)
+        ));
     }
 
     let _ = log_dir_str;

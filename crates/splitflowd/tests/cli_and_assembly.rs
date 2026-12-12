@@ -1050,7 +1050,19 @@ fn tc06_print_launchd_xml_escaping_caffeinate_and_relative_rejection() {
     assert!(plist.contains("<key>RunAtLoad</key>\n    <true/>"));
     assert!(plist.contains("<key>KeepAlive</key>\n    <true/>"));
     assert!(plist.contains("<key>PATH</key>"));
+    assert!(plist.contains(
+        "<key>PATH</key>\n        <string>/Users/dev/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>"
+    ));
     assert!(!plist.contains("/usr/bin/caffeinate"));
+
+    let mut no_home_opts = opts.clone();
+    no_home_opts.home_dir = None;
+    let no_home_plist =
+        render_launchd_plist(&no_home_opts).expect("render plist without home_dir");
+    assert!(no_home_plist.contains(
+        "<key>PATH</key>\n        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>"
+    ));
+    assert!(!no_home_plist.contains(".cargo/bin"));
 
     let mut caff_opts = opts.clone();
     caff_opts.caffeinate = true;
