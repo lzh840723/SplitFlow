@@ -9,6 +9,7 @@ pub mod auth_middleware;
 pub mod cli;
 pub mod config;
 pub mod doctor;
+pub mod github_tools;
 pub mod launchd;
 pub mod mcp_router;
 pub mod oauth_routes;
@@ -30,6 +31,11 @@ pub use config::{
 pub use doctor::{
     run_doctor, run_doctor_from_lookup, CheckSeverity, DoctorCheck, DoctorReport,
 };
+pub use github_tools::{
+    build_github_tool_definitions, is_github_tool_name, validate_git_ref_or_branch,
+    validate_repo_name, validate_repo_relpath, GhCliControlPlane, GitHubControlPlaneAdapter,
+    GitHubToolError, GITHUB_TOOL_NAMES, GH_CLI_TIMEOUT_SECONDS,
+};
 pub use launchd::{render_launchd_plist, write_launchd_plist, xml_escape, LaunchdOptions};
 pub use mcp_router::{
     build_router, build_router_with_oauth, serve_gateway_with_oauth_and_shutdown,
@@ -42,5 +48,6 @@ pub use state::{CoderEngineKey, GatewayAdapters, GatewayState};
 pub use tools::{
     build_tool_definitions, DispatchCoderJobArgs, DispatchLocalGeminiGuiArgs, PollJobArgs,
     RunIntegrationProbeArgs, SplitFlowMcpHandler, StopJobArgs, WireCoderEngine, WireRuntimeKind,
-    WorkspaceCleanupArgs, WorkspaceInspectArgs, WorkspacePrepareArgs,
+    WorkspaceCleanupArgs, WorkspaceInspectArgs, WorkspacePrepareArgs, MAX_POLL_WAIT_SECONDS,
+    SPLITFLOW_MCP_INSTRUCTIONS,
 };

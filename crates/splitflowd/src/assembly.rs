@@ -27,6 +27,7 @@ use tracing::warn;
 use url::Url;
 
 use crate::config::{AuthProviderKind, DaemonConfig, IngressMode, NotifyProviderKind};
+use crate::github_tools::{GhCliControlPlane, GitHubControlPlaneAdapter};
 use crate::shutdown::ShutdownHook;
 use crate::state::{CoderEngineKey, GatewayAdapters};
 
@@ -654,6 +655,13 @@ pub fn build_production_adapters_with_auth_guard(
         None
     };
 
+    let github_control_plane: Option<Arc<dyn GitHubControlPlaneAdapter>> =
+        if config.enable_builtin_github_tools {
+            Some(Arc::new(GhCliControlPlane::new(config)))
+        } else {
+            None
+        };
+
     let adapters = GatewayAdapters {
         auth_guard,
         workspace_manager,
@@ -663,6 +671,7 @@ pub fn build_production_adapters_with_auth_guard(
         job_supervisor: composite_supervisor,
         notification_hook,
         shutdown_hook: Some(shutdown_hook),
+        github_control_plane,
     };
 
     Ok((adapters, oauth_guard_for_http))

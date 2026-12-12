@@ -240,7 +240,19 @@ fn check_local_toolchains(config: &DaemonConfig) -> DoctorCheck {
         }
     }
 
-    // 3. Optional tunnel binary matching ingress mode
+    // 3. Optional built-in GitHub CLI (`gh`) when Channel 0 is enabled (`DD-34-5`)
+    if config.enable_builtin_github_tools {
+        if resolve_executable(&config.gh_bin).is_some() {
+            ok_bins.push(format!("gh({})", config.gh_bin.display()));
+        } else {
+            failures.push(format!(
+                "built-in GitHub CLI 'gh' not found or not executable at '{}' (required when SPLITFLOW_ENABLE_BUILTIN_GITHUB_TOOLS=true)",
+                config.gh_bin.display()
+            ));
+        }
+    }
+
+    // 4. Optional tunnel binary matching ingress mode
     match config.ingress_mode {
         IngressMode::Tailscale => {
             if resolve_executable(Path::new("tailscale")).is_some() {

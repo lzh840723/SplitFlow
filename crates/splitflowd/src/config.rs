@@ -111,7 +111,7 @@ impl NotifyProviderKind {
     }
 }
 
-/// Typed, fail-closed daemon configuration covering all 21 keys in `.env.example`.
+/// Typed, fail-closed daemon configuration covering all sections in `.env.example`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DaemonConfig {
     // Section 1: MCP Server Binding
@@ -162,6 +162,12 @@ pub struct DaemonConfig {
     pub notify_bearer_token: Option<RedactedSecret>,
     pub notify_line_to: Option<String>,
     pub notify_telegram_chat_id: Option<String>,
+
+    // Section 8: Built-in Slim GitHub Control Plane (Channel 0)
+    pub enable_builtin_github_tools: bool,
+    pub gh_bin: PathBuf,
+    pub github_default_owner: Option<String>,
+    pub allowed_github_owners: Vec<String>,
 }
 
 impl DaemonConfig {
@@ -239,7 +245,7 @@ impl DaemonConfig {
         let github_oauth_client_id = get_nonempty(&get, "GITHUB_OAUTH_CLIENT_ID");
         let github_oauth_client_secret =
             get_nonempty(&get, "GITHUB_OAUTH_CLIENT_SECRET").map(RedactedSecret::new);
-        let allowed_github_users = get_nonempty(&get, "SPLITFLOW_ALLOWED_GITHUB_USERS")
+        let allowed_github_users: Vec<String> = get_nonempty(&get, "SPLITFLOW_ALLOWED_GITHUB_USERS")
             .map(|raw| {
                 raw.split(',')
                     .map(str::trim)
@@ -390,6 +396,60 @@ impl DaemonConfig {
             }
         }
 
+        // Section 8: Built-in Slim GitHub Control Plane (Channel 0)
+        let enable_builtin_github_tools = parse_bool(
+            get_nonempty(&get, "SPLITFLOW_ENABLE_BUILTIN_GITHUB_TOOLS").as_deref(),
+            "SPLITFLOW_ENABLE_BUILTIN_GITHUB_TOOLS",
+            false,
+        )?;
+
+        let gh_bin_raw = get_nonempty(&get, "SPLITFLOW_GH_BIN").unwrap_or_else(|| "gh".into());
+        let gh_bin = expand_tilde_path(&gh_bin_raw, "SPLITFLOW_GH_BIN", &get)?;
+
+        let allowed_github_owners: Vec<String> =
+            get_nonempty(&get, "SPLITFLOW_ALLOWED_GITHUB_OWNERS")
+                .map(|raw| {
+                    raw.split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+
+        for owner in &allowed_github_owners {
+            validate_github_identifier(owner, "SPLITFLOW_ALLOWED_GITHUB_OWNERS")?;
+        }
+
+        let effective_owners: &[String] = if !allowed_github_owners.is_empty() {
+            &allowed_github_owners
+        } else {
+            &allowed_github_users
+        };
+
+        if enable_builtin_github_tools
+            && ingress_mode != IngressMode::Local
+            && effective_owners.is_empty()
+        {
+            return Err(SplitFlowError::ContractViolation(format!(
+                "SPLITFLOW_ENABLE_BUILTIN_GITHUB_TOOLS=true requires a non-empty SPLITFLOW_ALLOWED_GITHUB_OWNERS or SPLITFLOW_ALLOWED_GITHUB_USERS when SPLITFLOW_INGRESS_MODE={ingress_mode:?}"
+            )));
+        }
+
+        let github_default_owner = get_nonempty(&get, "SPLITFLOW_GITHUB_DEFAULT_OWNER");
+        if let Some(ref default_owner) = github_default_owner {
+            validate_github_identifier(default_owner, "SPLITFLOW_GITHUB_DEFAULT_OWNER")?;
+            if !effective_owners.is_empty()
+                && !effective_owners
+                    .iter()
+                    .any(|allowed| allowed.eq_ignore_ascii_case(default_owner))
+            {
+                return Err(SplitFlowError::ContractViolation(format!(
+                    "SPLITFLOW_GITHUB_DEFAULT_OWNER '{default_owner}' is not present in effective allowed GitHub owners"
+                )));
+            }
+        }
+
         Ok(Self {
             bind_ip,
             port,
@@ -426,7 +486,57 @@ impl DaemonConfig {
             notify_bearer_token,
             notify_line_to,
             notify_telegram_chat_id,
+            enable_builtin_github_tools,
+            gh_bin,
+            github_default_owner,
+            allowed_github_owners,
         })
+    }
+
+    /// Effective allowlist of GitHub owners/organizations for built-in `gh_*` tools (`DD-34-3`).
+    pub fn effective_allowed_github_owners(&self) -> Vec<String> {
+        if !self.allowed_github_owners.is_empty() {
+            self.allowed_github_owners.clone()
+        } else {
+            self.allowed_github_users.clone()
+        }
+    }
+
+    /// Resolve and authorize the target GitHub owner/organization (`DD-34-3`).
+    pub fn resolve_github_owner(&self, explicit_owner: Option<&str>) -> SplitFlowResult<String> {
+        let effective = self.effective_allowed_github_owners();
+        let candidate = match explicit_owner.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(owner) => owner.to_owned(),
+            None => match self
+                .github_default_owner
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(owner) => owner.to_owned(),
+                None if effective.len() == 1 => effective[0].clone(),
+                None => {
+                    return Err(SplitFlowError::ContractViolation(
+                        "parameter 'owner' is required when multiple or zero GitHub owners are configured"
+                            .into(),
+                    ));
+                }
+            },
+        };
+
+        validate_resolved_github_owner(&candidate)?;
+
+        if !effective.is_empty()
+            && !effective
+                .iter()
+                .any(|allowed| allowed.eq_ignore_ascii_case(&candidate))
+        {
+            return Err(SplitFlowError::Unauthorized(format!(
+                "GitHub owner '{candidate}' is not in SPLITFLOW_ALLOWED_GITHUB_OWNERS"
+            )));
+        }
+
+        Ok(candidate)
     }
 
     /// Canonical RFC 9728 protected resource identifier: `<public_base_url><mcp_path>`.
@@ -632,4 +742,58 @@ fn parse_coder_engine(raw: &str) -> SplitFlowResult<CoderEngineKind> {
             "unsupported SPLITFLOW_CODER_ENGINE '{other}'; expected one of: agy, claude, codex, custom"
         ))),
     }
+}
+
+/// Validate a GitHub username/organization identifier against `^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$`.
+pub(crate) fn validate_github_identifier(raw: &str, field_name: &str) -> SplitFlowResult<()> {
+    let bytes = raw.as_bytes();
+    if bytes.is_empty() || bytes.len() > 39 {
+        return Err(SplitFlowError::ContractViolation(format!(
+            "{field_name} entry '{raw}' must be 1..=39 characters"
+        )));
+    }
+    if !bytes[0].is_ascii_alphanumeric() {
+        return Err(SplitFlowError::ContractViolation(format!(
+            "{field_name} entry '{raw}' must start with an ASCII alphanumeric character"
+        )));
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+    {
+        return Err(SplitFlowError::ContractViolation(format!(
+            "{field_name} entry '{raw}' contains disallowed characters; expected [A-Za-z0-9-]"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate a resolved GitHub owner identifier before invoking `gh` (`DD-34-3`).
+pub(crate) fn validate_resolved_github_owner(raw: &str) -> SplitFlowResult<()> {
+    let bytes = raw.as_bytes();
+    if bytes.is_empty() || bytes.len() > 39 {
+        return Err(SplitFlowError::ContractViolation(format!(
+            "GitHub owner '{raw}' must be 1..=39 characters"
+        )));
+    }
+    if raw.starts_with('-')
+        || raw == "."
+        || raw == ".."
+        || raw.contains("..")
+        || raw.contains('/')
+        || raw.contains('\\')
+    {
+        return Err(SplitFlowError::ContractViolation(format!(
+            "GitHub owner '{raw}' contains disallowed path or flag characters"
+        )));
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(SplitFlowError::ContractViolation(format!(
+            "GitHub owner '{raw}' contains disallowed characters; expected [A-Za-z0-9_.-]"
+        )));
+    }
+    Ok(())
 }

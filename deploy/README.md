@@ -6,7 +6,25 @@ Five-minute setup to expose your local macOS `splitflowd` Streamable HTTP MCP da
 
 Copy `.env.example` to `~/.splitflow/.env`, fill in your GitHub OAuth App credentials, `SPLITFLOW_ALLOWED_GITHUB_USERS`, `SPLITFLOW_ALLOWED_REDIRECT_URIS`, `SPLITFLOW_JWT_SIGNING_SECRET` (>= 32 bytes), and `SPLITFLOW_REPO_ROOTS`.
 
-Verify local security invariants and toolchains before starting:
+### Optional: Single-MCP Mode (Built-in Slim `gh_*` GitHub Tools)
+
+To run the full SplitFlow workflow in mobile/web Gemini with **only** `@Splitflowd` (no separate GitHub MCP required):
+
+1. Authenticate the local GitHub CLI on your Mac and verify it is logged in:
+   ```bash
+   gh auth status
+   ```
+2. Enable Channel 0 in `~/.splitflow/.env`:
+   ```dotenv
+   SPLITFLOW_ENABLE_BUILTIN_GITHUB_TOOLS=true
+   SPLITFLOW_GH_BIN=/opt/homebrew/bin/gh   # or `gh` if on launchd PATH
+   # Optional: restrict gh_* operations to specific owners/orgs (defaults to SPLITFLOW_ALLOWED_GITHUB_USERS)
+   SPLITFLOW_ALLOWED_GITHUB_OWNERS=your-github-username
+   SPLITFLOW_GITHUB_DEFAULT_OWNER=your-github-username
+   ```
+3. `splitflowd` automatically injects concise 5-stage workflow instructions during MCP `initialize` and supports server-side long-polling via `poll_job(job_id, wait_seconds=20)` (`0..=30`s) to eliminate empty polling turns.
+
+Verify local security invariants and toolchains (including `gh` when built-in GitHub tools are enabled) before starting:
 
 ```bash
 splitflowd doctor --env-file ~/.splitflow/.env --offline

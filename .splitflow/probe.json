@@ -1,0 +1,10 @@
+{
+  "cli": {
+    "start_command": [
+      "/bin/sh",
+      "-c",
+      "PATH=\"$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\" cargo run -p splitflowd --quiet -- \"$@\"",
+      "splitflowd-probe"
+    ]
+  }
+}

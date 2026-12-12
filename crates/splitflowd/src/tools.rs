@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
@@ -18,7 +19,29 @@ use splitflow_core::{
     JobStatus, SplitFlowError, WorktreeContext,
 };
 
+use crate::github_tools::{
+    build_github_tool_definitions, is_github_tool_name, GitHubToolError,
+};
 use crate::state::GatewayState;
+
+/// Concise SplitFlow 5-stage workflow instructions injected via MCP
+/// `InitializeResult.instructions` (`DD-34-1`, <= 1,200 bytes).
+pub const SPLITFLOW_MCP_INSTRUCTIONS: &str = "\
+SplitFlow 5-stage workflow (Cloud Brain + local macOS splitflowd):
+1. Issue: align scope & acceptance criteria, open structured GitHub Issue.
+2. dplan: author frozen docs/design/issue-<N>/{design.md,test-design.md,traceability.json,review.md} via docs-only PR (Refs #<N>) and merge to main.
+3. dtask: call workspace_prepare, then dispatch_coder_job with frozen spec_path and strict allowed_paths; open implementation PR.
+4. DAccept: inspect PR diff/reviews and run run_integration_probe (0 Agy tokens); targeted hotfix + re-probe on failure.
+5. dclose: squash-merge PR, call workspace_cleanup, record summary, and close Issue.
+
+Hard invariants:
+- Never invoke dispatch_coder_job without frozen spec_path (docs/design/issue-<N>/design.md) and non-empty allowed_paths (excluding docs/design/).
+- Prefer poll_job with wait_seconds (15..=25) to wait server-side instead of rapid polling loops.
+- Never merge or close until run_integration_probe has uncaught_exceptions == [] and console_errors == [] and all PR reviews are resolved.
+- When built-in gh_* tools appear in tools/list, use them directly for all GitHub Issue/Repo/Branch/PR operations without a separate GitHub MCP server.";
+
+/// Maximum allowed `wait_seconds` for `poll_job` server-side long-polling (`DD-34-2`).
+pub const MAX_POLL_WAIT_SECONDS: u64 = 30;
 
 fn default_true() -> bool {
     true
@@ -138,6 +161,8 @@ pub struct PollJobArgs {
     pub job_id: String,
     #[serde(default = "default_poll_tail")]
     pub tail_lines: usize,
+    #[serde(default)]
+    pub wait_seconds: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -256,7 +281,14 @@ pub fn build_tool_definitions() -> Vec<Tool> {
                 "type": "object",
                 "properties": {
                     "job_id": { "type": "string" },
-                    "tail_lines": { "type": "integer", "default": 40, "maximum": 200 }
+                    "tail_lines": { "type": "integer", "default": 40, "maximum": 200 },
+                    "wait_seconds": {
+                        "type": "integer",
+                        "default": 0,
+                        "minimum": 0,
+                        "maximum": 30,
+                        "description": "Optional server-side long-poll duration in seconds (0..=30) before returning if the job is still QUEUED or RUNNING."
+                    }
                 },
                 "required": ["job_id"]
             })),
@@ -276,7 +308,8 @@ pub fn build_tool_definitions() -> Vec<Tool> {
     ]
 }
 
-/// RMCP `ServerHandler` implementation exposing all 8 SplitFlow three-channel tools.
+/// RMCP `ServerHandler` implementation exposing the 8 core SplitFlow three-channel tools
+/// and (when enabled) the 9 built-in slim `gh_*` GitHub control-plane tools.
 #[derive(Clone)]
 pub struct SplitFlowMcpHandler {
     state: Arc<GatewayState>,
@@ -285,9 +318,15 @@ pub struct SplitFlowMcpHandler {
 
 impl SplitFlowMcpHandler {
     pub fn new(state: Arc<GatewayState>) -> Self {
+        let mut tools = build_tool_definitions();
+        if state.config.enable_builtin_github_tools
+            || state.adapters.github_control_plane.is_some()
+        {
+            tools.extend(build_github_tool_definitions());
+        }
         Self {
             state,
-            tools: Arc::new(build_tool_definitions()),
+            tools: Arc::new(tools),
         }
     }
 
@@ -507,28 +546,60 @@ impl SplitFlowMcpHandler {
                 let args: PollJobArgs = parse_args(raw_args)?;
                 require_nonempty(&args.job_id, "job_id")?;
                 require_tail_lines(args.tail_lines)?;
+                if args.wait_seconds > MAX_POLL_WAIT_SECONDS {
+                    return Err(ErrorData::invalid_params(
+                        format!(
+                            "parameter 'wait_seconds' ({}) exceeds maximum {MAX_POLL_WAIT_SECONDS}",
+                            args.wait_seconds
+                        ),
+                        None,
+                    ));
+                }
 
-                match self
+                let mut snapshot = match self
                     .state
                     .adapters
                     .job_supervisor
                     .poll(&args.job_id, args.tail_lines)
                     .await
                 {
-                    Ok(snapshot) => {
-                        if matches!(
-                            snapshot.status,
-                            JobStatus::Succeeded
-                                | JobStatus::Failed
-                                | JobStatus::Stopped
-                                | JobStatus::TimedOut
-                        ) {
-                            self.state.untrack_active_job(&args.job_id);
+                    Ok(snap) => snap,
+                    Err(err) => return Ok(domain_error_result(err)),
+                };
+
+                if !is_terminal_status(snapshot.status) && args.wait_seconds > 0 {
+                    let deadline =
+                        tokio::time::Instant::now() + Duration::from_secs(args.wait_seconds);
+                    while tokio::time::Instant::now() < deadline {
+                        let remaining =
+                            deadline.saturating_duration_since(tokio::time::Instant::now());
+                        if remaining.is_zero() {
+                            break;
                         }
-                        ok_json(&snapshot)
+                        let step = std::cmp::min(Duration::from_millis(250), remaining);
+                        tokio::time::sleep(step).await;
+                        match self
+                            .state
+                            .adapters
+                            .job_supervisor
+                            .poll(&args.job_id, args.tail_lines)
+                            .await
+                        {
+                            Ok(next_snap) => {
+                                snapshot = next_snap;
+                                if is_terminal_status(snapshot.status) {
+                                    break;
+                                }
+                            }
+                            Err(err) => return Ok(domain_error_result(err)),
+                        }
                     }
-                    Err(err) => Ok(domain_error_result(err)),
                 }
+
+                if is_terminal_status(snapshot.status) {
+                    self.state.untrack_active_job(&args.job_id);
+                }
+                ok_json(&snapshot)
             }
             "stop_job" => {
                 let args: StopJobArgs = parse_args(raw_args)?;
@@ -549,6 +620,21 @@ impl SplitFlowMcpHandler {
                     Err(err) => Ok(domain_error_result(err)),
                 }
             }
+            tool_name if is_github_tool_name(tool_name) => {
+                let Some(gh) = &self.state.adapters.github_control_plane else {
+                    return Err(ErrorData::invalid_params(
+                        format!("unknown MCP tool '{tool_name}'"),
+                        None,
+                    ));
+                };
+                match gh.execute_gh_tool(tool_name, raw_args).await {
+                    Ok(val) => ok_json(&val),
+                    Err(GitHubToolError::InvalidParams(msg)) => {
+                        Err(ErrorData::invalid_params(msg, None))
+                    }
+                    Err(GitHubToolError::Domain(err)) => Ok(domain_error_result(err)),
+                }
+            }
             unknown => Err(ErrorData::invalid_params(
                 format!("unknown MCP tool '{unknown}'"),
                 None,
@@ -563,6 +649,7 @@ impl ServerHandler for SplitFlowMcpHandler {
         let mut info = ServerConfig::default();
         info.server_info = Implementation::new("splitflowd", env!("CARGO_PKG_VERSION"));
         info.capabilities = ServerCapabilities::builder().enable_tools().build();
+        info.instructions = Some(SPLITFLOW_MCP_INSTRUCTIONS.to_owned());
         info
     }
 
@@ -592,6 +679,13 @@ impl ServerHandler for SplitFlowMcpHandler {
             .await?;
         Ok(CallToolResponse::from(result))
     }
+}
+
+fn is_terminal_status(status: JobStatus) -> bool {
+    matches!(
+        status,
+        JobStatus::Succeeded | JobStatus::Failed | JobStatus::Stopped | JobStatus::TimedOut
+    )
 }
 
 fn parse_args<T: for<'de> Deserialize<'de>>(value: Value) -> Result<T, ErrorData> {
