@@ -1,0 +1,42 @@
+{
+  "issue": 38,
+  "title": "feat(verifier,orchestrator): Phase 1 — 剥离 agy 全量测试与构建职责，建立 Stage 4 0-Agy-Token CLI 构建/单测门禁",
+  "baseline_commit": "30b014dd22cae5fe0345451b9c34da2ed0ca68f7",
+  "requirements": [
+    {
+      "id": "REQ-38-1",
+      "summary": "Stage 4a CLI build/test probe gitignored artifact exemptions (nested out/dist/tsbuildinfo & exempt_ignored_paths) with strict tracked/HEAD/symlink tamper protection",
+      "designs": [
+        "DD-38-1"
+      ],
+      "tests": [
+        "TC-38-01",
+        "TC-38-02",
+        "TC-38-03"
+      ]
+    },
+    {
+      "id": "REQ-38-2",
+      "summary": "Deterministic named CLI scenarios in .splitflow/probe.json, Node lockfile script auto-detection, and SplitFlow self-hosted test scenario",
+      "designs": [
+        "DD-38-2"
+      ],
+      "tests": [
+        "TC-38-04",
+        "TC-38-06"
+      ]
+    },
+    {
+      "id": "REQ-38-3",
+      "summary": "MCP instructions, tool schema descriptions, SKILL.md, and README sync decoupling agy full tests and enforcing same-turn poll_job(wait_seconds=25) long-polling",
+      "designs": [
+        "DD-38-3",
+        "DD-38-4"
+      ],
+      "tests": [
+        "TC-38-05",
+        "TC-38-06"
+      ]
+    }
+  ]
+}
