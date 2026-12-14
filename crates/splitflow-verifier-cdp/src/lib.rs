@@ -10,8 +10,13 @@ pub use config::{
     validate_isolated_worktree, validate_job_id, validate_route_entry,
     validate_target_and_routes, verify_loopback_url, CdpVerifierConfig,
 };
-pub use launcher::{allocate_ephemeral_loopback_port, resolve_and_verify_navigation_url};
-pub use process_guard::{ProcessGroupGuard, WorktreePuritySnapshot};
+pub use launcher::{
+    allocate_ephemeral_loopback_port, load_exempt_ignored_paths,
+    resolve_and_verify_navigation_url, validate_exempt_ignored_path,
+};
+pub use process_guard::{
+    is_exempt_ignored_path, ProcessGroupGuard, WorktreePuritySnapshot, EXEMPT_IGNORED_BUILD_DIRS,
+};
 pub use supervisor::{ProbeJobLayout, ProbeSessionSupervisor, StandaloneProbeSupervisor};
 pub use verifier::{CdpProbeVerifier, CHANNEL_NAME, VERIFIER_NAME};
 
@@ -1087,6 +1092,551 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
                 panic!("process {pid} is still alive after teardown");
             }
             std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn write_executable_script(path: &Path, body: &str) {
+        fs::write(path, body).expect("write script");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod +x");
+        }
+    }
+
+    #[tokio::test]
+    async fn tc38_01_monorepo_nested_gitignored_build_outputs_exempt() {
+        let fixture = GitWorktreeFixture::new();
+        let state_tmp = TempDir::new().unwrap();
+        let witness_tmp = TempDir::new().unwrap();
+        let verifier = test_verifier(state_tmp.path().to_path_buf());
+
+        fs::write(
+            fixture.linked_worktree.join(".gitignore"),
+            "out/\ndist/\n*.tsbuildinfo\n",
+        )
+        .unwrap();
+        run_git(&fixture.linked_worktree, &["add", ".gitignore"]);
+        run_git(&fixture.linked_worktree, &["commit", "-m", "add gitignore"]);
+
+        let build_script = witness_tmp.path().join("emit_monorepo_artifacts.sh");
+        write_executable_script(
+            &build_script,
+            "#!/bin/sh\nset -e\nmkdir -p apps/desktop/out packages/core/dist\necho 'console.log(1);' > apps/desktop/out/main.js\necho 'export const x = 1;' > packages/core/dist/index.js\necho '{}' > apps/desktop/tsconfig.web.tsbuildinfo\nexit 0\n",
+        );
+
+        let job_id = verifier
+            .dispatch_probe(IntegrationProbeSpec {
+                worktree: fixture.worktree_context(),
+                runtime_kind: AppRuntimeKind::Cli,
+                start_command: Some(vec![build_script.to_string_lossy().to_string()]),
+                target_url_or_entry: None,
+                routes_or_scenarios: vec![],
+                capture_screenshots: false,
+                fail_on_console_error: true,
+                timeout_seconds: 15,
+            })
+            .await
+            .unwrap();
+        let snap = wait_for_terminal(&verifier, &job_id, Duration::from_secs(10)).await;
+
+        assert_eq!(snap.status, JobStatus::Succeeded, "metadata={:?}", snap.metadata);
+        assert_eq!(snap.exit_code, Some(0));
+        assert!(
+            !snap.metadata.contains_key("worktree_polluted_files"),
+            "unexpected pollution metadata: {:?}",
+            snap.metadata
+        );
+        assert!(fixture
+            .linked_worktree
+            .join("apps/desktop/out/main.js")
+            .is_file());
+        assert!(fixture
+            .linked_worktree
+            .join("packages/core/dist/index.js")
+            .is_file());
+        assert!(fixture
+            .linked_worktree
+            .join("apps/desktop/tsconfig.web.tsbuildinfo")
+            .is_file());
+    }
+
+    #[tokio::test]
+    async fn tc38_02_custom_probe_json_exempt_ignored_paths_and_invalid_rejection() {
+        // Direct validator assertions
+        assert_eq!(
+            validate_exempt_ignored_path(".cache-bundle").unwrap(),
+            ".cache-bundle"
+        );
+        assert_eq!(
+            validate_exempt_ignored_path(".cache-bundle/").unwrap(),
+            ".cache-bundle"
+        );
+        assert_eq!(
+            validate_exempt_ignored_path("apps/desktop/.cache").unwrap(),
+            "apps/desktop/.cache"
+        );
+        for bad in [
+            "",
+            "   ",
+            " .cache",
+            ".cache ",
+            "/abs/path",
+            "../escape",
+            "a/../b",
+            "./a",
+            ".git",
+            "sub/.git",
+            "a\\b",
+            "a//b",
+            "a\nb",
+        ] {
+            assert!(
+                matches!(
+                    validate_exempt_ignored_path(bad),
+                    Err(SplitFlowError::ContractViolation(_))
+                ),
+                "expected ContractViolation for '{bad}'"
+            );
+        }
+
+        // (a) Valid custom exempt_ignored_paths allows gitignored .cache-bundle/out.bin
+        let fixture_ok = GitWorktreeFixture::new();
+        let state_tmp = TempDir::new().unwrap();
+        let witness_tmp = TempDir::new().unwrap();
+        let verifier = test_verifier(state_tmp.path().to_path_buf());
+
+        fs::write(fixture_ok.linked_worktree.join(".gitignore"), ".cache-bundle/\n").unwrap();
+        fs::create_dir_all(fixture_ok.linked_worktree.join(".splitflow")).unwrap();
+        fs::write(
+            fixture_ok.linked_worktree.join(".splitflow/probe.json"),
+            r#"{ "cli": { "exempt_ignored_paths": [".cache-bundle"] } }"#,
+        )
+        .unwrap();
+        run_git(
+            &fixture_ok.linked_worktree,
+            &["add", ".gitignore", ".splitflow/probe.json"],
+        );
+        run_git(
+            &fixture_ok.linked_worktree,
+            &["commit", "-m", "configure custom exempt path"],
+        );
+
+        let emit_custom = witness_tmp.path().join("emit_custom.sh");
+        write_executable_script(
+            &emit_custom,
+            "#!/bin/sh\nset -e\nmkdir -p .cache-bundle\nprintf 'bin' > .cache-bundle/out.bin\nexit 0\n",
+        );
+
+        let job_ok = verifier
+            .dispatch_probe(IntegrationProbeSpec {
+                worktree: fixture_ok.worktree_context(),
+                runtime_kind: AppRuntimeKind::Cli,
+                start_command: Some(vec![emit_custom.to_string_lossy().to_string()]),
+                target_url_or_entry: None,
+                routes_or_scenarios: vec![],
+                capture_screenshots: false,
+                fail_on_console_error: true,
+                timeout_seconds: 15,
+            })
+            .await
+            .unwrap();
+        let snap_ok = wait_for_terminal(&verifier, &job_ok, Duration::from_secs(10)).await;
+        assert_eq!(
+            snap_ok.status,
+            JobStatus::Succeeded,
+            "metadata={:?}",
+            snap_ok.metadata
+        );
+        assert!(!snap_ok.metadata.contains_key("worktree_polluted_files"));
+        assert!(fixture_ok
+            .linked_worktree
+            .join(".cache-bundle/out.bin")
+            .is_file());
+
+        // (b) Invalid exempt_ignored_paths ["../escape"] fails closed with 0 child processes spawned
+        let fixture_bad = GitWorktreeFixture::new();
+        fs::create_dir_all(fixture_bad.linked_worktree.join(".splitflow")).unwrap();
+        fs::write(
+            fixture_bad.linked_worktree.join(".splitflow/probe.json"),
+            r#"{ "cli": { "exempt_ignored_paths": ["../escape"] } }"#,
+        )
+        .unwrap();
+        run_git(
+            &fixture_bad.linked_worktree,
+            &["add", ".splitflow/probe.json"],
+        );
+        run_git(
+            &fixture_bad.linked_worktree,
+            &["commit", "-m", "add invalid exempt path"],
+        );
+
+        let spawned_witness = witness_tmp.path().join("should_not_spawn.witness");
+        let spawn_script = witness_tmp.path().join("spawn_witness.sh");
+        write_executable_script(
+            &spawn_script,
+            &format!("#!/bin/sh\ntouch '{}'\nexit 0\n", spawned_witness.display()),
+        );
+
+        let job_bad = verifier
+            .dispatch_probe(IntegrationProbeSpec {
+                worktree: fixture_bad.worktree_context(),
+                runtime_kind: AppRuntimeKind::Cli,
+                start_command: Some(vec![spawn_script.to_string_lossy().to_string()]),
+                target_url_or_entry: None,
+                routes_or_scenarios: vec![],
+                capture_screenshots: false,
+                fail_on_console_error: true,
+                timeout_seconds: 15,
+            })
+            .await
+            .unwrap();
+        let snap_bad = wait_for_terminal(&verifier, &job_bad, Duration::from_secs(10)).await;
+        assert_eq!(snap_bad.status, JobStatus::Failed);
+        let reason = snap_bad
+            .metadata
+            .get("failure_reason")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        assert!(
+            reason.contains("frozen spec contract rejected") && reason.contains(".."),
+            "expected ContractViolation failure_reason, got '{reason}'"
+        );
+        assert!(
+            !spawned_witness.exists(),
+            "child process must NOT have been spawned when exempt_ignored_paths validation fails"
+        );
+    }
+
+    #[tokio::test]
+    async fn tc38_03_fail_closed_tamper_detection_tracked_unignored_head_symlink() {
+        let state_tmp = TempDir::new().unwrap();
+        let witness_tmp = TempDir::new().unwrap();
+        let verifier = test_verifier(state_tmp.path().to_path_buf());
+
+        // (1) Tracked file mutation: src/lib.rs
+        {
+            let fixture = GitWorktreeFixture::new();
+            fs::create_dir_all(fixture.linked_worktree.join("src")).unwrap();
+            fs::write(fixture.linked_worktree.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+            run_git(&fixture.linked_worktree, &["add", "src/lib.rs"]);
+            run_git(&fixture.linked_worktree, &["commit", "-m", "add src/lib.rs"]);
+
+            let script = witness_tmp.path().join("mutate_tracked.sh");
+            write_executable_script(
+                &script,
+                "#!/bin/sh\necho '// tampered' >> src/lib.rs\nexit 0\n",
+            );
+            let job_id = verifier
+                .dispatch_probe(IntegrationProbeSpec {
+                    worktree: fixture.worktree_context(),
+                    runtime_kind: AppRuntimeKind::Cli,
+                    start_command: Some(vec![script.to_string_lossy().to_string()]),
+                    target_url_or_entry: None,
+                    routes_or_scenarios: vec![],
+                    capture_screenshots: false,
+                    fail_on_console_error: true,
+                    timeout_seconds: 15,
+                })
+                .await
+                .unwrap();
+            let snap = wait_for_terminal(&verifier, &job_id, Duration::from_secs(10)).await;
+            assert_eq!(snap.status, JobStatus::Failed);
+            let polluted = snap
+                .metadata
+                .get("worktree_polluted_files")
+                .and_then(Value::as_array)
+                .expect("worktree_polluted_files for tracked edit");
+            assert!(
+                polluted.iter().any(|v| v.as_str() == Some("src/lib.rs")),
+                "expected src/lib.rs in {polluted:?}"
+            );
+        }
+
+        // (2) Non-ignored untracked file: apps/unignored.txt
+        {
+            let fixture = GitWorktreeFixture::new();
+            let script = witness_tmp.path().join("write_unignored.sh");
+            write_executable_script(
+                &script,
+                "#!/bin/sh\nmkdir -p apps\necho nope > apps/unignored.txt\nexit 0\n",
+            );
+            let job_id = verifier
+                .dispatch_probe(IntegrationProbeSpec {
+                    worktree: fixture.worktree_context(),
+                    runtime_kind: AppRuntimeKind::Cli,
+                    start_command: Some(vec![script.to_string_lossy().to_string()]),
+                    target_url_or_entry: None,
+                    routes_or_scenarios: vec![],
+                    capture_screenshots: false,
+                    fail_on_console_error: true,
+                    timeout_seconds: 15,
+                })
+                .await
+                .unwrap();
+            let snap = wait_for_terminal(&verifier, &job_id, Duration::from_secs(10)).await;
+            assert_eq!(snap.status, JobStatus::Failed);
+            let polluted = snap
+                .metadata
+                .get("worktree_polluted_files")
+                .and_then(Value::as_array)
+                .expect("worktree_polluted_files for unignored file");
+            assert!(
+                polluted
+                    .iter()
+                    .any(|v| v.as_str() == Some("apps/unignored.txt")),
+                "expected apps/unignored.txt in {polluted:?}"
+            );
+        }
+
+        // (3) Rogue git commit advancing HEAD
+        {
+            let fixture = GitWorktreeFixture::new();
+            let script = witness_tmp.path().join("rogue_commit.sh");
+            write_executable_script(
+                &script,
+                "#!/bin/sh\nset -e\necho rogue > rogue.txt\ngit add rogue.txt\ngit commit -q -m 'rogue commit'\nexit 0\n",
+            );
+            let job_id = verifier
+                .dispatch_probe(IntegrationProbeSpec {
+                    worktree: fixture.worktree_context(),
+                    runtime_kind: AppRuntimeKind::Cli,
+                    start_command: Some(vec![script.to_string_lossy().to_string()]),
+                    target_url_or_entry: None,
+                    routes_or_scenarios: vec![],
+                    capture_screenshots: false,
+                    fail_on_console_error: true,
+                    timeout_seconds: 15,
+                })
+                .await
+                .unwrap();
+            let snap = wait_for_terminal(&verifier, &job_id, Duration::from_secs(10)).await;
+            assert_eq!(snap.status, JobStatus::Failed);
+            let polluted = snap
+                .metadata
+                .get("worktree_polluted_files")
+                .and_then(Value::as_array)
+                .expect("worktree_polluted_files for HEAD shift");
+            assert!(
+                polluted.iter().any(|v| {
+                    v.as_str()
+                        .map(|s| s.starts_with("HEAD (") && s.contains(" -> "))
+                        .unwrap_or(false)
+                }),
+                "expected HEAD shift entry in {polluted:?}"
+            );
+        }
+
+        // (4) Symlink inside ignored out/ directory: apps/desktop/out/escape -> /etc/hosts
+        #[cfg(unix)]
+        {
+            let fixture = GitWorktreeFixture::new();
+            fs::write(fixture.linked_worktree.join(".gitignore"), "out/\n").unwrap();
+            run_git(&fixture.linked_worktree, &["add", ".gitignore"]);
+            run_git(&fixture.linked_worktree, &["commit", "-m", "ignore out/"]);
+
+            let script = witness_tmp.path().join("symlink_in_out.sh");
+            write_executable_script(
+                &script,
+                "#!/bin/sh\nset -e\nmkdir -p apps/desktop/out\nln -s /etc/hosts apps/desktop/out/escape\nexit 0\n",
+            );
+            let job_id = verifier
+                .dispatch_probe(IntegrationProbeSpec {
+                    worktree: fixture.worktree_context(),
+                    runtime_kind: AppRuntimeKind::Cli,
+                    start_command: Some(vec![script.to_string_lossy().to_string()]),
+                    target_url_or_entry: None,
+                    routes_or_scenarios: vec![],
+                    capture_screenshots: false,
+                    fail_on_console_error: true,
+                    timeout_seconds: 15,
+                })
+                .await
+                .unwrap();
+            let snap = wait_for_terminal(&verifier, &job_id, Duration::from_secs(10)).await;
+            assert_eq!(snap.status, JobStatus::Failed);
+            let polluted = snap
+                .metadata
+                .get("worktree_polluted_files")
+                .and_then(Value::as_array)
+                .expect("worktree_polluted_files for symlink escape");
+            assert!(
+                polluted
+                    .iter()
+                    .any(|v| v.as_str() == Some("apps/desktop/out/escape")),
+                "expected apps/desktop/out/escape in {polluted:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn tc38_04_named_cli_scenarios_and_node_package_json_fallback() {
+        let state_tmp = TempDir::new().unwrap();
+        let verifier = test_verifier(state_tmp.path().to_path_buf());
+
+        // (a) Named scenario + fallback start_command flag in .splitflow/probe.json
+        {
+            let fixture = GitWorktreeFixture::new();
+            fs::create_dir_all(fixture.linked_worktree.join(".splitflow")).unwrap();
+            fs::write(
+                fixture.linked_worktree.join(".splitflow/probe.json"),
+                r#"{
+  "cli": {
+    "start_command": ["/bin/sh", "-c", "printf 'BASE_OK %s\\n' \"$1\"", "sh"],
+    "scenarios": {
+      "verify": ["/bin/sh", "-c", "printf 'VERIFY_OK\\n'"]
+    }
+  }
+}"#,
+            )
+            .unwrap();
+            run_git(&fixture.linked_worktree, &["add", ".splitflow/probe.json"]);
+            run_git(
+                &fixture.linked_worktree,
+                &["commit", "-m", "add probe scenarios"],
+            );
+
+            let job_id = verifier
+                .dispatch_probe(IntegrationProbeSpec {
+                    worktree: fixture.worktree_context(),
+                    runtime_kind: AppRuntimeKind::Cli,
+                    start_command: None,
+                    target_url_or_entry: None,
+                    routes_or_scenarios: vec!["verify".into(), "--flag".into()],
+                    capture_screenshots: false,
+                    fail_on_console_error: true,
+                    timeout_seconds: 15,
+                })
+                .await
+                .unwrap();
+            let snap = wait_for_terminal(&verifier, &job_id, Duration::from_secs(10)).await;
+            assert_eq!(
+                snap.status,
+                JobStatus::Succeeded,
+                "metadata={:?} log={:?}",
+                snap.metadata,
+                snap.log_tail
+            );
+            assert_eq!(snap.exit_code, Some(0));
+            assert!(
+                snap.log_tail.iter().any(|l| l.contains("VERIFY_OK")),
+                "expected VERIFY_OK in {:?}",
+                snap.log_tail
+            );
+            assert!(
+                snap.log_tail.iter().any(|l| l.contains("BASE_OK --flag")),
+                "expected BASE_OK --flag in {:?}",
+                snap.log_tail
+            );
+        }
+
+        // (a2) Named scenario works even when cli.start_command is absent
+        {
+            let fixture = GitWorktreeFixture::new();
+            fs::create_dir_all(fixture.linked_worktree.join(".splitflow")).unwrap();
+            fs::write(
+                fixture.linked_worktree.join(".splitflow/probe.json"),
+                r#"{
+  "cli": {
+    "scenarios": {
+      "only_named": ["/bin/sh", "-c", "printf 'NAMED_ONLY_OK\\n'"]
+    }
+  }
+}"#,
+            )
+            .unwrap();
+            run_git(&fixture.linked_worktree, &["add", ".splitflow/probe.json"]);
+            run_git(
+                &fixture.linked_worktree,
+                &["commit", "-m", "add named-only scenario"],
+            );
+
+            let job_id = verifier
+                .dispatch_probe(IntegrationProbeSpec {
+                    worktree: fixture.worktree_context(),
+                    runtime_kind: AppRuntimeKind::Cli,
+                    start_command: None,
+                    target_url_or_entry: None,
+                    routes_or_scenarios: vec!["only_named".into()],
+                    capture_screenshots: false,
+                    fail_on_console_error: true,
+                    timeout_seconds: 15,
+                })
+                .await
+                .unwrap();
+            let snap = wait_for_terminal(&verifier, &job_id, Duration::from_secs(10)).await;
+            assert_eq!(snap.status, JobStatus::Succeeded, "metadata={:?}", snap.metadata);
+            assert!(snap.log_tail.iter().any(|l| l.contains("NAMED_ONLY_OK")));
+        }
+
+        // (b) Node/monorepo package.json lockfile fallback when Cargo.toml is absent
+        {
+            let fixture = GitWorktreeFixture::new();
+            let spec = IntegrationProbeSpec {
+                worktree: fixture.worktree_context(),
+                runtime_kind: AppRuntimeKind::Cli,
+                start_command: None,
+                target_url_or_entry: None,
+                routes_or_scenarios: vec![],
+                capture_screenshots: false,
+                fail_on_console_error: true,
+                timeout_seconds: 15,
+            };
+            let empty_probe = launcher::ProbeJsonEntry::default();
+
+            fs::write(
+                fixture.linked_worktree.join("package.json"),
+                r#"{"scripts":{"verify:release":"echo rel","verify":"echo ver","test":"echo tst"}}"#,
+            )
+            .unwrap();
+            fs::write(fixture.linked_worktree.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n")
+                .unwrap();
+            let resolved =
+                launcher::resolve_start_command(&spec, &empty_probe, &fixture.linked_worktree)
+                    .unwrap();
+            assert_eq!(
+                resolved,
+                Some(vec!["pnpm".into(), "run".into(), "verify:release".into()])
+            );
+
+            fs::remove_file(fixture.linked_worktree.join("pnpm-lock.yaml")).unwrap();
+            fs::write(fixture.linked_worktree.join("yarn.lock"), "# yarn\n").unwrap();
+            fs::write(
+                fixture.linked_worktree.join("package.json"),
+                r#"{"scripts":{"verify":"echo ver","test":"echo tst"}}"#,
+            )
+            .unwrap();
+            let resolved_yarn =
+                launcher::resolve_start_command(&spec, &empty_probe, &fixture.linked_worktree)
+                    .unwrap();
+            assert_eq!(
+                resolved_yarn,
+                Some(vec!["yarn".into(), "run".into(), "verify".into()])
+            );
+
+            fs::remove_file(fixture.linked_worktree.join("yarn.lock")).unwrap();
+            fs::write(fixture.linked_worktree.join("bun.lock"), "{}\n").unwrap();
+            fs::write(
+                fixture.linked_worktree.join("package.json"),
+                r#"{"scripts":{"test":"echo tst"}}"#,
+            )
+            .unwrap();
+            let resolved_bun =
+                launcher::resolve_start_command(&spec, &empty_probe, &fixture.linked_worktree)
+                    .unwrap();
+            assert_eq!(
+                resolved_bun,
+                Some(vec!["bun".into(), "run".into(), "test".into()])
+            );
+
+            fs::remove_file(fixture.linked_worktree.join("bun.lock")).unwrap();
+            let resolved_npm =
+                launcher::resolve_start_command(&spec, &empty_probe, &fixture.linked_worktree)
+                    .unwrap();
+            assert_eq!(
+                resolved_npm,
+                Some(vec!["npm".into(), "run".into(), "test".into()])
+            );
         }
     }
 }

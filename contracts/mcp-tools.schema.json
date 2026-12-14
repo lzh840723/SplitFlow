@@ -50,7 +50,7 @@
     {
       "name": "run_integration_probe",
       "channel": "local_verification",
-      "description": "Asynchronously launch the real application host (Electron + CDP, Headless Web, Backend, or CLI) in the issue worktree, collect console/process logs and UI screenshots without consuming Antigravity tokens. Returns job_id immediately.",
+      "description": "Asynchronously run 0-Agy-token verification in the issue worktree: Stage 4a CLI test/build gates (runtime_kind='cli') or Stage 4b real application hosts (Electron + CDP, Headless Web, Backend), collecting logs, error assertions, and screenshots. Returns job_id immediately.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -80,7 +80,7 @@
     {
       "name": "dispatch_coder_job",
       "channel": "focused_coding",
-      "description": "Asynchronously invoke the headless coding engine (default: Antigravity `agy -p`) inside the isolated issue worktree. Requires a frozen spec and explicit allowed_paths. Returns job_id immediately.",
+      "description": "Asynchronously invoke the headless coding engine (default: Antigravity `agy -p`) inside the isolated issue worktree to author code and unit-test files only (full test suites and builds belong in run_integration_probe). Requires a frozen spec and explicit allowed_paths. Returns job_id immediately.",
       "inputSchema": {
         "type": "object",
         "properties": {

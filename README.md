@@ -27,8 +27,8 @@
 
 ## 2. 核心工程思想 (Engineering Philosophy)
 
-1. **算力与职责解耦（Coding Agent 编译器化）**
-   剥夺高阶编码 Agent 的“聊天伴侣”和“测试运维”身份，将其压缩为**只消费冻结规格书（Frozen Spec）的黑盒编译器**——进场只写指定范围（`allowed_paths`）的业务与单测代码，且在编译期与派工期双重拦截对 `docs/design/` 冻结基准的越界修改。
+1. **算力与职责解耦（Coding Agent 纯粹编译器化）**
+   剥夺高阶编码 Agent 的“聊天伴侣”和“测试运维”身份，将其压缩为**只消费冻结规格书（Frozen Spec）的黑盒编译器**——Stage 3 (`dtask`) 进场只写指定范围（`allowed_paths`）的业务源码与单元测试源码（禁止在 `agy` 内运行全仓测试套件或生产构建打包），且在编译期与派工期双重拦截对 `docs/design/` 冻结基准的越界修改；全仓单测与构建全部下沉至 Stage 4a 0-Agy-Token CLI 门禁。
 2. **以 GitHub 为中心的契约式敏捷（Spec-as-Contract）**
    围绕 `聊思路 → 开 Issue → 冻结设计与独立审查 (dplan) → 隔离施工 (dtask) → 真机结合测试与画面确认 (DAccept) → 验收合并清场 (dclose)` 运转。编码前必须先冻结修改边界与独立验收判据（Independent Oracle），杜绝编码 Agent 在仓库里盲目 `grep` 猜需求。
 3. **确定性脚手架优先于 AI 盲探（Deterministic Harness First）**
@@ -95,8 +95,8 @@ flowchart TB
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **1. 聊思路 & 开单** | 需求探索 | **100% 主导**：语音沟通想法，调 `GitHub MCP` 查重并创建带明确 AC 与 Scope 的 Issue | 待命（按需只读查看本地未提交草稿） | **休眠** | **0%** |
 | **2. 设计与审查** | `dplan` | **主导独立审查**：扮演只读 `design-reviewer`，核准后直接远端提纯文档 PR 并合入主干 | 按需读取本地代码基线、运行本地文档/追踪一致性检查器 | **休眠** | **0%** |
-| **3. 开始制造** | `dtask` | **异步派单与监工**：下发冻结后的设计文档路径，轮询 `job_id` 状态 | 自动切出隔离 `git worktree`、校验开工门禁，准备干净场地 | **唯一主力出场**：在限定目录内编写源码与单元测试，编译单测通过即退出并推分支 | **100% 花在刀刃上** |
-| **4. 结合测试与画面确认** | `DAccept` (Step 1-3) | **视觉与日志裁决**：审阅回传的真机截图与错误栈；若需改代码，提炼成**精确到文件/行号的热修指令** | **100% 扛下重活**：启动本地服务与 Electron/Web 真实宿主，用 CDP 探针或本机 `Gemini.app` 做交互测试与日志采集 | **休眠**（仅在抓出真实代码缺陷时被点射唤醒做最小热修，不参与排查） | **极低（仅热修）** |
+| **3. 开始制造** | `dtask` | **异步派单与同回合监工**：下发冻结后的设计文档路径，同回合循环 `poll_job(wait_seconds=25, tail_lines=10)` 直至终态 | 自动切出隔离 `git worktree`、校验开工门禁，准备干净场地 | **纯粹编译器主力出场**：仅在限定 `allowed_paths` 内编写实现源码与单元测试源码（不跑全仓测试套件或生产打包），写完即提交并推分支 | **100% 花在写代码刀刃上** |
+| **4. 0-Agy 两段式验证** | `DAccept` (Stage 4a → 4b) | **视觉与日志裁决**：审阅 Stage 4a 全量测试/构建日志与 Stage 4b 真机截图及错误栈；若需改代码，提炼成**精确到文件/符号的窄范围热修指令** | **100% 扛下测试与构建重活**：**Stage 4a** 以 `run_integration_probe(runtime_kind="cli")` 0-Agy-Token 跑通全仓单测与构建；**Stage 4b** 启动真实 Electron/Web/Backend 宿主用 CDP 探针或本机 `Gemini.app` 做真机验证与截图采集 | **休眠**（仅在抓出真实代码缺陷时被点射唤醒做最小热修，不参与全量跑测与排查） | **极低（仅热修）** |
 | **5. 合并收尾** | `DAccept` (Step 4) / `dclose` | **单据闭环**：调 `GitHub MCP` 核查行内 Review、Squash Merge PR、回填验收记录并关闭 Issue | 执行确定性清场：强制移除临时 worktree 与分支，主工作区 `git pull --ff-only` | **休眠** | **0%** |
 
 ---
@@ -128,10 +128,10 @@ flowchart TB
 | **通道一：场地与门禁** | `workspace_prepare` | 同步 | 拉取远端分支，创建隔离 `git worktree`，按锁文件装依赖并执行前置门禁检查 |
 | **通道一：场地与门禁** | `workspace_inspect` | 同步（只读） | 查看本机 worktree 列表、当前 HEAD、`git diff --stat` 或读取指定本地日志文件尾部 |
 | **通道一：场地与门禁** | `workspace_cleanup` | 同步 | 验证代码已安全合入远端后，销毁对应临时 worktree 与分支，同步主干 |
-| **通道二：测试与画面** | `run_integration_probe` | 异步 (`job_id`) | 启动真实应用宿主（Electron CDP / Web / CLI / Server），执行冒烟断言、抓截图与全链路日志 |
+| **通道二：测试与构建门禁** | `run_integration_probe` | 异步 (`job_id`) | 0-Agy-Token 两段式验证：Stage 4a CLI 全量单测/构建门禁（`runtime_kind="cli"`，支持 `.splitflow/probe.json` 命名场景与 `package.json` 自动探测）→ Stage 4b 真实应用宿主（Electron CDP / Web / Backend）冒烟断言、抓截图与全链路日志 |
 | **通道二：测试与画面** | `dispatch_local_gemini_gui` | 异步 (`job_id`) | （可选）通过 GUI 桥接驱动本机 `Gemini for macOS` 执行探索性画面交互测试并回收报告 |
-| **通道三：编码与控制** | `dispatch_coder_job` | 异步 (`job_id`) | 在指定隔离 worktree 中唤醒无头编码引擎（默认 `agy -p`），强制校验 `CoderTaskSpec::validate_contract()` |
-| **通道三：编码与控制** | `poll_job` | 同步 / 短长轮询 | 查询任意异步任务的运行状态、阶段进度、已修改文件清单、截图产物及尾部日志；支持可选 `wait_seconds`（`0..=30`，推荐 `20`）服务端长轮询并在终态立即返回 |
+| **通道三：纯粹编码与控制** | `dispatch_coder_job` | 异步 (`job_id`) | 在指定隔离 worktree 中唤醒无头编码引擎（默认 `agy -p`）仅编写实现与单测源码（禁止全仓测试/打包），强制校验 `CoderTaskSpec::validate_contract()` |
+| **通道三：编码与控制** | `poll_job` | 同步 / 同回合长轮询 | 查询任意异步任务的运行状态、阶段进度、已修改文件清单、截图产物及尾部日志；推荐在同回合循环调用 `poll_job(wait_seconds=25, tail_lines=10)`（`wait_seconds` 支持 `0..=30`）服务端长轮询并在终态立即返回 |
 | **通道三：编码与控制** | `stop_job` | 同步 | 向指定 `job_id` 的后台进程组发送 `SIGTERM`/`SIGKILL` 熔断中止，并清理残留测试子进程 |
 
 ### 5.1.1 可选单 MCP 模式：内置精简 GitHub 控制面（通道零 `gh_*`）

@@ -25,20 +25,22 @@ use crate::github_tools::{
 use crate::state::GatewayState;
 
 /// Concise SplitFlow 5-stage workflow instructions injected via MCP
-/// `InitializeResult.instructions` (`DD-34-1`, <= 1,200 bytes).
+/// `InitializeResult.instructions` (`DD-34-1`, `DD-38-3`, <= 1,200 bytes).
 pub const SPLITFLOW_MCP_INSTRUCTIONS: &str = "\
 SplitFlow 5-stage workflow (Cloud Brain + local macOS splitflowd):
-1. Issue: align scope & acceptance criteria, open structured GitHub Issue.
-2. dplan: author frozen docs/design/issue-<N>/{design.md,test-design.md,traceability.json,review.md} via docs-only PR (Refs #<N>) and merge to main.
-3. dtask: call workspace_prepare, then dispatch_coder_job with frozen spec_path and strict allowed_paths; open implementation PR.
-4. DAccept: inspect PR diff/reviews and run run_integration_probe (0 Agy tokens); targeted hotfix + re-probe on failure.
-5. dclose: squash-merge PR, call workspace_cleanup, record summary, and close Issue.
+1. Issue: align scope & AC, open structured GitHub Issue.
+2. dplan: freeze docs/design/issue-<N>/{design.md,test-design.md,traceability.json,review.md} via docs-only PR (Refs #<N>) and merge.
+3. dtask: workspace_prepare, then dispatch_coder_job (frozen spec_path + allowed_paths) to author code & unit-test files only (no full-repo test suites or release builds in agy); open PR.
+4. DAccept (0 Agy tokens): review PR diff/comments, run Stage 4a run_integration_probe(cli) full test/build gate -> Stage 4b real-host probe; narrow hotfix + re-probe on failure.
+5. dclose: squash-merge PR, workspace_cleanup, post summary, close Issue.
 
 Hard invariants:
-- Never invoke dispatch_coder_job without frozen spec_path (docs/design/issue-<N>/design.md) and non-empty allowed_paths (excluding docs/design/).
-- Prefer poll_job with wait_seconds (15..=25) to wait server-side instead of rapid polling loops.
-- Never merge or close until run_integration_probe has uncaught_exceptions == [] and console_errors == [] and all PR reviews are resolved.
-- When built-in gh_* tools appear in tools/list, use them directly for all GitHub Issue/Repo/Branch/PR operations without a separate GitHub MCP server.";
+- Require frozen spec_path (docs/design/issue-<N>/design.md) and non-empty allowed_paths (excluding docs/design/) for dispatch_coder_job.
+- Loop poll_job(wait_seconds=25, tail_lines=10) in the same user turn until terminal state; never yield to background timer subagents.
+- Never merge/close until probes pass (uncaught_exceptions==[], console_errors==[]) and reviews resolve.
+- Use built-in gh_* tools directly when listed in tools/list.";
+
+const _: () = assert!(SPLITFLOW_MCP_INSTRUCTIONS.len() <= 1200);
 
 /// Maximum allowed `wait_seconds` for `poll_job` server-side long-polling (`DD-34-2`).
 pub const MAX_POLL_WAIT_SECONDS: u64 = 30;
@@ -227,7 +229,7 @@ pub fn build_tool_definitions() -> Vec<Tool> {
         ),
         Tool::new(
             Cow::Borrowed("run_integration_probe"),
-            Cow::Borrowed("Asynchronously launch the real application host (Electron + CDP, Headless Web, Backend, or CLI) in the issue worktree, collect console/process logs and UI screenshots without consuming Antigravity tokens. Returns job_id immediately."),
+            Cow::Borrowed("Asynchronously run 0-Agy-token verification in the issue worktree: Stage 4a CLI test/build gates (runtime_kind='cli') or Stage 4b real application hosts (Electron + CDP, Headless Web, Backend), collecting logs, error assertions, and screenshots. Returns job_id immediately."),
             schema_object(json!({
                 "type": "object",
                 "properties": {
@@ -255,7 +257,7 @@ pub fn build_tool_definitions() -> Vec<Tool> {
         ),
         Tool::new(
             Cow::Borrowed("dispatch_coder_job"),
-            Cow::Borrowed("Asynchronously invoke the headless coding engine (default: Antigravity `agy -p`) inside the isolated issue worktree. Requires a frozen spec and explicit allowed_paths. Returns job_id immediately."),
+            Cow::Borrowed("Asynchronously invoke the headless coding engine (default: Antigravity `agy -p`) inside the isolated issue worktree to author code and unit-test files only (full test suites and builds belong in run_integration_probe). Requires a frozen spec and explicit allowed_paths. Returns job_id immediately."),
             schema_object(json!({
                 "type": "object",
                 "properties": {
