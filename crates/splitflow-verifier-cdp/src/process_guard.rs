@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -694,9 +694,44 @@ pub fn is_exempt_ignored_path(rel_path: &str, custom_exempt_paths: &[String]) ->
     })
 }
 
+/// Return `true` if `link_path` is a symlink whose resolved (or lexically normalized, when
+/// dangling) target escapes `canonical_worktree`, or if the symlink target cannot be read.
+fn symlink_escapes_worktree(link_path: &Path, canonical_worktree: &Path) -> bool {
+    let Ok(raw_target) = fs::read_link(link_path) else {
+        return true;
+    };
+    let joined = if raw_target.is_absolute() {
+        raw_target
+    } else {
+        match link_path.parent() {
+            Some(p) => p.join(raw_target),
+            None => return true,
+        }
+    };
+    if let Ok(real_target) = fs::canonicalize(&joined) {
+        return !real_target.starts_with(canonical_worktree);
+    }
+    let mut normalized = PathBuf::new();
+    for comp in joined.components() {
+        match comp {
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            Component::RootDir => normalized.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    return true;
+                }
+            }
+            Component::Normal(seg) => normalized.push(seg),
+        }
+    }
+    !normalized.starts_with(canonical_worktree)
+}
+
 /// Inspect every ancestor prefix from `canonical_worktree` down to `trimmed_rel` via
 /// `fs::symlink_metadata`, and if the target is a real directory walk all descendants without
-/// following symlinks; record any symlink's worktree-relative path in `violations` (`DD-38-1`).
+/// following symlinks; record any symlink that escapes `canonical_worktree` in `violations`
+/// (`DD-38-1`).
 fn collect_exempt_symlinks(
     canonical_worktree: &Path,
     trimmed_rel: &str,
@@ -715,7 +750,9 @@ fn collect_exempt_symlinks(
         match fs::symlink_metadata(&cur_path) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() {
-                    violations.push(cur_rel);
+                    if symlink_escapes_worktree(&cur_path, canonical_worktree) {
+                        violations.push(cur_rel);
+                    }
                     return;
                 }
             }
@@ -741,11 +778,13 @@ fn collect_exempt_symlinks(
                 continue;
             };
             if meta.file_type().is_symlink() {
-                let rel = path
-                    .strip_prefix(canonical_worktree)
-                    .map(|p| p.to_string_lossy().to_string())
-                    .unwrap_or_else(|_| path.to_string_lossy().to_string());
-                violations.push(rel);
+                if symlink_escapes_worktree(&path, canonical_worktree) {
+                    let rel = path
+                        .strip_prefix(canonical_worktree)
+                        .map(|p| p.to_string_lossy().to_string())
+                        .unwrap_or_else(|_| path.to_string_lossy().to_string());
+                    violations.push(rel);
+                }
             } else if meta.is_dir() {
                 stack.push(path);
             }

@@ -1113,11 +1113,45 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
 
         fs::write(
             fixture.linked_worktree.join(".gitignore"),
-            "out/\ndist/\n*.tsbuildinfo\n",
+            "out/\ndist/\nnode_modules/\n*.tsbuildinfo\n",
         )
         .unwrap();
-        run_git(&fixture.linked_worktree, &["add", ".gitignore"]);
+        fs::create_dir_all(fixture.linked_worktree.join("packages/core")).unwrap();
+        fs::write(
+            fixture.linked_worktree.join("packages/core/package.json"),
+            r#"{"name":"@repo/core"}"#,
+        )
+        .unwrap();
+        run_git(
+            &fixture.linked_worktree,
+            &["add", ".gitignore", "packages/core/package.json"],
+        );
         run_git(&fixture.linked_worktree, &["commit", "-m", "add gitignore"]);
+
+        // Pre-populate realistic pnpm/npm worktree-internal symlinks inside exempt node_modules/.
+        fs::create_dir_all(fixture.linked_worktree.join("node_modules/pkg")).unwrap();
+        fs::write(
+            fixture.linked_worktree.join("node_modules/pkg/cli.js"),
+            "console.log('pkg');\n",
+        )
+        .unwrap();
+        fs::create_dir_all(fixture.linked_worktree.join("node_modules/.bin")).unwrap();
+        fs::create_dir_all(fixture.linked_worktree.join("apps/desktop/node_modules")).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                "../pkg/cli.js",
+                fixture.linked_worktree.join("node_modules/.bin/pkg"),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(
+                "../../../packages/core",
+                fixture
+                    .linked_worktree
+                    .join("apps/desktop/node_modules/core"),
+            )
+            .unwrap();
+        }
 
         let build_script = witness_tmp.path().join("emit_monorepo_artifacts.sh");
         write_executable_script(
@@ -1427,7 +1461,7 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
             );
         }
 
-        // (4) Symlink inside ignored out/ directory: apps/desktop/out/escape -> /etc/hosts
+        // (4a) Absolute escaping symlink inside ignored out/: apps/desktop/out/escape -> /etc/hosts
         #[cfg(unix)]
         {
             let fixture = GitWorktreeFixture::new();
@@ -1465,6 +1499,47 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
                     .iter()
                     .any(|v| v.as_str() == Some("apps/desktop/out/escape")),
                 "expected apps/desktop/out/escape in {polluted:?}"
+            );
+        }
+
+        // (4b) Relative escaping symlink inside ignored out/: apps/desktop/out/rel_escape -> ../../../../etc/hosts
+        #[cfg(unix)]
+        {
+            let fixture = GitWorktreeFixture::new();
+            fs::write(fixture.linked_worktree.join(".gitignore"), "out/\n").unwrap();
+            run_git(&fixture.linked_worktree, &["add", ".gitignore"]);
+            run_git(&fixture.linked_worktree, &["commit", "-m", "ignore out/"]);
+
+            let script = witness_tmp.path().join("rel_symlink_in_out.sh");
+            write_executable_script(
+                &script,
+                "#!/bin/sh\nset -e\nmkdir -p apps/desktop/out\nln -s ../../../../etc/hosts apps/desktop/out/rel_escape\nexit 0\n",
+            );
+            let job_id = verifier
+                .dispatch_probe(IntegrationProbeSpec {
+                    worktree: fixture.worktree_context(),
+                    runtime_kind: AppRuntimeKind::Cli,
+                    start_command: Some(vec![script.to_string_lossy().to_string()]),
+                    target_url_or_entry: None,
+                    routes_or_scenarios: vec![],
+                    capture_screenshots: false,
+                    fail_on_console_error: true,
+                    timeout_seconds: 15,
+                })
+                .await
+                .unwrap();
+            let snap = wait_for_terminal(&verifier, &job_id, Duration::from_secs(10)).await;
+            assert_eq!(snap.status, JobStatus::Failed);
+            let polluted = snap
+                .metadata
+                .get("worktree_polluted_files")
+                .and_then(Value::as_array)
+                .expect("worktree_polluted_files for relative symlink escape");
+            assert!(
+                polluted
+                    .iter()
+                    .any(|v| v.as_str() == Some("apps/desktop/out/rel_escape")),
+                "expected apps/desktop/out/rel_escape in {polluted:?}"
             );
         }
     }
