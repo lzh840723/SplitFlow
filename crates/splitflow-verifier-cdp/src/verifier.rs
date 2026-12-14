@@ -16,7 +16,7 @@ use uuid::Uuid;
 use crate::config::{
     validate_isolated_worktree, validate_target_and_routes, CdpVerifierConfig,
 };
-use crate::launcher::{run_probe_for_runtime, ProbeRunOutput};
+use crate::launcher::{load_exempt_ignored_paths, run_probe_for_runtime, ProbeRunOutput};
 use crate::process_guard::{ProcessGroupGuard, WorktreePuritySnapshot};
 use crate::supervisor::{now_rfc3339_ms, ProbeJobLayout, StandaloneProbeSupervisor};
 
@@ -160,7 +160,28 @@ async fn execute_probe_session(
     mut cancel_rx: tokio::sync::watch::Receiver<Option<String>>,
     snapshot_tx: tokio::sync::watch::Sender<JobSnapshot>,
 ) {
-    let purity_baseline = match WorktreePuritySnapshot::capture(&canonical_worktree).await {
+    let custom_exempt_paths =
+        match load_exempt_ignored_paths(&canonical_worktree, spec.runtime_kind) {
+            Ok(paths) => paths,
+            Err(err) => {
+                snapshot.status = JobStatus::Failed;
+                snapshot.finished_at = Some(now_rfc3339_ms());
+                snapshot
+                    .metadata
+                    .insert("failure_reason".into(), json!(err.to_string()));
+                cleanup_job_scratch(&layout);
+                let _ = supervisor.write_snapshot_atomic(&layout.job_dir, &snapshot);
+                let _ = snapshot_tx.send(snapshot);
+                return;
+            }
+        };
+
+    let purity_baseline = match WorktreePuritySnapshot::capture_with_exemptions(
+        &canonical_worktree,
+        &custom_exempt_paths,
+    )
+    .await
+    {
         Ok(b) => Some(b),
         Err(err) => {
             snapshot.status = JobStatus::Failed;

@@ -1913,3 +1913,148 @@ fn tc_34_04_builtin_github_config_fail_closed_and_owner_resolution() {
         assert!(matches!(unauth, SplitFlowError::Unauthorized(_)));
     }
 }
+
+// ---------------------------------------------------------------------------
+// TC-38-05: SPLITFLOW_MCP_INSTRUCTIONS Budget, Stage 4a/4b & 1:1 Schema Parity
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn tc_38_05_mcp_instructions_budget_tokens_and_tool_description_parity() {
+    assert!(
+        splitflowd::SPLITFLOW_MCP_INSTRUCTIONS.len() <= 1200,
+        "SPLITFLOW_MCP_INSTRUCTIONS must be <= 1200 UTF-8 bytes, got {}",
+        splitflowd::SPLITFLOW_MCP_INSTRUCTIONS.len()
+    );
+
+    let schema_path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../contracts/mcp-tools.schema.json");
+    let contract_raw = std::fs::read_to_string(&schema_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", schema_path.display()));
+    let contract_json: Value = serde_json::from_str(&contract_raw).unwrap();
+    let expected_tools = contract_json["tools"].as_array().unwrap();
+    assert_eq!(expected_tools.len(), 8);
+
+    let env = full_env_map();
+    let cfg = DaemonConfig::from_lookup(|k| env.get(k).cloned()).unwrap();
+    let server = TestServer::spawn(cfg, Arc::new(MockAuthGuard::default_users())).await;
+
+    let (session_id, init_resp) = server.mcp_initialize("tok-lzh").await;
+    let instructions = init_resp["result"]["instructions"]
+        .as_str()
+        .expect("initialize result.instructions must be present");
+    assert_eq!(instructions, splitflowd::SPLITFLOW_MCP_INSTRUCTIONS);
+
+    for token in [
+        "Stage 4a",
+        "Stage 4b",
+        "wait_seconds=25",
+        "dplan",
+        "dtask",
+        "DAccept",
+        "dclose",
+        "allowed_paths",
+        "gh_*",
+    ] {
+        assert!(
+            instructions.contains(token),
+            "SPLITFLOW_MCP_INSTRUCTIONS missing required token '{token}': {instructions}"
+        );
+    }
+
+    let (status, resp) = server
+        .mcp_rpc(
+            "tok-lzh",
+            &session_id,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3805,
+                "method": "tools/list",
+                "params": {}
+            }),
+        )
+        .await;
+    assert_eq!(status, 200);
+
+    let actual_tools = resp["result"]["tools"]
+        .as_array()
+        .expect("tools/list must return tools array");
+    assert_eq!(actual_tools.len(), 8);
+
+    let actual_by_name: BTreeMap<&str, &Value> = actual_tools
+        .iter()
+        .map(|t| (t["name"].as_str().unwrap(), t))
+        .collect();
+
+    for expected in expected_tools {
+        let name = expected["name"].as_str().unwrap();
+        let actual = actual_by_name[name];
+        assert_eq!(
+            actual["description"], expected["description"],
+            "description mismatch for tool '{name}' between tools.rs and contracts/mcp-tools.schema.json"
+        );
+    }
+
+    server.shutdown().await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// TC-38-06: Repository SKILL.md & .splitflow/probe.json Contract Assertions
+// ---------------------------------------------------------------------------
+#[test]
+fn tc_38_06_skill_md_and_probe_json_contract_assertions() {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+
+    let skill_path = repo_root.join("skills/splitflow-orchestrator/SKILL.md");
+    let skill_md = std::fs::read_to_string(&skill_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", skill_path.display()));
+    for required in [
+        "@Splitflowd",
+        "splitflow",
+        "/splitflow",
+        "DropZone#",
+        "SplitFlow#",
+        "开单",
+        "dplan",
+        "dtask",
+        "DAccept",
+        "dclose",
+        "dispatch_coder_job",
+        "pnpm verify:release",
+        "cargo test --workspace",
+        "Stage 4a",
+        "Stage 4b",
+        "runtime_kind=\"cli\"",
+        "wait_seconds=25",
+        "tail_lines=10",
+        "invoke_subagent",
+    ] {
+        assert!(
+            skill_md.contains(required),
+            "SKILL.md missing required contract token '{required}'"
+        );
+    }
+
+    let probe_path = repo_root.join(".splitflow/probe.json");
+    let probe_raw = std::fs::read_to_string(&probe_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", probe_path.display()));
+    let probe_json: Value =
+        serde_json::from_str(&probe_raw).expect(".splitflow/probe.json must be valid JSON");
+
+    let start_cmd = probe_json["cli"]["start_command"]
+        .as_array()
+        .expect("cli.start_command must be an array");
+    assert!(!start_cmd.is_empty());
+
+    let test_scenario = probe_json["cli"]["scenarios"]["test"]
+        .as_array()
+        .expect("cli.scenarios.test must be an array");
+    assert!(!test_scenario.is_empty());
+    let joined = test_scenario
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        joined.contains("cargo test --workspace"),
+        "cli.scenarios.test must invoke 'cargo test --workspace', got '{joined}'"
+    );
+}

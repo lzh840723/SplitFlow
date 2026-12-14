@@ -1,7 +1,7 @@
 ---
 name: splitflow-orchestrator
 description: >-
-  SplitFlow 云端总控调度技能（单 MCP 一体化 / 一脑双工）：在手机端或网页端 Gemini 中挂载 `@Splitflowd` 后自动生效，优先使用内置精简 GitHub 工具（`gh_*`，单 MCP 模式）或外部 GitHub MCP，并协同 Mac 本机三通道严格按「需求开单 → dplan 设计冻结与审查 → dtask 受控无头编码 → DAccept 零编码额度真机结合测试与画面确认 → dclose 合并清场」推进敏捷开发。当用户提到 SplitFlow、`@Splitflowd`、远程派单给本地 Mac / Agy、跨端跑开发闭环或验收合并 Issue/PR 时自动触发使用。
+  SplitFlow 云端总控调度技能（单 MCP 一体化 / 一脑双工）：在手机端或网页端 Gemini 中挂载 `@Splitflowd` 后自动生效，优先使用内置精简 GitHub 工具（`gh_*`，单 MCP 模式）或外部 GitHub MCP，并协同 Mac 本机三通道严格按「需求开单 → dplan 设计冻结与审查 → dtask 纯编译器无头编码 → DAccept Stage 4a 0-Agy-Token CLI 全量单测/构建门禁 + Stage 4b 真机宿主探针 → dclose 合并清场」推进敏捷开发。当用户提到 `@Splitflowd`、`splitflow`、`/splitflow`、`DropZone#xxx`、`SplitFlow#xxx`、`开单`、`dplan`、`dtask`、`DAccept`、`dclose`、远程派单给本地 Mac / Agy、跨端跑开发闭环或验收合并 Issue/PR 时自动触发使用。
 ---
 
 # SplitFlow Orchestrator — 移动端/云端总控调度契约
@@ -14,17 +14,19 @@ description: >-
 
 ## 一、核心调度铁律（最高优先级）
 
-1. **编码引擎编译器化（严禁裸调 Coding Agent）**
+1. **编码引擎纯粹编译器化（严禁裸调 Coding Agent，严禁在 `agy` 内跑全量测试/打包）**
    - 绝不允许在没有冻结设计文档（`spec_path`）和明确写入白名单（`allowed_paths`）的情况下调用 `dispatch_coder_job`。
    - 绝不允许使用 `dispatch_coder_job`（如本地 `agy -p`）去做需求探索、全仓盲搜、拉起开发服务器、点击浏览器画面或排查冗长报错日志。
+   - **严禁在 `dispatch_coder_job` 中要求 `agy` 执行全仓测试套件（如 `pnpm verify:release`、`cargo test --workspace`）或生产打包构建**：`agy` 仅负责编写实现源码与单元测试源码（至多执行一次极速单文件语法/类型/单测检查），写完即提交并推送分支，将全量单测与构建全部卸载给 Stage 4a 0-Agy-Token CLI 门禁。
 2. **确定性动作 0-Token 优先**
    - 凡是建/删 `git worktree`、装锁文件依赖、查本地分支状态、拉尾部日志，一律调用通道一（`workspace_*`），禁止派发 AI 子任务。
-3. **结合测试与画面确认 0-Agy-Token 隔离**
-   - 真机运行、Electron CDP / 无头浏览器冒烟、全链路日志采集与截图，一律走通道二（默认 `run_integration_probe`，探索性 UI 交互可选 `dispatch_local_gemini_gui`），由你在云端直接审阅回传的截图与异常摘要。
-   - 仅当结合测试抓出确凿的代码缺陷时，才由你先定位到**具体文件、符号与修复逻辑**，再以最小范围 `allowed_paths` 点射唤醒一次 `dispatch_coder_job` 做热修。
-4. **异步非阻塞与服务端短长轮询（Mobile-Friendly Async）**
-   - `dispatch_coder_job`、`run_integration_probe`、`dispatch_local_gemini_gui` 均为异步接口，拿到 `job_id` 后优先使用 **`poll_job(job_id, wait_seconds=20)`**（范围 `0..=30`，推荐 `15..=25`）在服务端等待任务状态变化，避免频繁空轮询浪费云端上下文轮次。
-   - 单轮对话内最多连续调用 `poll_job(wait_seconds=20)` **不超过 3 次**；若仍在 `RUNNING`，直接向手机端汇报当前进度与 `job_id`，等待用户下一句“看下进度”再查，避免云端工具链超时。
+3. **结合测试、全量构建/单测与画面确认 0-Agy-Token 两段式隔离（Stage 4a → Stage 4b）**
+   - **Stage 4a（0-Agy-Token CLI 全量单测与构建门禁）**：先调用 `run_integration_probe(runtime_kind="cli", routes_or_scenarios=[...])` 在 Mac 本机以 0 Agy Token 执行全仓单测与构建（复用 `.splitflow/probe.json` 命名场景如 `"test"` / `"verify"` 或自动探测 `package.json` 脚本），通过后再进入真机宿主探测。
+   - **Stage 4b（0-Agy-Token 真机宿主探针）**：调用 `run_integration_probe(runtime_kind="electron"|"web"|"backend_service", ...)`（探索性 UI 交互可选 `dispatch_local_gemini_gui`），由你在云端直接审阅回传的截图、日志与异常摘要。
+   - 仅当 Stage 4a 或 Stage 4b 抓出确凿的代码缺陷时，才由你先阅读日志尾部定位到**具体文件、符号与修复逻辑**，再以最小范围 `allowed_paths` 点射唤醒一次 `dispatch_coder_job` 做热修。
+4. **同回合连续服务端长轮询（严禁 `invoke_subagent` 定时唤醒断帧）**
+   - `dispatch_coder_job`、`run_integration_probe`、`dispatch_local_gemini_gui` 均为异步接口，拿到 `job_id` 后必须在**当前同一用户回合（same turn）内连续循环调用 `poll_job(job_id, wait_seconds=25, tail_lines=10)`**（最多 20–24 次 ≈ 8–10 分钟，期间状态变终态立即返回），直至进入终态。
+   - **严禁使用 `invoke_subagent` 创建后台定时器或异步唤醒子代理去轮询**：子代理跨回合唤醒会剥离 Custom MCP 的 OAuth Token 导致鉴权帧断裂（OAuth frame break）。
    - 若 `poll_job` 发现任务偏离 `allowed_paths`、陷入重复报错死循环或耗时异常，立即调用 `stop_job` 熔断止损。
 5. **Fail-Closed 收尾门禁**
    - 未确认 PR 行内 Review 评论全部闭环、未拿到真机探针 `uncaught_exceptions == []` 且 `console_errors == []` 证据前，严禁执行 `gh_pr_merge`（或外部 `merge_pull_request`）或关闭 Issue。
@@ -39,8 +41,8 @@ description: >-
 | :--- | :--- | :--- | :--- |
 | **通道零：精简 GitHub 控制面** | **SplitFlow Mac MCP (`gh_*`)** | `gh_issue_list` / `gh_issue_read` / `gh_issue_write` / `gh_issue_comment` / `gh_repo_read` / `gh_branch_push` / `gh_pr_create` / `gh_pr_read` / `gh_pr_merge` | `list_issues` / `issue_read` / `issue_write` / `add_issue_comment` / `get_file_contents` / `create_branch`+`push_files` / `create_pull_request` / `pull_request_read` / `merge_pull_request` |
 | **本机通道一（0-Token 场地）** | **SplitFlow Mac MCP** | `workspace_prepare` / `workspace_inspect` / `workspace_cleanup` | — |
-| **本机通道二（0-Agy 结合测试）** | **SplitFlow Mac MCP** | `run_integration_probe`（默认主干，锁屏可用） / `dispatch_local_gemini_gui`（需本机未锁屏桌面） | — |
-| **本机通道三（受控无头编码）** | **SplitFlow Mac MCP** | `dispatch_coder_job` / `poll_job(wait_seconds=20)` / `stop_job` | — |
+| **本机通道二（0-Agy 测试/构建门禁）** | **SplitFlow Mac MCP** | `run_integration_probe`（Stage 4a `cli` 全量测试/构建门禁 + Stage 4b 真机宿主探针，锁屏可用） / `dispatch_local_gemini_gui`（需本机未锁屏桌面） | — |
+| **本机通道三（纯粹无头编码）** | **SplitFlow Mac MCP** | `dispatch_coder_job` / `poll_job(wait_seconds=25, tail_lines=10)` / `stop_job` | — |
 
 ---
 
@@ -65,27 +67,29 @@ description: >-
 3. 以独立只读审查视角（`design-reviewer`）自检契约完整性与冲突，将审查结论写入 `docs/design/issue-<N>/review.md`。
 4. 调用 `gh_branch_push` 一步原子建分支并提交全部设计文件，随后调用 `gh_pr_create` 提纯文档 PR（描述使用 `Refs #<N>`，严禁使用 `Closes #<N>`），检查无误后调用 `gh_pr_merge(merge_method="squash")` 合入主干，并调用 `gh_issue_comment` 将包含固定 Commit SHA 的设计链接回填至 Issue。
 
-### Stage 3：隔离场地与无头制造 `dtask`（通道一 + 通道三点射）
+### Stage 3：隔离场地与纯编译器无头制造 `dtask`（通道一 + 通道三点射）
 1. **准备隔离 worktree**：调用 `workspace_prepare(repo, issue_number, branch, install_deps=true)`，确保在主工作区同级切出干净的 `../<repo>-wt-<N>` 并拉取最新含设计文档的基线。
-2. **派发确定性编码任务**：调用 `dispatch_coder_job`：
+2. **派发纯粹编码任务（禁止全量测试/打包）**：调用 `dispatch_coder_job`：
    - `spec_path`: `"docs/design/issue-<N>/design.md"`
    - `allowed_paths`: 严格填写本次允许写入的源码与测试目录列表（严禁包含 `docs/design/issue-<N>/` 等已冻结基准）
-   - `instruction`: 明确要求按 `design.md` 与 `test-design.md` 完成实现及单元测试、跑通本地单测与类型检查后提交并推送到远端特性分支（PR 使用 `Refs #<N>`）。
-3. **监控交付**：通过 `poll_job(job_id, wait_seconds=20)` 在服务端短长轮询查看执行结果（状态变终态立即返回）；编码引擎推送分支后，调用 `gh_pr_create` 创建实现 PR。
+   - `instruction`: 明确要求按 `design.md` 与 `test-design.md` 仅编写实现源码与单元测试源码（**严禁在 `dispatch_coder_job` 内运行 `pnpm verify:release`、`cargo test --workspace` 等全仓测试套件或生产打包构建**，至多执行快速单文件/编译检查如 `cargo check --workspace --tests`），完成后立即提交并推送到远端特性分支（PR 使用 `Refs #<N>`）。
+3. **同回合持续长轮询**：在同一用户回合内循环调用 `poll_job(job_id, wait_seconds=25, tail_lines=10)`（最多 20–24 次，严禁 `invoke_subagent` 定时器唤醒）直至终态；编码引擎推送分支后，调用 `gh_pr_create` 创建实现 PR。
 
-### Stage 4：真机结合测试与画面确认 `DAccept`（通道二 + 云端裁决）
+### Stage 4：两段式 0-Agy-Token 验证与画面确认 `DAccept`（通道二 + 云端裁决）
 1. **代码与评论静态核查**：调用 `gh_pr_read(include_diff=true, include_reviews=true)` 一次拉齐 PR 元数据、可合并状态、评审评论与截断保护 Diff，逐条核对 Issue AC 以及自动化/人工行内评论（如 Codex Review 指出的隐患）。
-2. **启动真机结合测试（0 Agy Token）**：
-   - **默认走轨道 A**：调用 `run_integration_probe(repo, issue_number, runtime_kind, routes_or_scenarios, capture_screenshots=true)`，按真实项目形态（Electron 必须走真实宿主 + CDP，Web 走无头浏览器，服务端/CLI 走真实进程）拉起构建产物。
+2. **Stage 4a — 0-Agy-Token CLI 全量单测与构建门禁**：
+   - 调用 `run_integration_probe(repo, issue_number, runtime_kind="cli", routes_or_scenarios=["test"], capture_screenshots=false)`（或对应仓库 `.splitflow/probe.json` 命名场景 / `package.json` 自动探测的 `verify:release`/`verify`/`test`），在同回合循环 `poll_job(job_id, wait_seconds=25, tail_lines=10)` 直至全仓测试与构建产出通过（gitignored 构建产物如 `out/`、`dist/`、`*.tsbuildinfo` 保留供 Stage 4b 复用）。
+3. **Stage 4b — 0-Agy-Token 真机宿主运行与画面确认**：
+   - **默认走轨道 A**：调用 `run_integration_probe(repo, issue_number, runtime_kind="electron"|"web"|"backend_service", routes_or_scenarios, capture_screenshots=true)`，按真实项目形态（Electron 必须走真实宿主 + CDP，Web 走无头浏览器，后端走真实服务进程）验证运行时行为。
    - **探索性交互走轨道 B（仅当用户指定或需复杂动态视觉探索，且本机桌面未锁屏时）**：调用 `dispatch_local_gemini_gui` 交由本机 `Gemini for macOS` 按剧本交互并回收报告。
-3. **云端视觉与日志裁决**：调用 `poll_job(job_id, wait_seconds=20)` 获取探针快照，严格核查：
+4. **云端视觉与日志裁决**：在同回合通过 `poll_job(job_id, wait_seconds=25, tail_lines=10)` 获取探针终态快照，严格核查：
    - `uncaught_exceptions` 必须为空；
    - `console_errors` 必须为空；
    - 截图画面布局、状态挂载与服务端日志完全正常。
-4. **缺陷热修闭环（如有失败）**：
-   - **由你在云端完成根因定位**，直接算出具体出错文件、原因与改法；
-   - 调用 `dispatch_coder_job` 下发**窄范围热修指令**（仅开放出错文件对应的 `allowed_paths` + 回归测试路径）；
-   - 热修完成后**必须重跑一次 `run_integration_probe`** 直至全绿。
+5. **缺陷热修闭环（如有 Stage 4a 或 Stage 4b 失败）**：
+   - **由你在云端阅读日志尾部完成根因定位**，直接精确到出错文件、符号与修复逻辑；
+   - 调用 `dispatch_coder_job` 下发**窄范围热修指令**（仅开放出错文件对应的 `allowed_paths` + 回归测试路径，同样禁止在 `agy` 内跑全量套件）；
+   - 热修完成后**必须按序重跑 Stage 4a → Stage 4b `run_integration_probe`** 直至全绿。
 
 ### Stage 5：合并收尾与清场 `dclose`（通道零 `gh_*` + 通道一）
 仅当 Stage 4 硬性门禁全绿且 PR `mergeable` 状态正常时执行：

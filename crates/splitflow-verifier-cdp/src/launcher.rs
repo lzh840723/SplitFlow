@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::net::TcpListener;
 use std::path::Path;
@@ -28,24 +29,78 @@ pub struct ProbeRunOutput {
     pub failure_reason: Option<String>,
 }
 
-/// Optional `.splitflow/probe.json` per-runtime entry (`DD-2`).
+/// Optional `.splitflow/probe.json` per-runtime entry (`DD-2`, `DD-38-1`, `DD-38-2`).
 #[derive(Debug, Default, Deserialize)]
-struct ProbeJsonEntry {
-    start_command: Option<Vec<String>>,
-    target_url_or_entry: Option<String>,
-    health_path: Option<String>,
+pub(crate) struct ProbeJsonEntry {
+    pub(crate) start_command: Option<Vec<String>>,
+    pub(crate) target_url_or_entry: Option<String>,
+    pub(crate) health_path: Option<String>,
+    #[serde(default)]
+    pub(crate) exempt_ignored_paths: Vec<String>,
+    #[serde(default)]
+    pub(crate) scenarios: BTreeMap<String, Vec<String>>,
 }
 
-/// Optional `.splitflow/probe.json` root schema (`DD-2`).
+/// Optional `.splitflow/probe.json` root schema (`DD-2`, `DD-38-1`, `DD-38-2`).
 #[derive(Debug, Default, Deserialize)]
 struct ProbeJsonFile {
     start_command: Option<Vec<String>>,
     target_url_or_entry: Option<String>,
     health_path: Option<String>,
+    #[serde(default)]
+    exempt_ignored_paths: Vec<String>,
+    #[serde(default)]
+    scenarios: BTreeMap<String, Vec<String>>,
     electron: Option<ProbeJsonEntry>,
     web: Option<ProbeJsonEntry>,
     backend_service: Option<ProbeJsonEntry>,
     cli: Option<ProbeJsonEntry>,
+}
+
+/// Validate a single custom `exempt_ignored_paths` entry from `.splitflow/probe.json` (`DD-38-1`).
+pub fn validate_exempt_ignored_path(raw: &str) -> SplitFlowResult<String> {
+    if raw.is_empty() || raw.trim() != raw {
+        return Err(SplitFlowError::ContractViolation(format!(
+            ".splitflow/probe.json exempt_ignored_paths entry '{raw}' must be non-empty without surrounding whitespace"
+        )));
+    }
+    if raw.starts_with('/') {
+        return Err(SplitFlowError::ContractViolation(format!(
+            ".splitflow/probe.json exempt_ignored_paths entry '{raw}' must not start with '/'"
+        )));
+    }
+    if raw.contains('\\') || raw.chars().any(|c| c.is_control()) {
+        return Err(SplitFlowError::ContractViolation(format!(
+            ".splitflow/probe.json exempt_ignored_paths entry '{raw}' contains forbidden backslash or control characters"
+        )));
+    }
+
+    let normalized = raw.trim_end_matches('/');
+    if normalized.is_empty() {
+        return Err(SplitFlowError::ContractViolation(format!(
+            ".splitflow/probe.json exempt_ignored_paths entry '{raw}' must not be empty"
+        )));
+    }
+
+    for seg in normalized.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." || seg == ".git" {
+            return Err(SplitFlowError::ContractViolation(format!(
+                ".splitflow/probe.json exempt_ignored_paths entry '{raw}' contains disallowed segment '{seg}'"
+            )));
+        }
+    }
+
+    Ok(normalized.to_string())
+}
+
+/// Load and validate merged root + runtime-scoped `exempt_ignored_paths` from
+/// `.splitflow/probe.json` inside `canonical_worktree` (`DD-38-1`).
+pub fn load_exempt_ignored_paths(
+    canonical_worktree: &Path,
+    runtime_kind: AppRuntimeKind,
+) -> SplitFlowResult<Vec<String>> {
+    let entry = load_probe_json(canonical_worktree, runtime_kind)?;
+    Ok(entry.exempt_ignored_paths)
 }
 
 /// Mandatory per-navigation WHATWG resolved URL guard (`DD-2`).
@@ -188,6 +243,7 @@ pub async fn run_probe_for_runtime(
                 canonical_worktree,
                 layout,
                 resolved_start_command,
+                &probe_json.scenarios,
                 guards,
             )
             .await
@@ -763,32 +819,39 @@ async fn run_cli_probe(
     canonical_worktree: &Path,
     layout: &ProbeJobLayout,
     start_command: Option<Vec<String>>,
+    named_scenarios: &BTreeMap<String, Vec<String>>,
     guards: &mut Vec<ProcessGroupGuard>,
 ) -> SplitFlowResult<ProbeRunOutput> {
     let mut output = ProbeRunOutput::default();
-    let base_cmd = start_command.ok_or_else(|| {
+    let missing_cmd_err = || {
         SplitFlowError::Verifier(
-            "Cli probe requires start_command, .splitflow/probe.json, or Cargo.toml".into(),
+            "Cli probe requires start_command, .splitflow/probe.json, Cargo.toml, or package.json"
+                .into(),
         )
-    })?;
-
-    let scenarios: Vec<Vec<String>> = if spec.routes_or_scenarios.is_empty() {
-        vec![Vec::new()]
-    } else {
-        spec.routes_or_scenarios
-            .iter()
-            .map(|s| s.split_whitespace().map(String::from).collect())
-            .collect()
     };
+
+    let mut commands: Vec<(String, Vec<String>)> = Vec::new();
+    if spec.routes_or_scenarios.is_empty() {
+        let base_cmd = start_command.as_ref().ok_or_else(missing_cmd_err)?;
+        commands.push((base_cmd[0].clone(), base_cmd[1..].to_vec()));
+    } else {
+        for raw_scenario in &spec.routes_or_scenarios {
+            if let Some(named_cmd) = named_scenarios.get(raw_scenario.trim()) {
+                commands.push((named_cmd[0].clone(), named_cmd[1..].to_vec()));
+            } else {
+                let base_cmd = start_command.as_ref().ok_or_else(missing_cmd_err)?;
+                let mut args = base_cmd[1..].to_vec();
+                args.extend(raw_scenario.split_whitespace().map(String::from));
+                commands.push((base_cmd[0].clone(), args));
+            }
+        }
+    }
 
     let env_overrides = vec![("TMPDIR", layout.tmp_dir.to_string_lossy().to_string())];
 
-    for extra_args in scenarios {
-        let mut args = base_cmd[1..].to_vec();
-        args.extend(extra_args);
-
+    for (program, args) in commands {
         let guard = ProcessGroupGuard::spawn(
-            &base_cmd[0],
+            &program,
             &args,
             canonical_worktree,
             &env_overrides,
@@ -802,8 +865,7 @@ async fn run_cli_probe(
         output.exit_code = exit_code;
         if exit_code != Some(0) {
             output.failure_reason = Some(format!(
-                "Cli command '{}' exited with non-zero status {:?}",
-                base_cmd[0], exit_code
+                "Cli command '{program}' exited with non-zero status {exit_code:?}"
             ));
             return Ok(output);
         }
@@ -1006,6 +1068,41 @@ fn load_probe_json(
         AppRuntimeKind::Cli => parsed.cli,
     };
 
+    let mut exempt_ignored_paths = Vec::new();
+    for raw_path in parsed.exempt_ignored_paths.iter().chain(
+        scoped
+            .as_ref()
+            .into_iter()
+            .flat_map(|s| s.exempt_ignored_paths.iter()),
+    ) {
+        let normalized = validate_exempt_ignored_path(raw_path)?;
+        if !exempt_ignored_paths.contains(&normalized) {
+            exempt_ignored_paths.push(normalized);
+        }
+    }
+
+    let mut scenarios = parsed.scenarios;
+    if let Some(s) = scoped.as_ref() {
+        for (key, cmd) in &s.scenarios {
+            scenarios.insert(key.clone(), cmd.clone());
+        }
+    }
+    for (key, cmd) in &scenarios {
+        if key.is_empty()
+            || key.trim() != key
+            || key.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(SplitFlowError::ContractViolation(format!(
+                ".splitflow/probe.json scenario key '{key}' must be non-empty without whitespace or control characters"
+            )));
+        }
+        if cmd.is_empty() || cmd[0].trim().is_empty() {
+            return Err(SplitFlowError::ContractViolation(format!(
+                ".splitflow/probe.json scenario '{key}' command must not be empty"
+            )));
+        }
+    }
+
     let entry = ProbeJsonEntry {
         start_command: scoped
             .as_ref()
@@ -1019,6 +1116,8 @@ fn load_probe_json(
             .as_ref()
             .and_then(|s| s.health_path.clone())
             .or(parsed.health_path),
+        exempt_ignored_paths,
+        scenarios,
     };
 
     if let Some(cmd) = &entry.start_command {
@@ -1041,7 +1140,7 @@ fn load_probe_json(
     Ok(entry)
 }
 
-fn resolve_start_command(
+pub(crate) fn resolve_start_command(
     spec: &IntegrationProbeSpec,
     probe_json: &ProbeJsonEntry,
     canonical_worktree: &Path,
@@ -1079,8 +1178,28 @@ fn resolve_start_command(
                     "--".into(),
                 ]));
             }
+            if let Some(script) =
+                find_package_json_script(canonical_worktree, &["verify:release", "verify", "test"])
+            {
+                let pm = detect_node_package_manager(canonical_worktree);
+                return Ok(Some(vec![pm.into(), "run".into(), script]));
+            }
             Ok(None)
         }
+    }
+}
+
+fn detect_node_package_manager(canonical_worktree: &Path) -> &'static str {
+    if canonical_worktree.join("pnpm-lock.yaml").is_file() {
+        "pnpm"
+    } else if canonical_worktree.join("yarn.lock").is_file() {
+        "yarn"
+    } else if canonical_worktree.join("bun.lockb").is_file()
+        || canonical_worktree.join("bun.lock").is_file()
+    {
+        "bun"
+    } else {
+        "npm"
     }
 }
 

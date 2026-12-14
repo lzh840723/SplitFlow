@@ -5,6 +5,13 @@
       "-c",
       "PATH=\"$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\" cargo run -p splitflowd --quiet -- \"$@\"",
       "splitflowd-probe"
-    ]
+    ],
+    "scenarios": {
+      "test": [
+        "/bin/sh",
+        "-c",
+        "PATH=\"$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\" cargo test --workspace"
+      ]
+    }
   }
 }

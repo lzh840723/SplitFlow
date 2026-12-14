@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -17,11 +17,12 @@ use tracing::warn;
 const GRACE_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const PIPE_DRAIN_TIMEOUT: Duration = Duration::from_millis(200);
 
-/// Exempt standard non-symlink build-cache directories during worktree purity audit (`DD-4`).
+/// Exempt standard non-symlink build-cache directories during worktree purity audit (`DD-4`, `DD-38-1`).
 pub const EXEMPT_IGNORED_BUILD_DIRS: &[&str] = &[
     "target",
     "node_modules",
     "dist",
+    "out",
     "build",
     ".next",
     ".turbo",
@@ -463,9 +464,11 @@ enum DiskFingerprint {
 }
 
 /// Pre-probe worktree cleanliness snapshot to guarantee zero files are written into the target
-/// Git worktree during integration probing (`DD-4`, `AC-4`).
+/// Git worktree during integration probing (`DD-4`, `AC-4`, `DD-38-1`).
 #[derive(Debug, Clone)]
 pub struct WorktreePuritySnapshot {
+    pre_head: String,
+    custom_exempt_paths: Vec<String>,
     entries: BTreeMap<String, DiskFingerprint>,
 }
 
@@ -476,22 +479,40 @@ struct PurityScan {
 }
 
 impl WorktreePuritySnapshot {
-    /// Capture the pre-probe status fingerprint of `canonical_worktree`.
+    /// Capture the pre-probe status fingerprint of `canonical_worktree` using default
+    /// gitignored build-output exemptions only.
     pub async fn capture(canonical_worktree: &Path) -> SplitFlowResult<Self> {
-        let scan = scan_worktree(canonical_worktree).await?;
+        Self::capture_with_exemptions(canonical_worktree, &[]).await
+    }
+
+    /// Capture the pre-probe status fingerprint and `HEAD` OID of `canonical_worktree`
+    /// with validated `.splitflow/probe.json` `custom_exempt_paths` (`DD-38-1`).
+    pub async fn capture_with_exemptions(
+        canonical_worktree: &Path,
+        custom_exempt_paths: &[String],
+    ) -> SplitFlowResult<Self> {
+        let pre_head = read_git_head(canonical_worktree).await?;
+        let scan = scan_worktree(canonical_worktree, custom_exempt_paths).await?;
         Ok(Self {
+            pre_head,
+            custom_exempt_paths: custom_exempt_paths.to_vec(),
             entries: scan.entries,
         })
     }
 
     /// Re-scan `canonical_worktree` after probe teardown and return any newly created or mutated
-    /// non-exempt file paths (or symlink-exempt violations).
+    /// non-exempt file paths, `HEAD` commit shifts, or symlink-exempt violations.
     pub async fn detect_polluted_files(
         &self,
         canonical_worktree: &Path,
     ) -> SplitFlowResult<Vec<String>> {
-        let scan = scan_worktree(canonical_worktree).await?;
+        let post_head = read_git_head(canonical_worktree).await?;
+        let scan = scan_worktree(canonical_worktree, &self.custom_exempt_paths).await?;
         let mut polluted = BTreeSet::new();
+
+        if post_head != self.pre_head {
+            polluted.insert(format!("HEAD ({} -> {})", self.pre_head, post_head));
+        }
 
         if scan.ignored_cap_exceeded {
             polluted.insert(format!(
@@ -524,7 +545,36 @@ impl WorktreePuritySnapshot {
     }
 }
 
-async fn scan_worktree(canonical_worktree: &Path) -> SplitFlowResult<PurityScan> {
+async fn read_git_head(canonical_worktree: &Path) -> SplitFlowResult<String> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(canonical_worktree)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .await
+        .map_err(|err| {
+            SplitFlowError::Verifier(format!(
+                "failed to run git rev-parse HEAD on '{}': {err}",
+                canonical_worktree.display()
+            ))
+        })?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(SplitFlowError::Verifier(format!(
+            "git rev-parse HEAD failed on '{}': {}",
+            canonical_worktree.display(),
+            stderr.trim()
+        )));
+    }
+
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+async fn scan_worktree(
+    canonical_worktree: &Path,
+    custom_exempt_paths: &[String],
+) -> SplitFlowResult<PurityScan> {
     let output = Command::new("git")
         .arg("-C")
         .arg(canonical_worktree)
@@ -579,19 +629,21 @@ async fn scan_worktree(canonical_worktree: &Path) -> SplitFlowResult<PurityScan>
         if status_bytes == b"!!" {
             let trimmed = path_str.trim_end_matches('/');
             let full_path = canonical_worktree.join(trimmed);
-            if is_exempt_build_dir_path(trimmed) {
-                if let Ok(meta) = fs::symlink_metadata(&full_path) {
-                    if meta.file_type().is_symlink() {
-                        symlink_exempt_violations.push(trimmed.to_string());
-                    }
-                }
+            if is_exempt_ignored_path(trimmed, custom_exempt_paths) {
+                collect_exempt_symlinks(
+                    canonical_worktree,
+                    trimmed,
+                    &mut symlink_exempt_violations,
+                );
                 continue;
             }
             if full_path.is_dir() && !is_symlink(&full_path) {
                 expand_ignored_dir(
                     canonical_worktree,
                     &full_path,
+                    custom_exempt_paths,
                     &mut entries,
+                    &mut symlink_exempt_violations,
                     &mut expanded_ignored_count,
                     &mut ignored_cap_exceeded,
                 )?;
@@ -613,9 +665,131 @@ async fn scan_worktree(canonical_worktree: &Path) -> SplitFlowResult<PurityScan>
     })
 }
 
-fn is_exempt_build_dir_path(rel_path: &str) -> bool {
-    let first = rel_path.split('/').next().unwrap_or(rel_path);
-    EXEMPT_IGNORED_BUILD_DIRS.contains(&first)
+/// Evaluate whether a gitignored (`!!`) worktree-relative path is exempt from worktree pollution
+/// tracking (`DD-38-1`). MUST only be invoked for `git status` `!!` entries.
+pub fn is_exempt_ignored_path(rel_path: &str, custom_exempt_paths: &[String]) -> bool {
+    let trimmed = rel_path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed
+        .split('/')
+        .any(|seg| EXEMPT_IGNORED_BUILD_DIRS.contains(&seg))
+    {
+        return true;
+    }
+    if trimmed
+        .rsplit('/')
+        .next()
+        .unwrap_or(trimmed)
+        .ends_with(".tsbuildinfo")
+    {
+        return true;
+    }
+    custom_exempt_paths.iter().any(|p| {
+        trimmed == p.as_str()
+            || (trimmed.len() > p.len()
+                && trimmed.starts_with(p.as_str())
+                && trimmed.as_bytes()[p.len()] == b'/')
+    })
+}
+
+/// Return `true` if `link_path` is a symlink whose resolved (or lexically normalized, when
+/// dangling) target escapes `canonical_worktree`, or if the symlink target cannot be read.
+fn symlink_escapes_worktree(link_path: &Path, canonical_worktree: &Path) -> bool {
+    let Ok(raw_target) = fs::read_link(link_path) else {
+        return true;
+    };
+    let joined = if raw_target.is_absolute() {
+        raw_target
+    } else {
+        match link_path.parent() {
+            Some(p) => p.join(raw_target),
+            None => return true,
+        }
+    };
+    if let Ok(real_target) = fs::canonicalize(&joined) {
+        return !real_target.starts_with(canonical_worktree);
+    }
+    let mut normalized = PathBuf::new();
+    for comp in joined.components() {
+        match comp {
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            Component::RootDir => normalized.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    return true;
+                }
+            }
+            Component::Normal(seg) => normalized.push(seg),
+        }
+    }
+    !normalized.starts_with(canonical_worktree)
+}
+
+/// Inspect every ancestor prefix from `canonical_worktree` down to `trimmed_rel` via
+/// `fs::symlink_metadata`, and if the target is a real directory walk all descendants without
+/// following symlinks; record any symlink that escapes `canonical_worktree` in `violations`
+/// (`DD-38-1`).
+fn collect_exempt_symlinks(
+    canonical_worktree: &Path,
+    trimmed_rel: &str,
+    violations: &mut Vec<String>,
+) {
+    let mut cur_path = canonical_worktree.to_path_buf();
+    let mut cur_rel = String::new();
+
+    for seg in trimmed_rel.split('/').filter(|s| !s.is_empty()) {
+        cur_path.push(seg);
+        if !cur_rel.is_empty() {
+            cur_rel.push('/');
+        }
+        cur_rel.push_str(seg);
+
+        match fs::symlink_metadata(&cur_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    if symlink_escapes_worktree(&cur_path, canonical_worktree) {
+                        violations.push(cur_rel);
+                    }
+                    return;
+                }
+            }
+            Err(_) => return,
+        }
+    }
+
+    let Ok(root_meta) = fs::symlink_metadata(&cur_path) else {
+        return;
+    };
+    if !root_meta.is_dir() {
+        return;
+    }
+
+    let mut stack = vec![cur_path];
+    while let Some(dir) = stack.pop() {
+        let Ok(read_dir) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in read_dir.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                if symlink_escapes_worktree(&path, canonical_worktree) {
+                    let rel = path
+                        .strip_prefix(canonical_worktree)
+                        .map(|p| p.to_string_lossy().to_string())
+                        .unwrap_or_else(|_| path.to_string_lossy().to_string());
+                    violations.push(rel);
+                }
+            } else if meta.is_dir() {
+                stack.push(path);
+            }
+        }
+    }
 }
 
 fn is_symlink(path: &Path) -> bool {
@@ -627,7 +801,9 @@ fn is_symlink(path: &Path) -> bool {
 fn expand_ignored_dir(
     root: &Path,
     dir: &Path,
+    custom_exempt_paths: &[String],
     entries: &mut BTreeMap<String, DiskFingerprint>,
+    symlink_exempt_violations: &mut Vec<String>,
     count: &mut usize,
     cap_exceeded: &mut bool,
 ) -> SplitFlowResult<()> {
@@ -646,6 +822,10 @@ fn expand_ignored_dir(
                 .strip_prefix(root)
                 .map(|p| p.to_string_lossy().to_string())
                 .unwrap_or_else(|_| path.to_string_lossy().to_string());
+            if is_exempt_ignored_path(&rel, custom_exempt_paths) {
+                collect_exempt_symlinks(root, &rel, symlink_exempt_violations);
+                continue;
+            }
             let Ok(meta) = fs::symlink_metadata(&path) else {
                 continue;
             };
