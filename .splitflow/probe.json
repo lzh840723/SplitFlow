@@ -10,7 +10,7 @@
       "test": [
         "/bin/sh",
         "-c",
-        "PATH=\"$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\" CARGO_TARGET_DIR=\"/Users/lzh/Documents/dev/SplitFlow/target\" cargo test --workspace"
+        "PATH=\"$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\" cargo test --workspace"
       ]
     }
   }
