@@ -393,6 +393,8 @@ impl GhTestServer {
             notification_hook: Arc::new(StubNotify),
             shutdown_hook: None,
             github_control_plane: Some(gh_plane),
+            railway_ops: None,
+            livekit_ops: None,
         };
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

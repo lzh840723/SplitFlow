@@ -28,6 +28,8 @@ use url::Url;
 
 use crate::config::{AuthProviderKind, DaemonConfig, IngressMode, NotifyProviderKind};
 use crate::github_tools::{GhCliControlPlane, GitHubControlPlaneAdapter};
+use crate::livekit_tools::{LiveKitCliOps, LiveKitOpsAdapter};
+use crate::railway_tools::{RailwayCliOps, RailwayOpsAdapter};
 use crate::shutdown::ShutdownHook;
 use crate::state::{CoderEngineKey, GatewayAdapters};
 
@@ -662,6 +664,18 @@ pub fn build_production_adapters_with_auth_guard(
             None
         };
 
+    let railway_ops: Option<Arc<dyn RailwayOpsAdapter>> = if config.enable_railway_tools {
+        Some(Arc::new(RailwayCliOps::new(config)))
+    } else {
+        None
+    };
+
+    let livekit_ops: Option<Arc<dyn LiveKitOpsAdapter>> = if config.enable_livekit_tools {
+        Some(Arc::new(LiveKitCliOps::new(config)))
+    } else {
+        None
+    };
+
     let adapters = GatewayAdapters {
         auth_guard,
         workspace_manager,
@@ -672,6 +686,8 @@ pub fn build_production_adapters_with_auth_guard(
         notification_hook,
         shutdown_hook: Some(shutdown_hook),
         github_control_plane,
+        railway_ops,
+        livekit_ops,
     };
 
     Ok((adapters, oauth_guard_for_http))

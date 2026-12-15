@@ -24,6 +24,12 @@ use splitflow_core::{
 use crate::github_tools::{
     build_github_tool_definitions, is_github_tool_name, GitHubToolError,
 };
+use crate::livekit_tools::{
+    build_livekit_tool_definitions, is_livekit_tool_name, LiveKitToolError,
+};
+use crate::railway_tools::{
+    build_railway_tool_definitions, is_railway_tool_name, RailwayToolError,
+};
 use crate::state::GatewayState;
 
 /// Concise SplitFlow 5-stage workflow instructions injected via MCP
@@ -377,6 +383,12 @@ impl SplitFlowMcpHandler {
         {
             tools.extend(build_github_tool_definitions());
         }
+        if state.config.enable_railway_tools || state.adapters.railway_ops.is_some() {
+            tools.extend(build_railway_tool_definitions());
+        }
+        if state.config.enable_livekit_tools || state.adapters.livekit_ops.is_some() {
+            tools.extend(build_livekit_tool_definitions());
+        }
         Self {
             state,
             tools: Arc::new(tools),
@@ -722,6 +734,36 @@ impl SplitFlowMcpHandler {
                         Err(ErrorData::invalid_params(msg, None))
                     }
                     Err(GitHubToolError::Domain(err)) => Ok(domain_error_result(err)),
+                }
+            }
+            tool_name if is_railway_tool_name(tool_name) => {
+                let Some(railway) = &self.state.adapters.railway_ops else {
+                    return Err(ErrorData::invalid_params(
+                        format!("unknown MCP tool '{tool_name}'"),
+                        None,
+                    ));
+                };
+                match railway.execute_railway_tool(tool_name, raw_args).await {
+                    Ok(val) => ok_json(&val),
+                    Err(RailwayToolError::InvalidParams(msg)) => {
+                        Err(ErrorData::invalid_params(msg, None))
+                    }
+                    Err(RailwayToolError::Domain(err)) => Ok(domain_error_result(err)),
+                }
+            }
+            tool_name if is_livekit_tool_name(tool_name) => {
+                let Some(livekit) = &self.state.adapters.livekit_ops else {
+                    return Err(ErrorData::invalid_params(
+                        format!("unknown MCP tool '{tool_name}'"),
+                        None,
+                    ));
+                };
+                match livekit.execute_livekit_tool(tool_name, raw_args).await {
+                    Ok(val) => ok_json(&val),
+                    Err(LiveKitToolError::InvalidParams(msg)) => {
+                        Err(ErrorData::invalid_params(msg, None))
+                    }
+                    Err(LiveKitToolError::Domain(err)) => Ok(domain_error_result(err)),
                 }
             }
             unknown => Err(ErrorData::invalid_params(
