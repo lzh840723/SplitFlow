@@ -50,7 +50,7 @@
     {
       "name": "run_integration_probe",
       "channel": "local_verification",
-      "description": "Asynchronously run 0-Agy-token verification in the issue worktree: Stage 4a CLI test/build gates (runtime_kind='cli') or Stage 4b real application hosts (Electron + CDP, Headless Web, Backend), collecting logs, error assertions, and screenshots. Returns job_id immediately.",
+      "description": "Asynchronously run 0-Agy-token verification in the issue worktree: Stage 4a CLI test/build gates (runtime_kind='cli') or Stage 4b real application hosts (Electron + CDP, Headless Web, Backend) with optional interactive CDP action steps, collecting logs, error assertions, and screenshots. Returns job_id immediately.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -58,6 +58,26 @@
           "issue_number": { "type": "integer", "minimum": 1 },
           "runtime_kind": { "type": "string", "enum": ["electron", "web", "backend_service", "cli"] },
           "routes_or_scenarios": { "type": "array", "items": { "type": "string" } },
+          "steps": {
+            "type": "array",
+            "maxItems": 64,
+            "description": "Optional sequential interactive CDP action steps (electron/web runtimes only).",
+            "items": {
+              "type": "object",
+              "properties": {
+                "action": {
+                  "type": "string",
+                  "enum": ["navigate", "wait_for", "click", "fill", "press_key", "assert_visible", "assert_text", "sleep_ms", "screenshot"]
+                },
+                "route": { "type": "string", "description": "Loopback route or URL for action='navigate'." },
+                "selector": { "type": "string", "description": "CSS selector for wait_for/click/fill/press_key/assert_visible/assert_text." },
+                "value": { "type": "string", "description": "Input text for fill, key name for press_key, or expected substring for assert_text." },
+                "timeout_ms": { "type": "integer", "minimum": 1, "maximum": 60000, "description": "Optional per-step timeout in ms (default 5000; sleep_ms max 30000)." },
+                "label": { "type": "string", "description": "Optional [A-Za-z0-9_-]{1,32} suffix for action='screenshot'." }
+              },
+              "required": ["action"]
+            }
+          },
           "capture_screenshots": { "type": "boolean", "default": true }
         },
         "required": ["repo", "issue_number", "runtime_kind"]
@@ -102,7 +122,7 @@
     {
       "name": "poll_job",
       "channel": "job_control",
-      "description": "Poll the current status, modified files, error assertions, screenshots, and log tail of an asynchronous coding or verification job.",
+      "description": "Poll the current status, modified files, error assertions, screenshots (optionally attached inline as MCP ImageContent on terminal snapshots), and log tail of an asynchronous coding or verification job.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -114,6 +134,18 @@
             "minimum": 0,
             "maximum": 30,
             "description": "Optional server-side long-poll duration in seconds (0..=30) before returning if the job is still QUEUED or RUNNING."
+          },
+          "include_screenshots": {
+            "type": "boolean",
+            "default": false,
+            "description": "When true and the job has reached a terminal state, attach validated PNG screenshots inline as MCP ImageContent blocks."
+          },
+          "max_screenshots": {
+            "type": "integer",
+            "default": 4,
+            "minimum": 1,
+            "maximum": 10,
+            "description": "Maximum number of PNG ImageContent blocks to attach when include_screenshots=true (1..=10)."
           }
         },
         "required": ["job_id"]

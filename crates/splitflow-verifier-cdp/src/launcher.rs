@@ -6,20 +6,22 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::Value;
-use splitflow_core::{AppRuntimeKind, IntegrationProbeSpec, SplitFlowError, SplitFlowResult};
+use splitflow_core::{
+    AppRuntimeKind, IntegrationProbeSpec, ProbeActionKind, SplitFlowError, SplitFlowResult,
+};
 use url::Url;
 
 use crate::cdp_client::CdpSession;
 use crate::config::{
     validate_electron_start_command, validate_route_entry, validate_target_url_or_entry,
-    verify_loopback_url, CdpVerifierConfig,
+    verify_loopback_url, CdpVerifierConfig, DEFAULT_STEP_TIMEOUT_MS,
 };
 use crate::process_guard::ProcessGroupGuard;
 use crate::supervisor::ProbeJobLayout;
 
 const READINESS_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
-/// Result returned by a single runtime-specific probe execution (`DD-2`).
+/// Result returned by a single runtime-specific probe execution (`DD-2`, `DD-39-2`).
 #[derive(Debug, Default)]
 pub struct ProbeRunOutput {
     pub exit_code: Option<i32>,
@@ -27,6 +29,7 @@ pub struct ProbeRunOutput {
     pub uncaught_exceptions: Vec<String>,
     pub console_errors: Vec<String>,
     pub failure_reason: Option<String>,
+    pub failed_step_index: Option<usize>,
 }
 
 /// Optional `.splitflow/probe.json` per-runtime entry (`DD-2`, `DD-38-1`, `DD-38-2`).
@@ -414,61 +417,131 @@ async fn run_electron_probe(
         }
     };
 
-    if spec.routes_or_scenarios.is_empty() {
-        if spec.capture_screenshots {
-            match session
-                .capture_screenshot_png(&layout.screenshots_dir, 0, step_timeout)
-                .await
-            {
-                Ok(path) => output.screenshot_paths.push(path),
-                Err(err) => output.failure_reason = Some(err.to_string()),
+    if spec.steps.is_empty() {
+        if spec.routes_or_scenarios.is_empty() {
+            if spec.capture_screenshots {
+                match session
+                    .capture_screenshot_png(&layout.screenshots_dir, 0, step_timeout)
+                    .await
+                {
+                    Ok(path) => output.screenshot_paths.push(path),
+                    Err(err) => output.failure_reason = Some(err.to_string()),
+                }
+            }
+        } else {
+            for (idx, route) in spec.routes_or_scenarios.iter().enumerate() {
+                if let Some(g_idx) = host_guard_idx {
+                    if let Some(code) = guards[g_idx]
+                        .check_early_exit(config.kill_grace_period)
+                        .await?
+                    {
+                        output.exit_code = code;
+                        output.failure_reason = Some(format!(
+                            "Electron host process exited unexpectedly during route '{route}' (exit_code={code:?})"
+                        ));
+                        break;
+                    }
+                }
+
+                let nav_url = match resolve_and_verify_navigation_url(
+                    &initial_base_url,
+                    route,
+                    canonical_worktree,
+                ) {
+                    Ok(u) => u,
+                    Err(err) => {
+                        output.failure_reason = Some(err.to_string());
+                        break;
+                    }
+                };
+
+                match session
+                    .visit_and_capture(
+                        nav_url.as_str(),
+                        spec.capture_screenshots,
+                        &layout.screenshots_dir,
+                        idx,
+                        step_timeout,
+                        config.post_load_settle,
+                    )
+                    .await
+                {
+                    Ok(Some(path)) => output.screenshot_paths.push(path),
+                    Ok(None) => {}
+                    Err(err) => {
+                        output.failure_reason = Some(err.to_string());
+                        break;
+                    }
+                }
             }
         }
     } else {
-        for (idx, route) in spec.routes_or_scenarios.iter().enumerate() {
-            if let Some(g_idx) = host_guard_idx {
-                if let Some(code) = guards[g_idx]
-                    .check_early_exit(config.kill_grace_period)
-                    .await?
+        if !spec.routes_or_scenarios.is_empty() {
+            for (idx, route) in spec.routes_or_scenarios.iter().enumerate() {
+                if let Some(g_idx) = host_guard_idx {
+                    if let Some(code) = guards[g_idx]
+                        .check_early_exit(config.kill_grace_period)
+                        .await?
+                    {
+                        output.exit_code = code;
+                        output.failure_reason = Some(format!(
+                            "Electron host process exited unexpectedly during route '{route}' (exit_code={code:?})"
+                        ));
+                        break;
+                    }
+                }
+
+                let nav_url = match resolve_and_verify_navigation_url(
+                    &initial_base_url,
+                    route,
+                    canonical_worktree,
+                ) {
+                    Ok(u) => u,
+                    Err(err) => {
+                        output.failure_reason = Some(err.to_string());
+                        break;
+                    }
+                };
+
+                match session
+                    .visit_and_capture(
+                        nav_url.as_str(),
+                        spec.capture_screenshots,
+                        &layout.screenshots_dir,
+                        idx,
+                        step_timeout,
+                        config.post_load_settle,
+                    )
+                    .await
                 {
-                    output.exit_code = code;
-                    output.failure_reason = Some(format!(
-                        "Electron host process exited unexpectedly during route '{route}' (exit_code={code:?})"
-                    ));
-                    break;
+                    Ok(Some(path)) => output.screenshot_paths.push(path),
+                    Ok(None) => {}
+                    Err(err) => {
+                        output.failure_reason = Some(err.to_string());
+                        break;
+                    }
                 }
             }
+        }
 
-            let nav_url = match resolve_and_verify_navigation_url(
+        if output.failure_reason.is_none() {
+            let guard_indices: Vec<(&str, usize)> = host_guard_idx
+                .map(|i| vec![("Electron host process", i)])
+                .unwrap_or_default();
+            execute_cdp_steps(
+                config,
+                spec,
+                AppRuntimeKind::Electron,
+                &session,
                 &initial_base_url,
-                route,
                 canonical_worktree,
-            ) {
-                Ok(u) => u,
-                Err(err) => {
-                    output.failure_reason = Some(err.to_string());
-                    break;
-                }
-            };
-
-            match session
-                .visit_and_capture(
-                    nav_url.as_str(),
-                    spec.capture_screenshots,
-                    &layout.screenshots_dir,
-                    idx,
-                    step_timeout,
-                    config.post_load_settle,
-                )
-                .await
-            {
-                Ok(Some(path)) => output.screenshot_paths.push(path),
-                Ok(None) => {}
-                Err(err) => {
-                    output.failure_reason = Some(err.to_string());
-                    break;
-                }
-            }
+                layout,
+                &guard_indices,
+                guards,
+                step_timeout,
+                &mut output,
+            )
+            .await?;
         }
     }
 
@@ -621,66 +694,193 @@ async fn run_web_probe(
         return Ok(output);
     }
 
-    let targets: Vec<Url> = if spec.routes_or_scenarios.is_empty() {
-        vec![base_url.clone()]
-    } else {
-        let mut urls = Vec::with_capacity(spec.routes_or_scenarios.len());
-        for route in &spec.routes_or_scenarios {
-            match resolve_and_verify_navigation_url(&base_url, route, canonical_worktree) {
-                Ok(u) => urls.push(u),
+    if spec.steps.is_empty() {
+        let targets: Vec<Url> = if spec.routes_or_scenarios.is_empty() {
+            vec![base_url.clone()]
+        } else {
+            let mut urls = Vec::with_capacity(spec.routes_or_scenarios.len());
+            for route in &spec.routes_or_scenarios {
+                match resolve_and_verify_navigation_url(&base_url, route, canonical_worktree) {
+                    Ok(u) => urls.push(u),
+                    Err(err) => {
+                        collect_cdp_telemetry(&session, &mut output);
+                        output.failure_reason = Some(err.to_string());
+                        return Ok(output);
+                    }
+                }
+            }
+            urls
+        };
+
+        for (idx, nav_url) in targets.iter().enumerate() {
+            if let Some(s_idx) = server_guard_idx {
+                if let Some(code) = guards[s_idx]
+                    .check_early_exit(config.kill_grace_period)
+                    .await?
+                {
+                    output.exit_code = code;
+                    output.failure_reason = Some(format!(
+                        "Web server process exited unexpectedly before '{nav_url}' (exit_code={code:?})"
+                    ));
+                    break;
+                }
+            }
+            if let Some(b_idx) = browser_guard_idx {
+                if let Some(code) = guards[b_idx]
+                    .check_early_exit(config.kill_grace_period)
+                    .await?
+                {
+                    output.exit_code = code;
+                    output.failure_reason = Some(format!(
+                        "Headless Chromium exited unexpectedly before '{nav_url}' (exit_code={code:?})"
+                    ));
+                    break;
+                }
+            }
+
+            match session
+                .visit_and_capture(
+                    nav_url.as_str(),
+                    spec.capture_screenshots,
+                    &layout.screenshots_dir,
+                    idx,
+                    step_timeout,
+                    config.post_load_settle,
+                )
+                .await
+            {
+                Ok(Some(path)) => output.screenshot_paths.push(path),
+                Ok(None) => {}
                 Err(err) => {
-                    collect_cdp_telemetry(&session, &mut output);
                     output.failure_reason = Some(err.to_string());
-                    return Ok(output);
+                    break;
                 }
             }
         }
-        urls
-    };
+    } else {
+        if !spec.routes_or_scenarios.is_empty() {
+            let mut urls = Vec::with_capacity(spec.routes_or_scenarios.len());
+            for route in &spec.routes_or_scenarios {
+                match resolve_and_verify_navigation_url(&base_url, route, canonical_worktree) {
+                    Ok(u) => urls.push(u),
+                    Err(err) => {
+                        collect_cdp_telemetry(&session, &mut output);
+                        output.failure_reason = Some(err.to_string());
+                        return Ok(output);
+                    }
+                }
+            }
 
-    for (idx, nav_url) in targets.iter().enumerate() {
-        if let Some(s_idx) = server_guard_idx {
-            if let Some(code) = guards[s_idx]
-                .check_early_exit(config.kill_grace_period)
-                .await?
-            {
-                output.exit_code = code;
-                output.failure_reason = Some(format!(
-                    "Web server process exited unexpectedly before '{nav_url}' (exit_code={code:?})"
-                ));
-                break;
+            for (idx, nav_url) in urls.iter().enumerate() {
+                if let Some(s_idx) = server_guard_idx {
+                    if let Some(code) = guards[s_idx]
+                        .check_early_exit(config.kill_grace_period)
+                        .await?
+                    {
+                        output.exit_code = code;
+                        output.failure_reason = Some(format!(
+                            "Web server process exited unexpectedly before '{nav_url}' (exit_code={code:?})"
+                        ));
+                        break;
+                    }
+                }
+                if let Some(b_idx) = browser_guard_idx {
+                    if let Some(code) = guards[b_idx]
+                        .check_early_exit(config.kill_grace_period)
+                        .await?
+                    {
+                        output.exit_code = code;
+                        output.failure_reason = Some(format!(
+                            "Headless Chromium exited unexpectedly before '{nav_url}' (exit_code={code:?})"
+                        ));
+                        break;
+                    }
+                }
+
+                match session
+                    .visit_and_capture(
+                        nav_url.as_str(),
+                        spec.capture_screenshots,
+                        &layout.screenshots_dir,
+                        idx,
+                        step_timeout,
+                        config.post_load_settle,
+                    )
+                    .await
+                {
+                    Ok(Some(path)) => output.screenshot_paths.push(path),
+                    Ok(None) => {}
+                    Err(err) => {
+                        output.failure_reason = Some(err.to_string());
+                        break;
+                    }
+                }
+            }
+        } else if spec.steps[0].action != ProbeActionKind::Navigate {
+            // Load initial base_url before DOM actions run (`DD-39-2`).
+            if let Some(s_idx) = server_guard_idx {
+                if let Some(code) = guards[s_idx]
+                    .check_early_exit(config.kill_grace_period)
+                    .await?
+                {
+                    output.exit_code = code;
+                    output.failure_reason = Some(format!(
+                        "Web server process exited unexpectedly before '{base_url}' (exit_code={code:?})"
+                    ));
+                }
+            }
+            if output.failure_reason.is_none() {
+                if let Some(b_idx) = browser_guard_idx {
+                    if let Some(code) = guards[b_idx]
+                        .check_early_exit(config.kill_grace_period)
+                        .await?
+                    {
+                        output.exit_code = code;
+                        output.failure_reason = Some(format!(
+                            "Headless Chromium exited unexpectedly before '{base_url}' (exit_code={code:?})"
+                        ));
+                    }
+                }
+            }
+            if output.failure_reason.is_none() {
+                if let Err(err) = session
+                    .visit_and_capture(
+                        base_url.as_str(),
+                        false,
+                        &layout.screenshots_dir,
+                        0,
+                        step_timeout,
+                        config.post_load_settle,
+                    )
+                    .await
+                {
+                    output.failure_reason = Some(err.to_string());
+                }
             }
         }
-        if let Some(b_idx) = browser_guard_idx {
-            if let Some(code) = guards[b_idx]
-                .check_early_exit(config.kill_grace_period)
-                .await?
-            {
-                output.exit_code = code;
-                output.failure_reason = Some(format!(
-                    "Headless Chromium exited unexpectedly before '{nav_url}' (exit_code={code:?})"
-                ));
-                break;
-            }
-        }
 
-        match session
-            .visit_and_capture(
-                nav_url.as_str(),
-                spec.capture_screenshots,
-                &layout.screenshots_dir,
-                idx,
+        if output.failure_reason.is_none() {
+            let mut guard_indices: Vec<(&str, usize)> = Vec::new();
+            if let Some(s_idx) = server_guard_idx {
+                guard_indices.push(("Web server process", s_idx));
+            }
+            if let Some(b_idx) = browser_guard_idx {
+                guard_indices.push(("Headless Chromium", b_idx));
+            }
+            execute_cdp_steps(
+                config,
+                spec,
+                AppRuntimeKind::Web,
+                &session,
+                &base_url,
+                canonical_worktree,
+                layout,
+                &guard_indices,
+                guards,
                 step_timeout,
-                config.post_load_settle,
+                &mut output,
             )
-            .await
-        {
-            Ok(Some(path)) => output.screenshot_paths.push(path),
-            Ok(None) => {}
-            Err(err) => {
-                output.failure_reason = Some(err.to_string());
-                break;
-            }
+            .await?;
         }
     }
 
@@ -1005,6 +1205,260 @@ async fn wait_for_http_readiness(
         }
         tokio::time::sleep(READINESS_POLL_INTERVAL).await;
     }
+}
+
+/// Verify that an active or navigated top-frame URL remains strictly confined to loopback
+/// HTTP(S) or canonical worktree `file://` origins (`DD-39-2`).
+pub fn verify_active_location_url(
+    runtime_kind: AppRuntimeKind,
+    raw_url: &str,
+    initial_base_url: &Url,
+    canonical_worktree: &Path,
+) -> SplitFlowResult<()> {
+    if runtime_kind == AppRuntimeKind::Web && raw_url == "about:blank" {
+        return Ok(());
+    }
+    let parsed = Url::parse(raw_url).map_err(|err| {
+        SplitFlowError::ContractViolation(format!(
+            "active URL '{raw_url}' is not a valid URL: {err}"
+        ))
+    })?;
+    match runtime_kind {
+        AppRuntimeKind::Web => verify_loopback_url(&parsed, &["http", "https"]),
+        AppRuntimeKind::Electron => {
+            if parsed.scheme() == "http" || parsed.scheme() == "https" {
+                verify_loopback_url(&parsed, &["http", "https"])
+            } else if initial_base_url.scheme() == "file" && parsed.scheme() == "file" {
+                let file_path = parsed.to_file_path().map_err(|_| {
+                    SplitFlowError::ContractViolation(format!(
+                        "failed to convert file:// URL '{parsed}' to local path"
+                    ))
+                })?;
+                let canonical_file = fs::canonicalize(&file_path).map_err(|err| {
+                    SplitFlowError::ContractViolation(format!(
+                        "file:// location '{}' could not be canonicalized: {err}",
+                        file_path.display()
+                    ))
+                })?;
+                if !canonical_file.starts_with(canonical_worktree) {
+                    return Err(SplitFlowError::ContractViolation(format!(
+                        "file:// location '{}' escapes canonical worktree '{}'",
+                        canonical_file.display(),
+                        canonical_worktree.display()
+                    )));
+                }
+                Ok(())
+            } else {
+                Err(SplitFlowError::ContractViolation(format!(
+                    "Electron active URL '{raw_url}' violated loopback/worktree origin containment"
+                )))
+            }
+        }
+        other => Err(SplitFlowError::ContractViolation(format!(
+            "interactive CDP URL verification unsupported for runtime {other:?}"
+        ))),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_cdp_steps(
+    config: &CdpVerifierConfig,
+    spec: &IntegrationProbeSpec,
+    runtime_kind: AppRuntimeKind,
+    session: &CdpSession,
+    base_url: &Url,
+    canonical_worktree: &Path,
+    layout: &ProbeJobLayout,
+    guard_indices: &[(&str, usize)],
+    guards: &mut [ProcessGroupGuard],
+    step_timeout: Duration,
+    output: &mut ProbeRunOutput,
+) -> SplitFlowResult<()> {
+    let mut checked_nav_idx = 0usize;
+
+    for (step_idx, step) in spec.steps.iter().enumerate() {
+        for &(label, g_idx) in guard_indices {
+            if let Some(code) = guards[g_idx]
+                .check_early_exit(config.kill_grace_period)
+                .await?
+            {
+                output.exit_code = code;
+                output.failed_step_index = Some(step_idx);
+                output.failure_reason = Some(format!(
+                    "step #{step_idx} ({:?}) failed: {label} exited unexpectedly (exit_code={code:?})",
+                    step.action
+                ));
+                return Ok(());
+            }
+        }
+
+        let effective_timeout =
+            Duration::from_millis(step.timeout_ms.unwrap_or(DEFAULT_STEP_TIMEOUT_MS))
+                .min(step_timeout);
+
+        let step_result: SplitFlowResult<()> = async {
+            match step.action {
+                ProbeActionKind::Navigate => {
+                    let route = step.route.as_deref().ok_or_else(|| {
+                        SplitFlowError::ContractViolation("navigate step missing route".into())
+                    })?;
+                    let nav_url =
+                        resolve_and_verify_navigation_url(base_url, route, canonical_worktree)?;
+                    session
+                        .visit_and_capture(
+                            nav_url.as_str(),
+                            false,
+                            &layout.screenshots_dir,
+                            step_idx,
+                            effective_timeout,
+                            config.post_load_settle,
+                        )
+                        .await?;
+                }
+                ProbeActionKind::WaitFor | ProbeActionKind::AssertVisible => {
+                    let sel = step.selector.as_deref().ok_or_else(|| {
+                        SplitFlowError::ContractViolation(format!(
+                            "{:?} step missing selector",
+                            step.action
+                        ))
+                    })?;
+                    session.wait_for_visible(sel, effective_timeout).await?;
+                }
+                ProbeActionKind::Click => {
+                    let sel = step.selector.as_deref().ok_or_else(|| {
+                        SplitFlowError::ContractViolation("click step missing selector".into())
+                    })?;
+                    session
+                        .click_element(sel, effective_timeout, config.post_load_settle)
+                        .await?;
+                }
+                ProbeActionKind::Fill => {
+                    let sel = step.selector.as_deref().ok_or_else(|| {
+                        SplitFlowError::ContractViolation("fill step missing selector".into())
+                    })?;
+                    let val = step.value.as_deref().ok_or_else(|| {
+                        SplitFlowError::ContractViolation("fill step missing value".into())
+                    })?;
+                    session.fill_element(sel, val, effective_timeout).await?;
+                }
+                ProbeActionKind::PressKey => {
+                    let key = step.value.as_deref().ok_or_else(|| {
+                        SplitFlowError::ContractViolation("press_key step missing value".into())
+                    })?;
+                    session
+                        .press_key(step.selector.as_deref(), key, effective_timeout)
+                        .await?;
+                }
+                ProbeActionKind::AssertText => {
+                    let sel = step.selector.as_deref().ok_or_else(|| {
+                        SplitFlowError::ContractViolation(
+                            "assert_text step missing selector".into(),
+                        )
+                    })?;
+                    let expected = step.value.as_deref().ok_or_else(|| {
+                        SplitFlowError::ContractViolation("assert_text step missing value".into())
+                    })?;
+                    session
+                        .assert_text(sel, expected, effective_timeout)
+                        .await?;
+                }
+                ProbeActionKind::SleepMs => {
+                    let ms = step.timeout_ms.ok_or_else(|| {
+                        SplitFlowError::ContractViolation("sleep_ms step missing timeout_ms".into())
+                    })?;
+                    tokio::time::sleep(Duration::from_millis(ms).min(step_timeout)).await;
+                }
+                ProbeActionKind::Screenshot => {
+                    let shot_idx = output.screenshot_paths.len();
+                    let path = session
+                        .capture_screenshot_with_suffix(
+                            &layout.screenshots_dir,
+                            shot_idx,
+                            step.label.as_deref(),
+                            effective_timeout,
+                        )
+                        .await?;
+                    output.screenshot_paths.push(path);
+                }
+            }
+
+            // Post-action URL origin containment verification (`DD-39-2`).
+            if matches!(
+                step.action,
+                ProbeActionKind::Navigate | ProbeActionKind::Click | ProbeActionKind::PressKey
+            ) {
+                let href_val = session
+                    .evaluate_value("window.location.href", effective_timeout)
+                    .await?;
+                if let Some(href) = href_val.as_str().filter(|s| !s.is_empty()) {
+                    verify_active_location_url(runtime_kind, href, base_url, canonical_worktree)?;
+                }
+
+                let telemetry = session.telemetry_snapshot();
+                while checked_nav_idx < telemetry.navigated_urls.len() {
+                    let nav_url = &telemetry.navigated_urls[checked_nav_idx];
+                    checked_nav_idx += 1;
+                    verify_active_location_url(
+                        runtime_kind,
+                        nav_url,
+                        base_url,
+                        canonical_worktree,
+                    )?;
+                }
+            }
+
+            Ok(())
+        }
+        .await;
+
+        if let Err(err) = step_result {
+            output.failed_step_index = Some(step_idx);
+            output.failure_reason = Some(format!(
+                "step #{step_idx} ({:?}) failed: {err}",
+                step.action
+            ));
+            if spec.capture_screenshots {
+                let shot_timeout = Duration::from_secs(5).min(step_timeout);
+                if let Ok(path) = session
+                    .capture_screenshot_with_suffix(
+                        &layout.screenshots_dir,
+                        step_idx,
+                        Some("failed"),
+                        shot_timeout,
+                    )
+                    .await
+                {
+                    output.screenshot_paths.push(path);
+                }
+            }
+            return Ok(());
+        }
+    }
+
+    // Final check on any remaining top-frame navigated URLs.
+    let telemetry = session.telemetry_snapshot();
+    while checked_nav_idx < telemetry.navigated_urls.len() {
+        let nav_url = &telemetry.navigated_urls[checked_nav_idx];
+        checked_nav_idx += 1;
+        if let Err(err) =
+            verify_active_location_url(runtime_kind, nav_url, base_url, canonical_worktree)
+        {
+            output.failure_reason = Some(format!("post-step URL containment failed: {err}"));
+            return Ok(());
+        }
+    }
+
+    if spec.capture_screenshots && output.screenshot_paths.is_empty() {
+        match session
+            .capture_screenshot_with_suffix(&layout.screenshots_dir, 0, None, step_timeout)
+            .await
+        {
+            Ok(path) => output.screenshot_paths.push(path),
+            Err(err) => output.failure_reason = Some(err.to_string()),
+        }
+    }
+
+    Ok(())
 }
 
 fn collect_cdp_telemetry(session: &CdpSession, output: &mut ProbeRunOutput) {

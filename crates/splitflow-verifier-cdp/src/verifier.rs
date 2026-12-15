@@ -268,6 +268,11 @@ async fn execute_probe_session(
             .metadata
             .insert("failure_reason".into(), json!(reason));
     }
+    if let Some(failed_step_index) = run_output.failed_step_index {
+        snapshot
+            .metadata
+            .insert("failed_step_index".into(), json!(failed_step_index));
+    }
     if let Some(reason) = &stopped_reason {
         snapshot
             .metadata

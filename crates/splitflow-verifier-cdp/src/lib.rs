@@ -7,12 +7,14 @@ pub mod verifier;
 
 pub use cdp_client::{CdpSession, CdpTelemetry};
 pub use config::{
-    validate_isolated_worktree, validate_job_id, validate_route_entry,
-    validate_target_and_routes, verify_loopback_url, CdpVerifierConfig,
+    validate_isolated_worktree, validate_job_id, validate_probe_steps, validate_route_entry,
+    validate_target_and_routes, verify_loopback_url, CdpVerifierConfig, DEFAULT_STEP_TIMEOUT_MS,
+    MAX_PROBE_STEPS, MAX_SELECTOR_CHARS, MAX_SLEEP_MS, MAX_STEP_LABEL_CHARS, MAX_STEP_TIMEOUT_MS,
+    MAX_STEP_VALUE_BYTES,
 };
 pub use launcher::{
     allocate_ephemeral_loopback_port, load_exempt_ignored_paths,
-    resolve_and_verify_navigation_url, validate_exempt_ignored_path,
+    resolve_and_verify_navigation_url, validate_exempt_ignored_path, verify_active_location_url,
 };
 pub use process_guard::{
     is_exempt_ignored_path, ProcessGroupGuard, WorktreePuritySnapshot, EXEMPT_IGNORED_BUILD_DIRS,
@@ -38,7 +40,8 @@ mod tests {
     use serde_json::{json, Value};
     use splitflow_core::{
         AppRuntimeKind, GuiPlaybookSpec, IntegrationProbeSpec, JobSnapshot, JobStatus,
-        JobSupervisor, LocalVerifierAdapter, SplitFlowError, WorktreeContext,
+        JobSupervisor, LocalVerifierAdapter, ProbeActionKind, ProbeActionStep, SplitFlowError,
+        WorktreeContext,
     };
     use tempfile::TempDir;
 
@@ -490,6 +493,7 @@ mod tests {
             start_command: None,
             target_url_or_entry: Some("http://127.0.0.1:8080".into()),
             routes_or_scenarios: vec!["/".into()],
+            steps: vec![],
             capture_screenshots: false,
             fail_on_console_error: true,
             timeout_seconds: 30,
@@ -570,6 +574,7 @@ mod tests {
             ]),
             target_url_or_entry: Some(format!("ws://127.0.0.1:{port}/devtools/page/1")),
             routes_or_scenarios: vec!["/login".into(), "/login#step2".into()],
+            steps: vec![],
             capture_screenshots: true,
             fail_on_console_error: true,
             timeout_seconds: 15,
@@ -626,6 +631,7 @@ mod tests {
             start_command: Some(vec!["google-chrome".into()]),
             target_url_or_entry: None,
             routes_or_scenarios: vec![],
+            steps: vec![],
             capture_screenshots: false,
             fail_on_console_error: true,
             timeout_seconds: 15,
@@ -647,6 +653,7 @@ mod tests {
             start_command: None,
             target_url_or_entry: Some(format!("http://127.0.0.1:{spoof_port}")),
             routes_or_scenarios: vec![],
+            steps: vec![],
             capture_screenshots: false,
             fail_on_console_error: true,
             timeout_seconds: 15,
@@ -677,6 +684,7 @@ mod tests {
             start_command: None,
             target_url_or_entry: Some(format!("http://127.0.0.1:{elec_port}")),
             routes_or_scenarios: vec!["#/deck".into()],
+            steps: vec![],
             capture_screenshots: true,
             fail_on_console_error: true,
             timeout_seconds: 15,
@@ -696,6 +704,7 @@ mod tests {
             start_command: None,
             target_url_or_entry: Some(format!("http://127.0.0.1:{elec_port}")),
             routes_or_scenarios: vec!["/etc/passwd".into()],
+            steps: vec![],
             capture_screenshots: false,
             fail_on_console_error: true,
             timeout_seconds: 15,
@@ -725,6 +734,7 @@ mod tests {
                 start_command: None,
                 target_url_or_entry: Some(format!("ws://127.0.0.1:{p_a}/devtools/page/1")),
                 routes_or_scenarios: vec!["/a".into()],
+                steps: vec![],
                 capture_screenshots: false,
                 fail_on_console_error: true,
                 timeout_seconds: 15,
@@ -752,6 +762,7 @@ mod tests {
                 start_command: None,
                 target_url_or_entry: Some(format!("ws://127.0.0.1:{p_b}/devtools/page/1")),
                 routes_or_scenarios: vec!["/b".into()],
+                steps: vec![],
                 capture_screenshots: false,
                 fail_on_console_error: true,
                 timeout_seconds: 15,
@@ -777,6 +788,7 @@ mod tests {
                 start_command: None,
                 target_url_or_entry: Some(format!("ws://127.0.0.1:{p_b}/devtools/page/1")),
                 routes_or_scenarios: vec!["/c".into()],
+                steps: vec![],
                 capture_screenshots: false,
                 fail_on_console_error: false,
                 timeout_seconds: 15,
@@ -803,6 +815,7 @@ mod tests {
                 start_command: None,
                 target_url_or_entry: Some(format!("ws://127.0.0.1:{p_d}/devtools/page/1")),
                 routes_or_scenarios: vec!["/d".into()],
+                steps: vec![],
                 capture_screenshots: false,
                 fail_on_console_error: true,
                 timeout_seconds: 15,
@@ -866,6 +879,7 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
                 ]),
                 target_url_or_entry: Some(format!("http://127.0.0.1:{port_ok}/health")),
                 routes_or_scenarios: vec!["/health".into(), "/api/rooms".into()],
+                steps: vec![],
                 capture_screenshots: false,
                 fail_on_console_error: true,
                 timeout_seconds: 15,
@@ -891,6 +905,7 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
                 ]),
                 target_url_or_entry: Some(format!("http://127.0.0.1:{port_err}/health")),
                 routes_or_scenarios: vec!["/api/fail".into()],
+                steps: vec![],
                 capture_screenshots: false,
                 fail_on_console_error: true,
                 timeout_seconds: 15,
@@ -923,6 +938,7 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
                 start_command: Some(vec![cli_script.to_string_lossy().to_string()]),
                 target_url_or_entry: None,
                 routes_or_scenarios: vec!["--version".into()],
+                steps: vec![],
                 capture_screenshots: false,
                 fail_on_console_error: true,
                 timeout_seconds: 15,
@@ -940,6 +956,7 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
                 start_command: Some(vec![cli_script.to_string_lossy().to_string()]),
                 target_url_or_entry: None,
                 routes_or_scenarios: vec!["--bad".into()],
+                steps: vec![],
                 capture_screenshots: false,
                 fail_on_console_error: true,
                 timeout_seconds: 15,
@@ -985,6 +1002,7 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
                 ]),
                 target_url_or_entry: None,
                 routes_or_scenarios: vec![],
+                steps: vec![],
                 capture_screenshots: false,
                 fail_on_console_error: true,
                 timeout_seconds: 1,
@@ -1015,6 +1033,7 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
                 ]),
                 target_url_or_entry: None,
                 routes_or_scenarios: vec![],
+                steps: vec![],
                 capture_screenshots: false,
                 fail_on_console_error: true,
                 timeout_seconds: 60,
@@ -1058,6 +1077,7 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
                 start_command: Some(vec![polluter.to_string_lossy().to_string()]),
                 target_url_or_entry: None,
                 routes_or_scenarios: vec![],
+                steps: vec![],
                 capture_screenshots: false,
                 fail_on_console_error: true,
                 timeout_seconds: 15,
@@ -1166,6 +1186,7 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
                 start_command: Some(vec![build_script.to_string_lossy().to_string()]),
                 target_url_or_entry: None,
                 routes_or_scenarios: vec![],
+                steps: vec![],
                 capture_screenshots: false,
                 fail_on_console_error: true,
                 timeout_seconds: 15,
@@ -1269,6 +1290,7 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
                 start_command: Some(vec![emit_custom.to_string_lossy().to_string()]),
                 target_url_or_entry: None,
                 routes_or_scenarios: vec![],
+                steps: vec![],
                 capture_screenshots: false,
                 fail_on_console_error: true,
                 timeout_seconds: 15,
@@ -1319,6 +1341,7 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
                 start_command: Some(vec![spawn_script.to_string_lossy().to_string()]),
                 target_url_or_entry: None,
                 routes_or_scenarios: vec![],
+                steps: vec![],
                 capture_screenshots: false,
                 fail_on_console_error: true,
                 timeout_seconds: 15,
@@ -1368,6 +1391,7 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
                     start_command: Some(vec![script.to_string_lossy().to_string()]),
                     target_url_or_entry: None,
                     routes_or_scenarios: vec![],
+                    steps: vec![],
                     capture_screenshots: false,
                     fail_on_console_error: true,
                     timeout_seconds: 15,
@@ -1402,6 +1426,7 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
                     start_command: Some(vec![script.to_string_lossy().to_string()]),
                     target_url_or_entry: None,
                     routes_or_scenarios: vec![],
+                    steps: vec![],
                     capture_screenshots: false,
                     fail_on_console_error: true,
                     timeout_seconds: 15,
@@ -1438,6 +1463,7 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
                     start_command: Some(vec![script.to_string_lossy().to_string()]),
                     target_url_or_entry: None,
                     routes_or_scenarios: vec![],
+                    steps: vec![],
                     capture_screenshots: false,
                     fail_on_console_error: true,
                     timeout_seconds: 15,
@@ -1481,6 +1507,7 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
                     start_command: Some(vec![script.to_string_lossy().to_string()]),
                     target_url_or_entry: None,
                     routes_or_scenarios: vec![],
+                    steps: vec![],
                     capture_screenshots: false,
                     fail_on_console_error: true,
                     timeout_seconds: 15,
@@ -1522,6 +1549,7 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
                     start_command: Some(vec![script.to_string_lossy().to_string()]),
                     target_url_or_entry: None,
                     routes_or_scenarios: vec![],
+                    steps: vec![],
                     capture_screenshots: false,
                     fail_on_console_error: true,
                     timeout_seconds: 15,
@@ -1578,6 +1606,7 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
                     start_command: None,
                     target_url_or_entry: None,
                     routes_or_scenarios: vec!["verify".into(), "--flag".into()],
+                    steps: vec![],
                     capture_screenshots: false,
                     fail_on_console_error: true,
                     timeout_seconds: 15,
@@ -1633,6 +1662,7 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
                     start_command: None,
                     target_url_or_entry: None,
                     routes_or_scenarios: vec!["only_named".into()],
+                    steps: vec![],
                     capture_screenshots: false,
                     fail_on_console_error: true,
                     timeout_seconds: 15,
@@ -1653,6 +1683,7 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
                 start_command: None,
                 target_url_or_entry: None,
                 routes_or_scenarios: vec![],
+                steps: vec![],
                 capture_screenshots: false,
                 fail_on_console_error: true,
                 timeout_seconds: 15,
@@ -1713,5 +1744,587 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
                 Some(vec!["npm".into(), "run".into(), "test".into()])
             );
         }
+    }
+
+    #[derive(Clone, Default)]
+    struct InteractiveMockCdpBehavior {
+        assert_text_actual: Option<String>,
+        assert_text_matches: bool,
+        click_redirects_to: Option<String>,
+        emit_frame_navigated_on_click: Option<String>,
+    }
+
+    #[derive(Clone)]
+    struct InteractiveMockCdpState {
+        behavior: InteractiveMockCdpBehavior,
+        current_href: Arc<Mutex<String>>,
+        call_function_calls: Arc<Mutex<Vec<Value>>>,
+        key_event_calls: Arc<Mutex<Vec<Value>>>,
+        released_objects: Arc<Mutex<Vec<String>>>,
+    }
+
+    async fn start_interactive_mock_cdp_server(
+        behavior: InteractiveMockCdpBehavior,
+    ) -> (
+        u16,
+        Arc<Mutex<Vec<Value>>>,
+        Arc<Mutex<Vec<Value>>>,
+        Arc<Mutex<Vec<String>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind interactive mock cdp");
+        let port = listener.local_addr().unwrap().port();
+        let call_function_calls = Arc::new(Mutex::new(Vec::new()));
+        let key_event_calls = Arc::new(Mutex::new(Vec::new()));
+        let released_objects = Arc::new(Mutex::new(Vec::new()));
+        let state = InteractiveMockCdpState {
+            behavior,
+            current_href: Arc::new(Mutex::new(format!("http://127.0.0.1:{port}/"))),
+            call_function_calls: Arc::clone(&call_function_calls),
+            key_event_calls: Arc::clone(&key_event_calls),
+            released_objects: Arc::clone(&released_objects),
+        };
+
+        let app = Router::new()
+            .route("/devtools/page/1", get(interactive_mock_cdp_ws_handler))
+            .with_state(state);
+
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        (
+            port,
+            call_function_calls,
+            key_event_calls,
+            released_objects,
+            handle,
+        )
+    }
+
+    async fn interactive_mock_cdp_ws_handler(
+        ws: WebSocketUpgrade,
+        State(state): State<InteractiveMockCdpState>,
+    ) -> impl IntoResponse {
+        ws.on_upgrade(move |socket| handle_interactive_mock_cdp_socket(socket, state))
+    }
+
+    async fn handle_interactive_mock_cdp_socket(
+        mut socket: WebSocket,
+        state: InteractiveMockCdpState,
+    ) {
+        let png_b64 = base64::engine::general_purpose::STANDARD.encode(TINY_PNG_BYTES);
+
+        while let Some(Ok(msg)) = socket.recv().await {
+            let WsMessage::Text(text) = msg else {
+                continue;
+            };
+            let Ok(req) = serde_json::from_str::<Value>(&text) else {
+                continue;
+            };
+            let id = req.get("id").and_then(Value::as_u64).unwrap_or(0);
+            let method = req
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+
+            match method.as_str() {
+                "Runtime.enable" | "Log.enable" | "Page.enable" | "Network.enable" => {
+                    let _ = socket
+                        .send(WsMessage::Text(
+                            json!({ "id": id, "result": {} }).to_string().into(),
+                        ))
+                        .await;
+                }
+                "Page.navigate" => {
+                    let url = params.get("url").and_then(Value::as_str).unwrap_or("");
+                    *state.current_href.lock().unwrap() = url.to_string();
+                    let _ = socket
+                        .send(WsMessage::Text(
+                            json!({ "id": id, "result": { "frameId": "F1", "loaderId": "L1" } })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await;
+                    let _ = socket
+                        .send(WsMessage::Text(
+                            json!({
+                                "method": "Page.frameNavigated",
+                                "params": { "frame": { "id": "F1", "url": url } }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await;
+                    let _ = socket
+                        .send(WsMessage::Text(
+                            json!({ "method": "Page.loadEventFired", "params": { "timestamp": 1.0 } })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await;
+                }
+                "Runtime.evaluate" => {
+                    let expr = params
+                        .get("expression")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let return_by_value = params
+                        .get("returnByValue")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true);
+                    if expr == "globalThis" && !return_by_value {
+                        let _ = socket
+                            .send(WsMessage::Text(
+                                json!({
+                                    "id": id,
+                                    "result": { "result": { "type": "object", "objectId": "obj-global-1" } }
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await;
+                    } else if expr.contains("window.location.href") {
+                        let href = state.current_href.lock().unwrap().clone();
+                        let _ = socket
+                            .send(WsMessage::Text(
+                                json!({ "id": id, "result": { "result": { "value": href } } })
+                                    .to_string()
+                                    .into(),
+                            ))
+                            .await;
+                    } else {
+                        let _ = socket
+                            .send(WsMessage::Text(
+                                json!({ "id": id, "result": { "result": { "value": true } } })
+                                    .to_string()
+                                    .into(),
+                            ))
+                            .await;
+                    }
+                }
+                "Runtime.callFunctionOn" => {
+                    state.call_function_calls.lock().unwrap().push(params.clone());
+                    let decl = params
+                        .get("functionDeclaration")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let result_value = if decl.contains("actual.includes(expected)") {
+                        let expected = params
+                            .get("arguments")
+                            .and_then(Value::as_array)
+                            .and_then(|a| a.get(1))
+                            .and_then(|v| v.get("value"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let actual = state
+                            .behavior
+                            .assert_text_actual
+                            .clone()
+                            .unwrap_or_else(|| expected.to_string());
+                        let matched = state.behavior.assert_text_matches && actual.contains(expected);
+                        json!({ "found": true, "matched": matched, "actual": actual })
+                    } else if decl.contains("MouseEvent('click'") {
+                        if let Some(redirect) = &state.behavior.click_redirects_to {
+                            *state.current_href.lock().unwrap() = redirect.clone();
+                        }
+                        if let Some(nav_url) = &state.behavior.emit_frame_navigated_on_click {
+                            let _ = socket
+                                .send(WsMessage::Text(
+                                    json!({
+                                        "method": "Page.frameNavigated",
+                                        "params": { "frame": { "id": "F1", "url": nav_url } }
+                                    })
+                                    .to_string()
+                                    .into(),
+                                ))
+                                .await;
+                        }
+                        json!({ "ok": true })
+                    } else if decl.contains("HTMLInputElement.prototype")
+                        || decl.contains("el.focus()")
+                    {
+                        json!({ "ok": true })
+                    } else {
+                        json!({ "found": true, "visible": true })
+                    };
+
+                    let _ = socket
+                        .send(WsMessage::Text(
+                            json!({ "id": id, "result": { "result": { "value": result_value } } })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await;
+                }
+                "Runtime.releaseObject" => {
+                    if let Some(oid) = params.get("objectId").and_then(Value::as_str) {
+                        state.released_objects.lock().unwrap().push(oid.to_string());
+                    }
+                    let _ = socket
+                        .send(WsMessage::Text(
+                            json!({ "id": id, "result": {} }).to_string().into(),
+                        ))
+                        .await;
+                }
+                "Input.dispatchKeyEvent" => {
+                    state.key_event_calls.lock().unwrap().push(params);
+                    let _ = socket
+                        .send(WsMessage::Text(
+                            json!({ "id": id, "result": {} }).to_string().into(),
+                        ))
+                        .await;
+                }
+                "Page.captureScreenshot" => {
+                    let _ = socket
+                        .send(WsMessage::Text(
+                            json!({ "id": id, "result": { "data": png_b64 } })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await;
+                }
+                _ => {
+                    let _ = socket
+                        .send(WsMessage::Text(
+                            json!({ "id": id, "result": {} }).to_string().into(),
+                        ))
+                        .await;
+                }
+            }
+        }
+    }
+
+    fn make_step(action: ProbeActionKind) -> ProbeActionStep {
+        ProbeActionStep {
+            action,
+            route: None,
+            selector: None,
+            value: None,
+            timeout_ms: None,
+            label: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn tc39_01_interactive_steps_playbook_zero_interpolation_and_labeled_screenshot() {
+        let fixture = GitWorktreeFixture::new();
+        let state_tmp = TempDir::new().unwrap();
+        let verifier = test_verifier(state_tmp.path().to_path_buf());
+
+        let (port, call_fn_calls, key_calls, released_objs, _srv) =
+            start_interactive_mock_cdp_server(InteractiveMockCdpBehavior {
+                assert_text_actual: Some("Submitted ok".into()),
+                assert_text_matches: true,
+                click_redirects_to: None,
+                emit_frame_navigated_on_click: None,
+            })
+            .await;
+
+        let special_value = "it's \"quoted\" $var `backtick`";
+        let steps = vec![
+            ProbeActionStep {
+                selector: Some("#email".into()),
+                ..make_step(ProbeActionKind::WaitFor)
+            },
+            ProbeActionStep {
+                selector: Some("#email".into()),
+                value: Some(special_value.into()),
+                ..make_step(ProbeActionKind::Fill)
+            },
+            ProbeActionStep {
+                selector: Some("button[type='submit']".into()),
+                ..make_step(ProbeActionKind::Click)
+            },
+            ProbeActionStep {
+                selector: Some("#email".into()),
+                value: Some("Enter".into()),
+                ..make_step(ProbeActionKind::PressKey)
+            },
+            ProbeActionStep {
+                selector: Some(".toast-success".into()),
+                ..make_step(ProbeActionKind::AssertVisible)
+            },
+            ProbeActionStep {
+                selector: Some(".toast-success".into()),
+                value: Some("Submitted".into()),
+                ..make_step(ProbeActionKind::AssertText)
+            },
+            ProbeActionStep {
+                label: Some("after_submit".into()),
+                ..make_step(ProbeActionKind::Screenshot)
+            },
+        ];
+
+        let job_id = verifier
+            .dispatch_probe(IntegrationProbeSpec {
+                worktree: fixture.worktree_context(),
+                runtime_kind: AppRuntimeKind::Web,
+                start_command: None,
+                target_url_or_entry: Some(format!("ws://127.0.0.1:{port}/devtools/page/1")),
+                routes_or_scenarios: vec![],
+                steps,
+                capture_screenshots: true,
+                fail_on_console_error: true,
+                timeout_seconds: 15,
+            })
+            .await
+            .expect("dispatch interactive web probe");
+
+        let snap = wait_for_terminal(&verifier, &job_id, Duration::from_secs(10)).await;
+        assert_eq!(
+            snap.status,
+            JobStatus::Succeeded,
+            "metadata={:?}",
+            snap.metadata
+        );
+
+        // Verify Runtime.callFunctionOn received literal arguments without JS interpolation.
+        let calls = call_fn_calls.lock().unwrap().clone();
+        assert!(
+            calls.len() >= 6,
+            "expected at least 6 callFunctionOn invocations, got {}",
+            calls.len()
+        );
+        let mut saw_fill_literal = false;
+        for call in &calls {
+            let decl = call["functionDeclaration"].as_str().unwrap_or("");
+            assert!(
+                !decl.contains(special_value),
+                "functionDeclaration must NEVER interpolate fill value"
+            );
+            assert!(
+                !decl.contains("#email"),
+                "functionDeclaration must NEVER interpolate selector"
+            );
+            if let Some(args) = call["arguments"].as_array() {
+                if args.len() == 2
+                    && args[0]["value"] == json!("#email")
+                    && args[1]["value"] == json!(special_value)
+                {
+                    saw_fill_literal = true;
+                }
+            }
+        }
+        assert!(
+            saw_fill_literal,
+            "expected literal fill arguments in Runtime.callFunctionOn arguments array"
+        );
+        assert!(
+            !released_objs.lock().unwrap().is_empty(),
+            "expected Runtime.releaseObject to release globalThis objectIds"
+        );
+
+        // Verify Input.dispatchKeyEvent received keyDown + keyUp.
+        let keys = key_calls.lock().unwrap().clone();
+        assert_eq!(keys.len(), 2, "expected keyDown + keyUp, got {keys:?}");
+        assert_eq!(keys[0]["type"], json!("keyDown"));
+        assert_eq!(keys[0]["key"], json!("Enter"));
+        assert_eq!(keys[0]["windowsVirtualKeyCode"], json!(13));
+        assert_eq!(keys[1]["type"], json!("keyUp"));
+        assert_eq!(keys[1]["key"], json!("Enter"));
+
+        // Verify labeled screenshot step-00-after_submit.png with valid PNG header.
+        assert_eq!(snap.screenshot_paths.len(), 1);
+        assert!(
+            snap.screenshot_paths[0].ends_with("/step-00-after_submit.png"),
+            "unexpected screenshot path: {}",
+            snap.screenshot_paths[0]
+        );
+        let png_bytes = fs::read(&snap.screenshot_paths[0]).expect("read screenshot");
+        assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_worktree_git_clean(&fixture.linked_worktree);
+    }
+
+    #[tokio::test]
+    async fn tc39_02_step_assertion_timeout_captures_failure_screenshot_and_index() {
+        let fixture = GitWorktreeFixture::new();
+        let state_tmp = TempDir::new().unwrap();
+        let verifier = test_verifier(state_tmp.path().to_path_buf());
+
+        let (port, _, _, _, _srv) =
+            start_interactive_mock_cdp_server(InteractiveMockCdpBehavior {
+                assert_text_actual: Some("Pending Sync".into()),
+                assert_text_matches: false,
+                click_redirects_to: None,
+                emit_frame_navigated_on_click: None,
+            })
+            .await;
+
+        let steps = vec![
+            ProbeActionStep {
+                selector: Some("#status".into()),
+                ..make_step(ProbeActionKind::WaitFor)
+            },
+            ProbeActionStep {
+                selector: Some("#status".into()),
+                value: Some("Completed".into()),
+                timeout_ms: Some(200),
+                ..make_step(ProbeActionKind::AssertText)
+            },
+        ];
+
+        let job_id = verifier
+            .dispatch_probe(IntegrationProbeSpec {
+                worktree: fixture.worktree_context(),
+                runtime_kind: AppRuntimeKind::Web,
+                start_command: None,
+                target_url_or_entry: Some(format!("ws://127.0.0.1:{port}/devtools/page/1")),
+                routes_or_scenarios: vec![],
+                steps,
+                capture_screenshots: true,
+                fail_on_console_error: true,
+                timeout_seconds: 15,
+            })
+            .await
+            .expect("dispatch failing step probe");
+
+        let snap = wait_for_terminal(&verifier, &job_id, Duration::from_secs(10)).await;
+        assert_eq!(snap.status, JobStatus::Failed);
+        assert_eq!(snap.metadata.get("failed_step_index"), Some(&json!(1)));
+
+        let reason = snap
+            .metadata
+            .get("failure_reason")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        assert!(
+            reason.contains("step #1"),
+            "failure_reason must identify step #1: {reason}"
+        );
+        assert!(
+            reason.contains("Completed") && reason.contains("Pending Sync"),
+            "failure_reason must report expected and observed text: {reason}"
+        );
+        assert!(
+            snap.screenshot_paths
+                .iter()
+                .any(|p| p.ends_with("/step-01-failed.png")),
+            "expected step-01-failed.png in {:?}",
+            snap.screenshot_paths
+        );
+        let failed_shot = snap
+            .screenshot_paths
+            .iter()
+            .find(|p| p.ends_with("/step-01-failed.png"))
+            .unwrap();
+        assert!(fs::read(failed_shot)
+            .unwrap()
+            .starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
+
+    #[tokio::test]
+    async fn tc39_03_pre_dispatch_step_validation_and_post_click_external_url_escape() {
+        let fixture = GitWorktreeFixture::new();
+        let state_tmp = TempDir::new().unwrap();
+        let verifier = test_verifier(state_tmp.path().to_path_buf());
+
+        // (a) Invalid steps rejected synchronously with ContractViolation & 0 job dirs created
+        let invalid_cases: Vec<(AppRuntimeKind, Vec<ProbeActionStep>)> = vec![
+            (
+                AppRuntimeKind::Cli,
+                vec![ProbeActionStep {
+                    label: Some("ok".into()),
+                    ..make_step(ProbeActionKind::Screenshot)
+                }],
+            ),
+            (
+                AppRuntimeKind::Web,
+                vec![ProbeActionStep {
+                    selector: Some("   ".into()),
+                    ..make_step(ProbeActionKind::Click)
+                }],
+            ),
+            (
+                AppRuntimeKind::Web,
+                vec![ProbeActionStep {
+                    route: Some("https://evil.example.com".into()),
+                    ..make_step(ProbeActionKind::Navigate)
+                }],
+            ),
+            (
+                AppRuntimeKind::Web,
+                vec![ProbeActionStep {
+                    label: Some("../x".into()),
+                    ..make_step(ProbeActionKind::Screenshot)
+                }],
+            ),
+            (
+                AppRuntimeKind::Web,
+                vec![ProbeActionStep {
+                    timeout_ms: Some(99_999),
+                    ..make_step(ProbeActionKind::SleepMs)
+                }],
+            ),
+        ];
+
+        for (idx, (rt, steps)) in invalid_cases.into_iter().enumerate() {
+            let res = verifier
+                .dispatch_probe(IntegrationProbeSpec {
+                    worktree: fixture.worktree_context(),
+                    runtime_kind: rt,
+                    start_command: None,
+                    target_url_or_entry: Some("http://127.0.0.1:8080".into()),
+                    routes_or_scenarios: vec![],
+                    steps,
+                    capture_screenshots: false,
+                    fail_on_console_error: true,
+                    timeout_seconds: 15,
+                })
+                .await;
+            assert!(
+                matches!(res, Err(SplitFlowError::ContractViolation(_))),
+                "invalid step case #{idx} must fail with ContractViolation, got {res:?}"
+            );
+        }
+        assert!(
+            fs::read_dir(state_tmp.path()).unwrap().next().is_none(),
+            "rejected step specs must create 0 job dirs"
+        );
+
+        // (b) Post-click external URL escape intercepted via window.location.href & Page.frameNavigated
+        let (port, _, _, _, _srv) =
+            start_interactive_mock_cdp_server(InteractiveMockCdpBehavior {
+                assert_text_actual: None,
+                assert_text_matches: true,
+                click_redirects_to: Some("https://evil.example.com/phish".into()),
+                emit_frame_navigated_on_click: Some("https://evil.example.com/phish".into()),
+            })
+            .await;
+
+        let job_id = verifier
+            .dispatch_probe(IntegrationProbeSpec {
+                worktree: fixture.worktree_context(),
+                runtime_kind: AppRuntimeKind::Web,
+                start_command: None,
+                target_url_or_entry: Some(format!("ws://127.0.0.1:{port}/devtools/page/1")),
+                routes_or_scenarios: vec![],
+                steps: vec![ProbeActionStep {
+                    selector: Some("a.phish".into()),
+                    ..make_step(ProbeActionKind::Click)
+                }],
+                capture_screenshots: false,
+                fail_on_console_error: true,
+                timeout_seconds: 15,
+            })
+            .await
+            .expect("dispatch click escape probe");
+
+        let snap = wait_for_terminal(&verifier, &job_id, Duration::from_secs(10)).await;
+        assert_eq!(snap.status, JobStatus::Failed);
+        assert_eq!(snap.metadata.get("failed_step_index"), Some(&json!(0)));
+        let reason = snap
+            .metadata
+            .get("failure_reason")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        assert!(
+            reason.contains("non-loopback") || reason.contains("evil.example.com"),
+            "expected loopback/origin violation in failure_reason, got '{reason}'"
+        );
     }
 }

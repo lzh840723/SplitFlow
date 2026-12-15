@@ -3,7 +3,10 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
-use splitflow_core::{AppRuntimeKind, IntegrationProbeSpec, SplitFlowError, SplitFlowResult};
+use splitflow_core::{
+    AppRuntimeKind, IntegrationProbeSpec, ProbeActionKind, ProbeActionStep, SplitFlowError,
+    SplitFlowResult,
+};
 use tokio::process::Command;
 use url::{Host, Url};
 
@@ -13,6 +16,14 @@ pub const MAX_TIMEOUT_SECS: u64 = 3600;
 pub const DEFAULT_READINESS_TIMEOUT_SECS: u64 = 30;
 pub const DEFAULT_POST_LOAD_SETTLE_MS: u64 = 200;
 pub const DEFAULT_KILL_GRACE_PERIOD_SECS: u64 = 2;
+
+pub const MAX_PROBE_STEPS: usize = 64;
+pub const DEFAULT_STEP_TIMEOUT_MS: u64 = 5_000;
+pub const MAX_STEP_TIMEOUT_MS: u64 = 60_000;
+pub const MAX_SLEEP_MS: u64 = 30_000;
+pub const MAX_SELECTOR_CHARS: usize = 1024;
+pub const MAX_STEP_VALUE_BYTES: usize = 16_384;
+pub const MAX_STEP_LABEL_CHARS: usize = 32;
 
 const DISALLOWED_ELECTRON_BROWSER_BINS: &[&str] = &[
     "chrome",
@@ -502,11 +513,161 @@ pub fn validate_relative_worktree_entry(
     Ok(())
 }
 
+/// Synchronous fail-closed validation of interactive CDP `steps` (`DD-39-1`).
+pub fn validate_probe_steps(
+    runtime_kind: AppRuntimeKind,
+    steps: &[ProbeActionStep],
+) -> SplitFlowResult<()> {
+    if steps.len() > MAX_PROBE_STEPS {
+        return Err(SplitFlowError::ContractViolation(format!(
+            "steps length {} exceeds maximum {MAX_PROBE_STEPS}",
+            steps.len()
+        )));
+    }
+
+    if !steps.is_empty() && !matches!(runtime_kind, AppRuntimeKind::Electron | AppRuntimeKind::Web)
+    {
+        return Err(SplitFlowError::ContractViolation(
+            "interactive CDP 'steps' are only supported for 'electron' and 'web' runtimes".into(),
+        ));
+    }
+
+    for (idx, step) in steps.iter().enumerate() {
+        if let Some(lbl) = &step.label {
+            let len = lbl.chars().count();
+            if len == 0
+                || len > MAX_STEP_LABEL_CHARS
+                || !lbl
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            {
+                return Err(SplitFlowError::ContractViolation(format!(
+                    "step #{idx} label '{lbl}' must be 1..={MAX_STEP_LABEL_CHARS} chars matching [A-Za-z0-9_-]"
+                )));
+            }
+        }
+
+        if let Some(ms) = step.timeout_ms {
+            let max_allowed = if step.action == ProbeActionKind::SleepMs {
+                MAX_SLEEP_MS
+            } else {
+                MAX_STEP_TIMEOUT_MS
+            };
+            if ms == 0 || ms > max_allowed {
+                return Err(SplitFlowError::ContractViolation(format!(
+                    "step #{idx} timeout_ms ({ms}) must be in 1..={max_allowed}"
+                )));
+            }
+        }
+
+        match step.action {
+            ProbeActionKind::Navigate => {
+                let route = step.route.as_deref().ok_or_else(|| {
+                    SplitFlowError::ContractViolation(format!(
+                        "step #{idx} (navigate) requires 'route'"
+                    ))
+                })?;
+                validate_route_entry(route).map_err(|err| {
+                    SplitFlowError::ContractViolation(format!(
+                        "step #{idx} (navigate) invalid route: {err}"
+                    ))
+                })?;
+            }
+            ProbeActionKind::WaitFor | ProbeActionKind::Click | ProbeActionKind::AssertVisible => {
+                validate_step_selector(idx, step.selector.as_deref(), step.action)?;
+            }
+            ProbeActionKind::Fill => {
+                validate_step_selector(idx, step.selector.as_deref(), step.action)?;
+                let value = step.value.as_deref().ok_or_else(|| {
+                    SplitFlowError::ContractViolation(format!(
+                        "step #{idx} (fill) requires 'value' (empty string permitted)"
+                    ))
+                })?;
+                if value.len() > MAX_STEP_VALUE_BYTES || value.contains('\0') {
+                    return Err(SplitFlowError::ContractViolation(format!(
+                        "step #{idx} (fill) value must be <= {MAX_STEP_VALUE_BYTES} bytes and contain no NUL bytes"
+                    )));
+                }
+            }
+            ProbeActionKind::AssertText => {
+                validate_step_selector(idx, step.selector.as_deref(), step.action)?;
+                let value = step.value.as_deref().ok_or_else(|| {
+                    SplitFlowError::ContractViolation(format!(
+                        "step #{idx} (assert_text) requires non-empty 'value'"
+                    ))
+                })?;
+                if value.is_empty() || value.len() > MAX_STEP_VALUE_BYTES || value.contains('\0') {
+                    return Err(SplitFlowError::ContractViolation(format!(
+                        "step #{idx} (assert_text) value must be 1..={MAX_STEP_VALUE_BYTES} bytes and contain no NUL bytes"
+                    )));
+                }
+            }
+            ProbeActionKind::PressKey => {
+                let key = step.value.as_deref().ok_or_else(|| {
+                    SplitFlowError::ContractViolation(format!(
+                        "step #{idx} (press_key) requires 'value' key name"
+                    ))
+                })?;
+                let char_len = key.chars().count();
+                if key.trim().is_empty()
+                    || char_len == 0
+                    || char_len > 32
+                    || key.chars().any(char::is_control)
+                {
+                    return Err(SplitFlowError::ContractViolation(format!(
+                        "step #{idx} (press_key) value must be 1..=32 non-blank, non-control chars"
+                    )));
+                }
+                if let Some(sel) = step.selector.as_deref() {
+                    validate_step_selector(idx, Some(sel), step.action)?;
+                }
+            }
+            ProbeActionKind::SleepMs => {
+                let ms = step.timeout_ms.ok_or_else(|| {
+                    SplitFlowError::ContractViolation(format!(
+                        "step #{idx} (sleep_ms) requires 'timeout_ms' in 1..={MAX_SLEEP_MS}"
+                    ))
+                })?;
+                if ms == 0 || ms > MAX_SLEEP_MS {
+                    return Err(SplitFlowError::ContractViolation(format!(
+                        "step #{idx} (sleep_ms) timeout_ms ({ms}) must be in 1..={MAX_SLEEP_MS}"
+                    )));
+                }
+            }
+            ProbeActionKind::Screenshot => {}
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_step_selector(
+    idx: usize,
+    selector: Option<&str>,
+    action: ProbeActionKind,
+) -> SplitFlowResult<()> {
+    let sel = selector.ok_or_else(|| {
+        SplitFlowError::ContractViolation(format!(
+            "step #{idx} ({action:?}) requires 'selector'"
+        ))
+    })?;
+    let char_len = sel.chars().count();
+    if char_len == 0 || char_len > MAX_SELECTOR_CHARS || sel.trim().is_empty() || sel.contains('\0')
+    {
+        return Err(SplitFlowError::ContractViolation(format!(
+            "step #{idx} ({action:?}) selector must be 1..={MAX_SELECTOR_CHARS} non-blank chars without NUL bytes"
+        )));
+    }
+    Ok(())
+}
+
 /// Synchronous pre-dispatch validation of `IntegrationProbeSpec` (Gates 1 & 3 of `DD-1`).
 pub fn validate_target_and_routes(
     spec: &IntegrationProbeSpec,
     canonical_worktree: &Path,
 ) -> SplitFlowResult<()> {
+    validate_probe_steps(spec.runtime_kind, &spec.steps)?;
+
     if !(MIN_TIMEOUT_SECS..=MAX_TIMEOUT_SECS).contains(&spec.timeout_seconds) {
         return Err(SplitFlowError::ContractViolation(format!(
             "timeout_seconds must be in {MIN_TIMEOUT_SECS}..={MAX_TIMEOUT_SECS}, got {}",

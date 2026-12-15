@@ -1,8 +1,10 @@
 use std::borrow::Cow;
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use base64::Engine;
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ErrorData,
@@ -16,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use splitflow_core::{
     AppRuntimeKind, CoderEngineKind, CoderTaskSpec, GuiPlaybookSpec, IntegrationProbeSpec,
-    JobStatus, SplitFlowError, WorktreeContext,
+    JobSnapshot, JobStatus, ProbeActionStep, SplitFlowError, WorktreeContext,
 };
 
 use crate::github_tools::{
@@ -25,13 +27,13 @@ use crate::github_tools::{
 use crate::state::GatewayState;
 
 /// Concise SplitFlow 5-stage workflow instructions injected via MCP
-/// `InitializeResult.instructions` (`DD-34-1`, `DD-38-3`, <= 1,200 bytes).
+/// `InitializeResult.instructions` (`DD-34-1`, `DD-38-3`, `DD-39-4`, <= 1,200 bytes).
 pub const SPLITFLOW_MCP_INSTRUCTIONS: &str = "\
 SplitFlow 5-stage workflow (Cloud Brain + local macOS splitflowd):
 1. Issue: align scope & AC, open structured GitHub Issue.
 2. dplan: freeze docs/design/issue-<N>/{design.md,test-design.md,traceability.json,review.md} via docs-only PR (Refs #<N>) and merge.
-3. dtask: workspace_prepare, then dispatch_coder_job (frozen spec_path + allowed_paths) to author code & unit-test files only (no full-repo test suites or release builds in agy); open PR.
-4. DAccept (0 Agy tokens): review PR diff/comments, run Stage 4a run_integration_probe(cli) full test/build gate -> Stage 4b real-host probe; narrow hotfix + re-probe on failure.
+3. dtask: workspace_prepare, then dispatch_coder_job (frozen spec_path + allowed_paths) to author code & unit-test files only (no full-repo tests/builds in agy); open PR.
+4. DAccept (0 Agy tokens): review PR, run Stage 4a run_integration_probe(cli) test/build gate -> Stage 4b real-host probe (steps + poll_job(include_screenshots=true) for UI visual check); narrow hotfix + re-probe on failure.
 5. dclose: squash-merge PR, workspace_cleanup, post summary, close Issue.
 
 Hard invariants:
@@ -45,6 +47,13 @@ const _: () = assert!(SPLITFLOW_MCP_INSTRUCTIONS.len() <= 1200);
 /// Maximum allowed `wait_seconds` for `poll_job` server-side long-polling (`DD-34-2`).
 pub const MAX_POLL_WAIT_SECONDS: u64 = 30;
 
+/// Default & maximum PNG screenshot attachment limits for `poll_job` (`DD-39-3`).
+pub const DEFAULT_POLL_MAX_SCREENSHOTS: usize = 4;
+pub const MAX_POLL_SCREENSHOTS_LIMIT: usize = 10;
+pub const MAX_SINGLE_SCREENSHOT_BYTES: u64 = 4 * 1024 * 1024;
+pub const MAX_TOTAL_SCREENSHOT_BYTES: u64 = 8 * 1024 * 1024;
+const PNG_MAGIC_HEADER: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+
 fn default_true() -> bool {
     true
 }
@@ -55,6 +64,10 @@ fn default_inspect_tail() -> usize {
 
 fn default_poll_tail() -> usize {
     40
+}
+
+fn default_max_screenshots() -> usize {
+    DEFAULT_POLL_MAX_SCREENSHOTS
 }
 
 fn default_stop_reason() -> String {
@@ -129,13 +142,15 @@ pub struct WorkspaceCleanupArgs {
     pub sync_main: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunIntegrationProbeArgs {
     pub repo: String,
     pub issue_number: u64,
     pub runtime_kind: WireRuntimeKind,
     #[serde(default)]
     pub routes_or_scenarios: Vec<String>,
+    #[serde(default)]
+    pub steps: Vec<ProbeActionStep>,
     #[serde(default = "default_true")]
     pub capture_screenshots: bool,
 }
@@ -165,6 +180,10 @@ pub struct PollJobArgs {
     pub tail_lines: usize,
     #[serde(default)]
     pub wait_seconds: u64,
+    #[serde(default)]
+    pub include_screenshots: bool,
+    #[serde(default = "default_max_screenshots")]
+    pub max_screenshots: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -229,7 +248,7 @@ pub fn build_tool_definitions() -> Vec<Tool> {
         ),
         Tool::new(
             Cow::Borrowed("run_integration_probe"),
-            Cow::Borrowed("Asynchronously run 0-Agy-token verification in the issue worktree: Stage 4a CLI test/build gates (runtime_kind='cli') or Stage 4b real application hosts (Electron + CDP, Headless Web, Backend), collecting logs, error assertions, and screenshots. Returns job_id immediately."),
+            Cow::Borrowed("Asynchronously run 0-Agy-token verification in the issue worktree: Stage 4a CLI test/build gates (runtime_kind='cli') or Stage 4b real application hosts (Electron + CDP, Headless Web, Backend) with optional interactive CDP action steps, collecting logs, error assertions, and screenshots. Returns job_id immediately."),
             schema_object(json!({
                 "type": "object",
                 "properties": {
@@ -237,6 +256,26 @@ pub fn build_tool_definitions() -> Vec<Tool> {
                     "issue_number": { "type": "integer", "minimum": 1 },
                     "runtime_kind": { "type": "string", "enum": ["electron", "web", "backend_service", "cli"] },
                     "routes_or_scenarios": { "type": "array", "items": { "type": "string" } },
+                    "steps": {
+                        "type": "array",
+                        "maxItems": 64,
+                        "description": "Optional sequential interactive CDP action steps (electron/web runtimes only).",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "action": {
+                                    "type": "string",
+                                    "enum": ["navigate", "wait_for", "click", "fill", "press_key", "assert_visible", "assert_text", "sleep_ms", "screenshot"]
+                                },
+                                "route": { "type": "string", "description": "Loopback route or URL for action='navigate'." },
+                                "selector": { "type": "string", "description": "CSS selector for wait_for/click/fill/press_key/assert_visible/assert_text." },
+                                "value": { "type": "string", "description": "Input text for fill, key name for press_key, or expected substring for assert_text." },
+                                "timeout_ms": { "type": "integer", "minimum": 1, "maximum": 60000, "description": "Optional per-step timeout in ms (default 5000; sleep_ms max 30000)." },
+                                "label": { "type": "string", "description": "Optional [A-Za-z0-9_-]{1,32} suffix for action='screenshot'." }
+                            },
+                            "required": ["action"]
+                        }
+                    },
                     "capture_screenshots": { "type": "boolean", "default": true }
                 },
                 "required": ["repo", "issue_number", "runtime_kind"]
@@ -278,7 +317,7 @@ pub fn build_tool_definitions() -> Vec<Tool> {
         ),
         Tool::new(
             Cow::Borrowed("poll_job"),
-            Cow::Borrowed("Poll the current status, modified files, error assertions, screenshots, and log tail of an asynchronous coding or verification job."),
+            Cow::Borrowed("Poll the current status, modified files, error assertions, screenshots (optionally attached inline as MCP ImageContent on terminal snapshots), and log tail of an asynchronous coding or verification job."),
             schema_object(json!({
                 "type": "object",
                 "properties": {
@@ -290,6 +329,18 @@ pub fn build_tool_definitions() -> Vec<Tool> {
                         "minimum": 0,
                         "maximum": 30,
                         "description": "Optional server-side long-poll duration in seconds (0..=30) before returning if the job is still QUEUED or RUNNING."
+                    },
+                    "include_screenshots": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "When true and the job has reached a terminal state, attach validated PNG screenshots inline as MCP ImageContent blocks."
+                    },
+                    "max_screenshots": {
+                        "type": "integer",
+                        "default": 4,
+                        "minimum": 1,
+                        "maximum": 10,
+                        "description": "Maximum number of PNG ImageContent blocks to attach when include_screenshots=true (1..=10)."
                     }
                 },
                 "required": ["job_id"]
@@ -409,6 +460,13 @@ impl SplitFlowMcpHandler {
                 require_nonempty(&args.repo, "repo")?;
                 require_issue_number(args.issue_number)?;
 
+                let runtime_kind: AppRuntimeKind = args.runtime_kind.into();
+                if let Err(err) =
+                    splitflow_verifier_cdp::validate_probe_steps(runtime_kind, &args.steps)
+                {
+                    return Err(ErrorData::invalid_params(err.to_string(), None));
+                }
+
                 let worktree = match self.state.get_prepared_worktree(&args.repo, args.issue_number)
                 {
                     Ok(wt) => wt,
@@ -417,10 +475,11 @@ impl SplitFlowMcpHandler {
 
                 let spec = IntegrationProbeSpec {
                     worktree,
-                    runtime_kind: args.runtime_kind.into(),
+                    runtime_kind,
                     start_command: None,
                     target_url_or_entry: None,
                     routes_or_scenarios: args.routes_or_scenarios,
+                    steps: args.steps,
                     capture_screenshots: args.capture_screenshots,
                     fail_on_console_error: true,
                     timeout_seconds: self.state.config.probe_timeout_seconds,
@@ -557,6 +616,15 @@ impl SplitFlowMcpHandler {
                         None,
                     ));
                 }
+                if !(1..=MAX_POLL_SCREENSHOTS_LIMIT).contains(&args.max_screenshots) {
+                    return Err(ErrorData::invalid_params(
+                        format!(
+                            "parameter 'max_screenshots' ({}) must be in 1..={MAX_POLL_SCREENSHOTS_LIMIT}",
+                            args.max_screenshots
+                        ),
+                        None,
+                    ));
+                }
 
                 let mut snapshot = match self
                     .state
@@ -601,7 +669,26 @@ impl SplitFlowMcpHandler {
                 if is_terminal_status(snapshot.status) {
                     self.state.untrack_active_job(&args.job_id);
                 }
-                ok_json(&snapshot)
+
+                if args.include_screenshots && is_terminal_status(snapshot.status) {
+                    let image_blocks = load_terminal_screenshot_blocks(
+                        &self.state.config.state_dir,
+                        &mut snapshot,
+                        args.max_screenshots,
+                    );
+                    let serialized = serde_json::to_string(&snapshot).map_err(|err| {
+                        ErrorData::internal_error(
+                            format!("failed to serialize tool result: {err}"),
+                            None,
+                        )
+                    })?;
+                    let mut blocks = Vec::with_capacity(1 + image_blocks.len());
+                    blocks.push(ContentBlock::text(serialized));
+                    blocks.extend(image_blocks);
+                    Ok(CallToolResult::success(blocks))
+                } else {
+                    ok_json(&snapshot)
+                }
             }
             "stop_job" => {
                 let args: StopJobArgs = parse_args(raw_args)?;
@@ -729,6 +816,174 @@ fn ok_json<T: Serialize>(value: &T) -> Result<CallToolResult, ErrorData> {
     let serialized = serde_json::to_string(value)
         .map_err(|err| ErrorData::internal_error(format!("failed to serialize tool result: {err}"), None))?;
     Ok(CallToolResult::success(vec![ContentBlock::text(serialized)]))
+}
+
+fn check_real_non_symlink_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|meta| !meta.file_type().is_symlink() && meta.is_dir())
+        .unwrap_or(false)
+}
+
+/// Terminal-only sandboxed PNG loader for `poll_job(include_screenshots=true)` (`DD-39-3`).
+fn load_terminal_screenshot_blocks(
+    state_dir: &Path,
+    snapshot: &mut JobSnapshot,
+    max_screenshots: usize,
+) -> Vec<ContentBlock> {
+    let Some(channel_subdir) = (match snapshot.channel.as_str() {
+        "verifier_cdp" => Some("cdp"),
+        "verifier_macos_gui" => Some("gui"),
+        _ => None,
+    }) else {
+        snapshot
+            .metadata
+            .insert("attached_screenshot_count".into(), json!(0));
+        return Vec::new();
+    };
+
+    if snapshot.job_id.is_empty()
+        || !snapshot
+            .job_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        snapshot
+            .metadata
+            .insert("attached_screenshot_count".into(), json!(0));
+        if !snapshot.screenshot_paths.is_empty() {
+            snapshot.metadata.insert(
+                "skipped_screenshot_count".into(),
+                json!(snapshot.screenshot_paths.len()),
+            );
+        }
+        return Vec::new();
+    }
+
+    let channel_dir = state_dir.join(channel_subdir);
+    let job_dir = channel_dir.join(&snapshot.job_id);
+    let screenshots_dir = job_dir.join("screenshots");
+
+    let allowed_dir = if check_real_non_symlink_dir(state_dir)
+        && check_real_non_symlink_dir(&channel_dir)
+        && check_real_non_symlink_dir(&job_dir)
+        && check_real_non_symlink_dir(&screenshots_dir)
+    {
+        match fs::canonicalize(&screenshots_dir) {
+            Ok(dir) => dir,
+            Err(_) => {
+                snapshot
+                    .metadata
+                    .insert("attached_screenshot_count".into(), json!(0));
+                if !snapshot.screenshot_paths.is_empty() {
+                    snapshot.metadata.insert(
+                        "skipped_screenshot_count".into(),
+                        json!(snapshot.screenshot_paths.len()),
+                    );
+                }
+                return Vec::new();
+            }
+        }
+    } else {
+        snapshot
+            .metadata
+            .insert("attached_screenshot_count".into(), json!(0));
+        if !snapshot.screenshot_paths.is_empty() {
+            snapshot.metadata.insert(
+                "skipped_screenshot_count".into(),
+                json!(snapshot.screenshot_paths.len()),
+            );
+        }
+        return Vec::new();
+    };
+
+    let mut image_blocks: Vec<ContentBlock> = Vec::new();
+    let mut skipped_count: usize = 0;
+    let mut omitted_count: usize = 0;
+    let mut cumulative_bytes: u64 = 0;
+    let mut budget_exhausted = false;
+
+    for raw_path in &snapshot.screenshot_paths {
+        if budget_exhausted || image_blocks.len() >= max_screenshots {
+            omitted_count += 1;
+            continue;
+        }
+
+        let path = Path::new(raw_path);
+        let candidate = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            job_dir.join(path)
+        };
+
+        let meta = match fs::symlink_metadata(&candidate) {
+            Ok(m)
+                if !m.file_type().is_symlink()
+                    && m.is_file()
+                    && m.len() >= PNG_MAGIC_HEADER.len() as u64
+                    && m.len() <= MAX_SINGLE_SCREENSHOT_BYTES =>
+            {
+                m
+            }
+            _ => {
+                skipped_count += 1;
+                continue;
+            }
+        };
+
+        let real_path = match fs::canonicalize(&candidate) {
+            Ok(rp) if rp.starts_with(&allowed_dir) => rp,
+            _ => {
+                skipped_count += 1;
+                continue;
+            }
+        };
+
+        if cumulative_bytes.saturating_add(meta.len()) > MAX_TOTAL_SCREENSHOT_BYTES {
+            budget_exhausted = true;
+            omitted_count += 1;
+            continue;
+        }
+
+        let bytes = match fs::read(&real_path) {
+            Ok(b)
+                if b.len() >= PNG_MAGIC_HEADER.len()
+                    && (b.len() as u64) <= MAX_SINGLE_SCREENSHOT_BYTES
+                    && &b[..8] == PNG_MAGIC_HEADER =>
+            {
+                b
+            }
+            _ => {
+                skipped_count += 1;
+                continue;
+            }
+        };
+
+        if cumulative_bytes.saturating_add(bytes.len() as u64) > MAX_TOTAL_SCREENSHOT_BYTES {
+            budget_exhausted = true;
+            omitted_count += 1;
+            continue;
+        }
+
+        cumulative_bytes += bytes.len() as u64;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        image_blocks.push(ContentBlock::image(b64, "image/png"));
+    }
+
+    snapshot
+        .metadata
+        .insert("attached_screenshot_count".into(), json!(image_blocks.len()));
+    if skipped_count > 0 {
+        snapshot
+            .metadata
+            .insert("skipped_screenshot_count".into(), json!(skipped_count));
+    }
+    if omitted_count > 0 {
+        snapshot
+            .metadata
+            .insert("omitted_screenshot_count".into(), json!(omitted_count));
+    }
+
+    image_blocks
 }
 
 fn domain_error_result(err: SplitFlowError) -> CallToolResult {
