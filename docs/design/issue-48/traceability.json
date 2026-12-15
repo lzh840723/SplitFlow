@@ -1,0 +1,50 @@
+{
+  "issue": 48,
+  "title": "feat(coder,supervisor,mcp): agy model priority chain (claude-opus-5-5-high -> gemini-4-neon-high) with 0-token quota preflight and 429 auto-fallback",
+  "requirements": [
+    {
+      "ac": "AC-1",
+      "design_ids": ["DD-48-1", "DD-48-4"],
+      "test_ids": ["TC-48-01", "TC-48-06"],
+      "files": [
+        "crates/splitflow-coder/src/config.rs",
+        "crates/splitflow-coder/src/lib.rs",
+        "crates/splitflowd/src/config.rs",
+        "crates/splitflowd/src/tools.rs",
+        "contracts/mcp-tools.schema.json"
+      ]
+    },
+    {
+      "ac": "AC-2",
+      "design_ids": ["DD-48-2"],
+      "test_ids": ["TC-48-02", "TC-48-03"],
+      "files": [
+        "crates/splitflow-coder/src/quota.rs",
+        "crates/splitflow-coder/src/adapter.rs"
+      ]
+    },
+    {
+      "ac": "AC-3",
+      "design_ids": ["DD-48-2", "DD-48-3"],
+      "test_ids": ["TC-48-03", "TC-48-04", "TC-48-05"],
+      "files": [
+        "crates/splitflow-coder/src/quota.rs",
+        "crates/splitflow-coder/src/spawner.rs",
+        "crates/splitflow-coder/src/adapter.rs",
+        "crates/splitflow-supervisor/src/supervisor.rs",
+        "crates/splitflowd/src/assembly.rs"
+      ]
+    },
+    {
+      "ac": "AC-4",
+      "design_ids": ["DD-48-1", "DD-48-4"],
+      "test_ids": ["TC-48-01", "TC-48-06"],
+      "files": [
+        "crates/splitflow-coder/src/config.rs",
+        "crates/splitflowd/src/tools.rs",
+        "contracts/mcp-tools.schema.json",
+        "README.md"
+      ]
+    }
+  ]
+}
