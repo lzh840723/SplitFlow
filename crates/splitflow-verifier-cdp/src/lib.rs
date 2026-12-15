@@ -2354,8 +2354,12 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
     async fn tc39_04_focus_element_rejects_disabled_unfocused_and_press_key_times_out_with_reason() {
         let js = cdp_client::JS_FOCUS_ELEMENT;
         let disabled_pos = js
-            .find("if (el.disabled) return { ok: false, reason: 'disabled' };")
+            .find("if (isDisabled) return { ok: false, reason: 'disabled' };")
             .expect("JS_FOCUS_ELEMENT must reject disabled elements");
+        assert!(
+            js.contains("el.matches(':disabled')"),
+            "JS_FOCUS_ELEMENT must check inherited :disabled via matches(':disabled')"
+        );
         let focus_pos = js
             .find("if (typeof el.focus === 'function')")
             .expect("JS_FOCUS_ELEMENT must invoke el.focus()");
@@ -2854,6 +2858,181 @@ process.stdout.write(JSON.stringify(out));
                 out["selectState"],
                 json!({ "value": "b", "focused": true, "events": ["input", "change"] })
             );
+        }
+    }
+
+    #[test]
+    fn tc39_07_dom_helpers_check_ancestor_visibility_and_inherited_disabled() {
+        let all_visibility_helpers = [
+            ("JS_CHECK_VISIBLE", cdp_client::JS_CHECK_VISIBLE),
+            ("JS_CLICK_ELEMENT", cdp_client::JS_CLICK_ELEMENT),
+            ("JS_FILL_ELEMENT", cdp_client::JS_FILL_ELEMENT),
+            ("JS_FOCUS_ELEMENT", cdp_client::JS_FOCUS_ELEMENT),
+        ];
+
+        for (name, js) in all_visibility_helpers {
+            assert!(
+                js.contains("for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement)"),
+                "{name} must walk every ancestor via cur.parentElement"
+            );
+            assert!(
+                js.contains("curStyle.display !== 'none' && parseFloat(curStyle.opacity) > 0"),
+                "{name} must reject any ancestor with display: none or opacity <= 0"
+            );
+            assert!(
+                js.contains("style.visibility !== 'hidden'"),
+                "{name} must check el's own visibility !== 'hidden'"
+            );
+            assert!(
+                js.contains("(rect.width > 0 || rect.height > 0 || el.getClientRects().length > 0)"),
+                "{name} must check non-empty bounding/client rects"
+            );
+        }
+
+        let interactive_helpers = [
+            ("JS_CLICK_ELEMENT", cdp_client::JS_CLICK_ELEMENT),
+            ("JS_FILL_ELEMENT", cdp_client::JS_FILL_ELEMENT),
+            ("JS_FOCUS_ELEMENT", cdp_client::JS_FOCUS_ELEMENT),
+        ];
+
+        for (name, js) in interactive_helpers {
+            assert!(
+                js.contains("Boolean(el.disabled) || (typeof el.matches === 'function' && el.matches(':disabled'))"),
+                "{name} must check inherited disabled state via matches(':disabled')"
+            );
+            assert!(
+                js.contains("if (isDisabled) return { ok: false, reason: 'disabled' };"),
+                "{name} must return reason 'disabled' when isDisabled is true"
+            );
+        }
+
+        // Execute all four JS helpers in Node when available to verify ancestor opacity/display
+        // and inherited <fieldset disabled> semantics end-to-end.
+        let harness = format!(
+            r#"
+const checkVisibleFn = ({check_visible});
+const clickFn = ({click_el});
+const fillFn = ({fill_el});
+const focusFn = ({focus_el});
+
+const styles = new Map();
+globalThis.window = {{
+  getComputedStyle: (node) => styles.get(node) ?? ({{ display: 'block', visibility: 'visible', opacity: '1' }}),
+}};
+
+class HTMLInputElement {{
+  constructor(opts) {{
+    this.nodeType = 1;
+    this.parentElement = opts.parentElement ?? null;
+    this.disabled = opts.disabled ?? false;
+    this._matchesDisabled = opts.matchesDisabled ?? false;
+    this._val = opts.value ?? '';
+    this.clicked = false;
+    this.focused = false;
+    this.events = [];
+  }}
+  getBoundingClientRect() {{ return {{ width: 120, height: 28 }}; }}
+  getClientRects() {{ return [{{ width: 120, height: 28 }}]; }}
+  matches(sel) {{ return sel === ':disabled' ? this._matchesDisabled : false; }}
+  scrollIntoView() {{}}
+  focus() {{ this.focused = true; document.activeElement = this; }}
+  click() {{ this.clicked = true; }}
+  getRootNode() {{ return document; }}
+  dispatchEvent(ev) {{ this.events.push(ev.type); }}
+  get value() {{ return this._val; }}
+  set value(v) {{ this._val = v; }}
+}}
+globalThis.HTMLInputElement = HTMLInputElement;
+
+const visibleAncestor = {{ nodeType: 1, parentElement: null }};
+styles.set(visibleAncestor, {{ display: 'block', visibility: 'visible', opacity: '1' }});
+
+const zeroOpacityAncestor = {{ nodeType: 1, parentElement: visibleAncestor }};
+styles.set(zeroOpacityAncestor, {{ display: 'block', visibility: 'visible', opacity: '0' }});
+
+const displayNoneAncestor = {{ nodeType: 1, parentElement: visibleAncestor }};
+styles.set(displayNoneAncestor, {{ display: 'none', visibility: 'visible', opacity: '1' }});
+
+const underZeroOpacity = new HTMLInputElement({{ parentElement: zeroOpacityAncestor }});
+const underDisplayNone = new HTMLInputElement({{ parentElement: displayNoneAncestor }});
+const underDisabledFieldset = new HTMLInputElement({{
+  parentElement: visibleAncestor,
+  disabled: false,
+  matchesDisabled: true,
+  value: 'initial',
+}});
+const healthyInput = new HTMLInputElement({{
+  parentElement: visibleAncestor,
+  disabled: false,
+  matchesDisabled: false,
+  value: 'initial',
+}});
+
+const elements = {{
+  '#zero-opacity-child': underZeroOpacity,
+  '#display-none-child': underDisplayNone,
+  '#fieldset-disabled-child': underDisabledFieldset,
+  '#healthy-input': healthyInput,
+}};
+globalThis.document = {{
+  activeElement: null,
+  querySelector: (sel) => elements[sel] ?? null,
+}};
+
+const out = {{
+  visZeroOpacity: checkVisibleFn('#zero-opacity-child'),
+  clickZeroOpacity: clickFn('#zero-opacity-child'),
+  fillZeroOpacity: fillFn('#zero-opacity-child', 'x'),
+  focusZeroOpacity: focusFn('#zero-opacity-child'),
+  visDisplayNone: checkVisibleFn('#display-none-child'),
+  clickDisplayNone: clickFn('#display-none-child'),
+  fillDisplayNone: fillFn('#display-none-child', 'x'),
+  focusDisplayNone: focusFn('#display-none-child'),
+  clickFieldsetDisabled: clickFn('#fieldset-disabled-child'),
+  fillFieldsetDisabled: fillFn('#fieldset-disabled-child', 'mutated'),
+  focusFieldsetDisabled: focusFn('#fieldset-disabled-child'),
+  fieldsetSideEffects: {{
+    clicked: underDisabledFieldset.clicked,
+    focused: underDisabledFieldset.focused,
+    value: underDisabledFieldset.value,
+    events: underDisabledFieldset.events,
+  }},
+  visHealthy: checkVisibleFn('#healthy-input'),
+  clickHealthy: clickFn('#healthy-input'),
+  fillHealthy: fillFn('#healthy-input', 'updated'),
+  focusHealthy: focusFn('#healthy-input'),
+}};
+process.stdout.write(JSON.stringify(out));
+"#,
+            check_visible = cdp_client::JS_CHECK_VISIBLE,
+            click_el = cdp_client::JS_CLICK_ELEMENT,
+            fill_el = cdp_client::JS_FILL_ELEMENT,
+            focus_el = cdp_client::JS_FOCUS_ELEMENT,
+        );
+
+        if let Some(out) = run_node_js_json(&harness) {
+            assert_eq!(out["visZeroOpacity"], json!({ "found": true, "visible": false }));
+            assert_eq!(out["clickZeroOpacity"], json!({ "ok": false, "reason": "not_visible" }));
+            assert_eq!(out["fillZeroOpacity"], json!({ "ok": false, "reason": "not_visible" }));
+            assert_eq!(out["focusZeroOpacity"], json!({ "ok": false, "reason": "not_visible" }));
+
+            assert_eq!(out["visDisplayNone"], json!({ "found": true, "visible": false }));
+            assert_eq!(out["clickDisplayNone"], json!({ "ok": false, "reason": "not_visible" }));
+            assert_eq!(out["fillDisplayNone"], json!({ "ok": false, "reason": "not_visible" }));
+            assert_eq!(out["focusDisplayNone"], json!({ "ok": false, "reason": "not_visible" }));
+
+            assert_eq!(out["clickFieldsetDisabled"], json!({ "ok": false, "reason": "disabled" }));
+            assert_eq!(out["fillFieldsetDisabled"], json!({ "ok": false, "reason": "disabled" }));
+            assert_eq!(out["focusFieldsetDisabled"], json!({ "ok": false, "reason": "disabled" }));
+            assert_eq!(
+                out["fieldsetSideEffects"],
+                json!({ "clicked": false, "focused": false, "value": "initial", "events": [] })
+            );
+
+            assert_eq!(out["visHealthy"], json!({ "found": true, "visible": true }));
+            assert_eq!(out["clickHealthy"], json!({ "ok": true }));
+            assert_eq!(out["fillHealthy"], json!({ "ok": true }));
+            assert_eq!(out["focusHealthy"], json!({ "ok": true }));
         }
     }
 }

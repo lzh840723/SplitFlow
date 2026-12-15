@@ -24,29 +24,48 @@ const SAME_DOC_FALLBACK_WAIT: Duration = Duration::from_millis(500);
 const ACTION_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const PRESS_KEY_SETTLE: Duration = Duration::from_millis(50);
 
-const JS_CHECK_VISIBLE: &str = r#"function(selector) {
+pub(crate) const JS_CHECK_VISIBLE: &str = r#"function(selector) {
   const el = document.querySelector(selector);
   if (!el) return { found: false, visible: false };
   const style = window.getComputedStyle(el);
   const rect = el.getBoundingClientRect();
-  const visible = style.display !== 'none'
+  let visible = style.display !== 'none'
     && style.visibility !== 'hidden'
-    && style.opacity !== '0'
+    && parseFloat(style.opacity) > 0
     && (rect.width > 0 || rect.height > 0 || el.getClientRects().length > 0);
+  if (visible) {
+    for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
+      const curStyle = window.getComputedStyle(cur);
+      if (!(curStyle.display !== 'none' && parseFloat(curStyle.opacity) > 0)) {
+        visible = false;
+        break;
+      }
+    }
+  }
   return { found: true, visible: visible };
 }"#;
 
-const JS_CLICK_ELEMENT: &str = r#"function(selector) {
+pub(crate) const JS_CLICK_ELEMENT: &str = r#"function(selector) {
   const el = document.querySelector(selector);
   if (!el) return { ok: false, reason: 'not_found' };
   const style = window.getComputedStyle(el);
   const rect = el.getBoundingClientRect();
-  const visible = style.display !== 'none'
+  let visible = style.display !== 'none'
     && style.visibility !== 'hidden'
-    && style.opacity !== '0'
+    && parseFloat(style.opacity) > 0
     && (rect.width > 0 || rect.height > 0 || el.getClientRects().length > 0);
+  if (visible) {
+    for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
+      const curStyle = window.getComputedStyle(cur);
+      if (!(curStyle.display !== 'none' && parseFloat(curStyle.opacity) > 0)) {
+        visible = false;
+        break;
+      }
+    }
+  }
   if (!visible) return { ok: false, reason: 'not_visible' };
-  if (el.disabled) return { ok: false, reason: 'disabled' };
+  const isDisabled = Boolean(el.disabled) || (typeof el.matches === 'function' && el.matches(':disabled'));
+  if (isDisabled) return { ok: false, reason: 'disabled' };
   if (typeof el.scrollIntoView === 'function') {
     el.scrollIntoView({ block: 'center', inline: 'center' });
   }
@@ -66,12 +85,22 @@ pub(crate) const JS_FILL_ELEMENT: &str = r#"function(selector, text) {
   if (!el) return { ok: false, reason: 'not_found' };
   const style = window.getComputedStyle(el);
   const rect = el.getBoundingClientRect();
-  const visible = style.display !== 'none'
+  let visible = style.display !== 'none'
     && style.visibility !== 'hidden'
-    && style.opacity !== '0'
+    && parseFloat(style.opacity) > 0
     && (rect.width > 0 || rect.height > 0 || el.getClientRects().length > 0);
+  if (visible) {
+    for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
+      const curStyle = window.getComputedStyle(cur);
+      if (!(curStyle.display !== 'none' && parseFloat(curStyle.opacity) > 0)) {
+        visible = false;
+        break;
+      }
+    }
+  }
   if (!visible) return { ok: false, reason: 'not_visible' };
-  if (el.disabled) return { ok: false, reason: 'disabled' };
+  const isDisabled = Boolean(el.disabled) || (typeof el.matches === 'function' && el.matches(':disabled'));
+  if (isDisabled) return { ok: false, reason: 'disabled' };
   if (el.readOnly) return { ok: false, reason: 'readonly' };
   const isContentEditable = el.isContentEditable === true;
   let proto = null;
@@ -109,12 +138,22 @@ pub(crate) const JS_FOCUS_ELEMENT: &str = r#"function(selector) {
   if (!el) return { ok: false, reason: 'not_found' };
   const style = window.getComputedStyle(el);
   const rect = el.getBoundingClientRect();
-  const visible = style.display !== 'none'
+  let visible = style.display !== 'none'
     && style.visibility !== 'hidden'
-    && style.opacity !== '0'
+    && parseFloat(style.opacity) > 0
     && (rect.width > 0 || rect.height > 0 || el.getClientRects().length > 0);
+  if (visible) {
+    for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
+      const curStyle = window.getComputedStyle(cur);
+      if (!(curStyle.display !== 'none' && parseFloat(curStyle.opacity) > 0)) {
+        visible = false;
+        break;
+      }
+    }
+  }
   if (!visible) return { ok: false, reason: 'not_visible' };
-  if (el.disabled) return { ok: false, reason: 'disabled' };
+  const isDisabled = Boolean(el.disabled) || (typeof el.matches === 'function' && el.matches(':disabled'));
+  if (isDisabled) return { ok: false, reason: 'disabled' };
   if (typeof el.focus === 'function') {
     el.focus();
   }
