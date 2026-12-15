@@ -1,0 +1,36 @@
+{
+  "issue": 45,
+  "title": "feat(ops): 新增本机 Railway 部署（railway up）与 LiveKit（lk）CLI 运维诊断 MCP 工具",
+  "requirements": [
+    {
+      "ac": "AC-1",
+      "description": "MCP tool registration and bounded schemas for Railway & LiveKit ops tools",
+      "design_decisions": ["DD-45-1", "DD-45-2", "DD-45-3", "DD-45-4"],
+      "test_cases": ["TC-45-01", "TC-45-02"]
+    },
+    {
+      "ac": "AC-2",
+      "description": "Controlled railway_deploy with repo confinement, fail-closed dirty worktree check, and optional /health verification",
+      "design_decisions": ["DD-45-2"],
+      "test_cases": ["TC-45-03", "TC-45-04"]
+    },
+    {
+      "ac": "AC-3",
+      "description": "Zero plaintext secret leakage in railway_variables and livekit_* outputs and errors",
+      "design_decisions": ["DD-45-2", "DD-45-3"],
+      "test_cases": ["TC-45-05", "TC-45-06"]
+    },
+    {
+      "ac": "AC-4",
+      "description": "LiveKit room list, participants inspection, and room deletion via lk CLI",
+      "design_decisions": ["DD-45-3"],
+      "test_cases": ["TC-45-06"]
+    },
+    {
+      "ac": "AC-5",
+      "description": "Non-blocking bounded timeout supervision and structured missing-binary errors plus doctor checks",
+      "design_decisions": ["DD-45-1", "DD-45-2", "DD-45-3"],
+      "test_cases": ["TC-45-07", "TC-45-08"]
+    }
+  ]
+}
