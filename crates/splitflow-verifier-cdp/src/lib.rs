@@ -2640,4 +2640,220 @@ process.stdout.write(JSON.stringify(out));
         assert_eq!(calls[0]["arguments"][0]["value"], json!("#email"));
         assert_eq!(calls[0]["arguments"][1]["value"], json!("alice@example.com"));
     }
+
+    #[test]
+    fn tc39_06_fill_element_rejects_non_editable_targets() {
+        let js = cdp_client::JS_FILL_ELEMENT;
+        assert!(
+            js.contains("el.isContentEditable === true"),
+            "JS_FILL_ELEMENT must strictly check el.isContentEditable === true"
+        );
+        assert!(
+            !js.contains("hasAttribute('contenteditable')")
+                && !js.contains("hasAttribute(\"contenteditable\")"),
+            "JS_FILL_ELEMENT must NOT treat hasAttribute('contenteditable') blindly as editable"
+        );
+        assert!(
+            js.contains("reason: 'not_editable'"),
+            "JS_FILL_ELEMENT must reject non-editable targets with reason 'not_editable'"
+        );
+        assert!(
+            js.contains("typeof HTMLInputElement !== 'undefined' && el instanceof HTMLInputElement"),
+            "JS_FILL_ELEMENT must guard HTMLInputElement instanceof"
+        );
+        assert!(
+            js.contains("typeof HTMLTextAreaElement !== 'undefined' && el instanceof HTMLTextAreaElement"),
+            "JS_FILL_ELEMENT must guard HTMLTextAreaElement instanceof"
+        );
+        assert!(
+            js.contains("typeof HTMLSelectElement !== 'undefined' && el instanceof HTMLSelectElement"),
+            "JS_FILL_ELEMENT must guard HTMLSelectElement instanceof"
+        );
+
+        let harness = format!(
+            r#"
+const fillFn = ({js});
+globalThis.window = {{
+  getComputedStyle: () => ({{ display: 'block', visibility: 'visible', opacity: '1' }}),
+}};
+const visibleMetrics = {{
+  getBoundingClientRect: () => ({{ width: 120, height: 28 }}),
+  getClientRects: () => [{{ width: 120, height: 28 }}],
+}};
+
+let inputProtoSetterCalled = false;
+class HTMLInputElement {{
+  constructor(initial) {{
+    Object.assign(this, visibleMetrics);
+    this._val = initial;
+    this.events = [];
+    this.focused = false;
+  }}
+  focus() {{ this.focused = true; }}
+  dispatchEvent(ev) {{ this.events.push(ev.type); }}
+  get value() {{ return this._val; }}
+  set value(v) {{ inputProtoSetterCalled = true; this._val = v; }}
+}}
+
+class HTMLTextAreaElement {{
+  constructor(initial) {{
+    Object.assign(this, visibleMetrics);
+    this.value = initial;
+    this.events = [];
+    this.focused = false;
+  }}
+  focus() {{ this.focused = true; }}
+  dispatchEvent(ev) {{ this.events.push(ev.type); }}
+}}
+
+class HTMLSelectElement {{
+  constructor(initial) {{
+    Object.assign(this, visibleMetrics);
+    this._val = initial;
+    this.events = [];
+    this.focused = false;
+  }}
+  focus() {{ this.focused = true; }}
+  dispatchEvent(ev) {{ this.events.push(ev.type); }}
+  get value() {{ return this._val; }}
+  set value(v) {{ this._val = v; }}
+}}
+
+globalThis.HTMLInputElement = HTMLInputElement;
+globalThis.HTMLTextAreaElement = HTMLTextAreaElement;
+globalThis.HTMLSelectElement = HTMLSelectElement;
+
+const plainDiv = {{
+  ...visibleMetrics,
+  isContentEditable: false,
+  textContent: 'original-div',
+  events: [],
+  focused: false,
+  hasAttribute: () => false,
+  focus() {{ this.focused = true; }},
+  dispatchEvent(ev) {{ this.events.push(ev.type); }},
+}};
+
+const contentEditableFalseDiv = {{
+  ...visibleMetrics,
+  isContentEditable: false,
+  textContent: 'readonly-ce',
+  events: [],
+  focused: false,
+  hasAttribute: (attr) => attr === 'contenteditable',
+  focus() {{ this.focused = true; }},
+  dispatchEvent(ev) {{ this.events.push(ev.type); }},
+}};
+
+const contentEditableTrueDiv = {{
+  ...visibleMetrics,
+  isContentEditable: true,
+  textContent: 'old-ce',
+  events: [],
+  focused: false,
+  hasAttribute: (attr) => attr === 'contenteditable',
+  focus() {{ this.focused = true; }},
+  dispatchEvent(ev) {{ this.events.push(ev.type); }},
+}};
+
+const inputEl = new HTMLInputElement('old-in');
+const textareaEl = new HTMLTextAreaElement('old-ta');
+const selectEl = new HTMLSelectElement('a');
+
+const elements = {{
+  '#plain': plainDiv,
+  '#ce-false': contentEditableFalseDiv,
+  '#ce-true': contentEditableTrueDiv,
+  '#input': inputEl,
+  '#textarea': textareaEl,
+  '#select': selectEl,
+}};
+globalThis.document = {{
+  querySelector: (sel) => elements[sel] ?? null,
+}};
+
+const out = {{
+  plainRes: fillFn('#plain', 'mutated'),
+  plainState: {{
+    textContent: plainDiv.textContent,
+    hasValue: 'value' in plainDiv,
+    focused: plainDiv.focused,
+    events: plainDiv.events,
+  }},
+  ceFalseRes: fillFn('#ce-false', 'mutated'),
+  ceFalseState: {{
+    textContent: contentEditableFalseDiv.textContent,
+    hasValue: 'value' in contentEditableFalseDiv,
+    focused: contentEditableFalseDiv.focused,
+    events: contentEditableFalseDiv.events,
+  }},
+  ceTrueRes: fillFn('#ce-true', 'new-ce'),
+  ceTrueState: {{
+    textContent: contentEditableTrueDiv.textContent,
+    focused: contentEditableTrueDiv.focused,
+    events: contentEditableTrueDiv.events,
+  }},
+  inputRes: fillFn('#input', 'new-in'),
+  inputState: {{
+    value: inputEl.value,
+    protoSetterCalled: inputProtoSetterCalled,
+    focused: inputEl.focused,
+    events: inputEl.events,
+  }},
+  textareaRes: fillFn('#textarea', 'new-ta'),
+  textareaState: {{
+    value: textareaEl.value,
+    focused: textareaEl.focused,
+    events: textareaEl.events,
+  }},
+  selectRes: fillFn('#select', 'b'),
+  selectState: {{
+    value: selectEl.value,
+    focused: selectEl.focused,
+    events: selectEl.events,
+  }},
+}};
+process.stdout.write(JSON.stringify(out));
+"#
+        );
+
+        if let Some(out) = run_node_js_json(&harness) {
+            assert_eq!(
+                out["plainRes"],
+                json!({ "ok": false, "reason": "not_editable" })
+            );
+            assert_eq!(
+                out["plainState"],
+                json!({ "textContent": "original-div", "hasValue": false, "focused": false, "events": [] })
+            );
+            assert_eq!(
+                out["ceFalseRes"],
+                json!({ "ok": false, "reason": "not_editable" })
+            );
+            assert_eq!(
+                out["ceFalseState"],
+                json!({ "textContent": "readonly-ce", "hasValue": false, "focused": false, "events": [] })
+            );
+            assert_eq!(out["ceTrueRes"], json!({ "ok": true }));
+            assert_eq!(
+                out["ceTrueState"],
+                json!({ "textContent": "new-ce", "focused": true, "events": ["input", "change"] })
+            );
+            assert_eq!(out["inputRes"], json!({ "ok": true }));
+            assert_eq!(
+                out["inputState"],
+                json!({ "value": "new-in", "protoSetterCalled": true, "focused": true, "events": ["input", "change"] })
+            );
+            assert_eq!(out["textareaRes"], json!({ "ok": true }));
+            assert_eq!(
+                out["textareaState"],
+                json!({ "value": "new-ta", "focused": true, "events": ["input", "change"] })
+            );
+            assert_eq!(out["selectRes"], json!({ "ok": true }));
+            assert_eq!(
+                out["selectState"],
+                json!({ "value": "b", "focused": true, "events": ["input", "change"] })
+            );
+        }
+    }
 }

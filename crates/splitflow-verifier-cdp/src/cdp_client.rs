@@ -61,7 +61,7 @@ const JS_CLICK_ELEMENT: &str = r#"function(selector) {
   return { ok: true };
 }"#;
 
-const JS_FILL_ELEMENT: &str = r#"function(selector, text) {
+pub(crate) const JS_FILL_ELEMENT: &str = r#"function(selector, text) {
   const el = document.querySelector(selector);
   if (!el) return { ok: false, reason: 'not_found' };
   const style = window.getComputedStyle(el);
@@ -73,20 +73,25 @@ const JS_FILL_ELEMENT: &str = r#"function(selector, text) {
   if (!visible) return { ok: false, reason: 'not_visible' };
   if (el.disabled) return { ok: false, reason: 'disabled' };
   if (el.readOnly) return { ok: false, reason: 'readonly' };
-  if (typeof el.focus === 'function') {
-    el.focus();
-  }
-  if (el.isContentEditable || (typeof el.hasAttribute === 'function' && el.hasAttribute('contenteditable'))) {
-    el.textContent = text;
-  } else {
-    let proto = null;
+  const isContentEditable = el.isContentEditable === true;
+  let proto = null;
+  if (!isContentEditable) {
     if (typeof HTMLInputElement !== 'undefined' && el instanceof HTMLInputElement) {
       proto = HTMLInputElement.prototype;
     } else if (typeof HTMLTextAreaElement !== 'undefined' && el instanceof HTMLTextAreaElement) {
       proto = HTMLTextAreaElement.prototype;
     } else if (typeof HTMLSelectElement !== 'undefined' && el instanceof HTMLSelectElement) {
       proto = HTMLSelectElement.prototype;
+    } else {
+      return { ok: false, reason: 'not_editable' };
     }
+  }
+  if (typeof el.focus === 'function') {
+    el.focus();
+  }
+  if (isContentEditable) {
+    el.textContent = text;
+  } else {
     const desc = proto ? Object.getOwnPropertyDescriptor(proto, 'value') : null;
     if (desc && typeof desc.set === 'function') {
       desc.set.call(el, text);
