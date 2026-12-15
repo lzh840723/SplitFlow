@@ -251,34 +251,149 @@ pub fn resolve_agy_candidate_models(
     (kept, skipped)
 }
 
+const IGNORED_STREAM_EVENT_TYPES: &[&str] = &[
+    "tool_result",
+    "tool_use",
+    "assistant",
+    "user",
+    "content_block_delta",
+    "content_block_start",
+    "content_block_stop",
+    "message_start",
+    "message_delta",
+    "message_stop",
+    "system",
+    "init",
+];
+
+const ERROR_BEARING_FIELDS: &[&str] = &[
+    "error", "message", "status", "code", "detail", "reason", "result",
+];
+
+fn text_matches_quota_markers(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("resource_exhausted")
+        || lower.contains("resourceexhausted")
+        || lower.contains("exhausted your capacity")
+        || lower.contains("quota exceeded")
+        || lower.contains("quota has been exceeded")
+        || lower.contains("out of quota")
+        || lower.contains("quota limit")
+        || lower.contains("weekly limit reached")
+        || lower.contains("five-hour limit")
+        || lower.contains("5-hour limit")
+        || lower.contains("http 429")
+    {
+        return true;
+    }
+    lower.contains("429")
+        && (lower.contains("quota")
+            || lower.contains("rate limit")
+            || lower.contains("rate_limit")
+            || lower.contains("too many requests")
+            || lower.contains("capacity"))
+}
+
+fn is_engine_error_event(map: &serde_json::Map<String, Value>) -> bool {
+    let event_type = map
+        .get("type")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase());
+    let event_name = map
+        .get("event")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase());
+
+    if event_type
+        .as_deref()
+        .is_some_and(|t| IGNORED_STREAM_EVENT_TYPES.contains(&t))
+    {
+        return false;
+    }
+    if event_name
+        .as_deref()
+        .is_some_and(|e| IGNORED_STREAM_EVENT_TYPES.contains(&e))
+    {
+        return false;
+    }
+
+    if map
+        .get("error")
+        .is_some_and(|v| !matches!(v, Value::Null | Value::Bool(false)))
+    {
+        return true;
+    }
+
+    let is_error_flag = map.get("is_error").and_then(Value::as_bool) == Some(true);
+    let has_error_subtype = map
+        .get("subtype")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.trim().to_ascii_lowercase().starts_with("error"));
+
+    for kind in [event_type.as_deref(), event_name.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        match kind {
+            "error" | "turn.failed" | "failed" => return true,
+            "result" if is_error_flag || has_error_subtype => return true,
+            _ => {}
+        }
+    }
+
+    false
+}
+
+fn collect_json_scalar_texts(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::String(s) => {
+            if !s.is_empty() {
+                out.push(s.clone());
+            }
+        }
+        Value::Number(n) => out.push(n.to_string()),
+        Value::Array(items) => {
+            for item in items {
+                collect_json_scalar_texts(item, out);
+            }
+        }
+        Value::Object(map) => {
+            for v in map.values() {
+                collect_json_scalar_texts(v, out);
+            }
+        }
+        Value::Bool(_) | Value::Null => {}
+    }
+}
+
 /// Inspect captured raw stdout/stderr lines from a failed coding attempt and return `true`
 /// iff an unambiguous quota/capacity exhaustion error is present (`DD-48-2`).
+///
+/// JSON stream lines are parsed and restricted to engine-level error events (ignoring normal
+/// assistant/tool/content stream payloads so test output or assistant text mentioning quota
+/// phrases cannot trigger false positives). Non-JSON lines are checked as plain-text diagnostics.
 ///
 /// Returns `false` for ordinary compiler, test, git, or auth (`401`/`403`) failures.
 pub fn is_quota_exhausted_output(lines: &[String]) -> bool {
     for line in lines {
-        let lower = line.to_ascii_lowercase();
-        if lower.contains("resource_exhausted")
-            || lower.contains("resourceexhausted")
-            || lower.contains("exhausted your capacity")
-            || lower.contains("quota exceeded")
-            || lower.contains("quota has been exceeded")
-            || lower.contains("out of quota")
-            || lower.contains("quota limit")
-            || lower.contains("weekly limit reached")
-            || lower.contains("five-hour limit")
-            || lower.contains("5-hour limit")
-            || lower.contains("http 429")
-        {
-            return true;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
         }
-        if lower.contains("429")
-            && (lower.contains("quota")
-                || lower.contains("rate limit")
-                || lower.contains("rate_limit")
-                || lower.contains("too many requests")
-                || lower.contains("capacity"))
-        {
+        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed) {
+            if !is_engine_error_event(&map) {
+                continue;
+            }
+            let mut texts = Vec::new();
+            for field in ERROR_BEARING_FIELDS {
+                if let Some(value) = map.get(*field) {
+                    collect_json_scalar_texts(value, &mut texts);
+                }
+            }
+            if !texts.is_empty() && text_matches_quota_markers(&texts.join("\n")) {
+                return true;
+            }
+        } else if text_matches_quota_markers(trimmed) {
             return true;
         }
     }
@@ -356,5 +471,47 @@ mod tests {
         assert!(!is_quota_exhausted_output(&["HTTP 401 Unauthorized".into()]));
         assert!(!is_quota_exhausted_output(&["HTTP 403 Forbidden".into()]));
         assert!(!is_quota_exhausted_output(&["assertion failed at src/main.rs:429".into()]));
+    }
+
+    #[test]
+    fn quota_output_detector_restricts_json_matching_to_engine_error_events() {
+        // Non-engine-error stream events must be ignored even if they contain quota text or is_error=true
+        assert!(!is_quota_exhausted_output(&[
+            r#"{"type":"tool_result","is_error":true,"content":"assertion failed: expected error message quota exceeded"}"#.into()
+        ]));
+        assert!(!is_quota_exhausted_output(&[
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"handling RESOURCE_EXHAUSTED 429"}]}}"#.into()
+        ]));
+        assert!(!is_quota_exhausted_output(&[
+            r#"{"type":"result","is_error":false,"result":"HTTP 429 quota exceeded"}"#.into()
+        ]));
+        assert!(!is_quota_exhausted_output(&[
+            r#"{"foo":"bar","message":"quota exceeded","error":null}"#.into()
+        ]));
+
+        // Engine-level error JSON events must match quota markers in error-bearing fields
+        assert!(is_quota_exhausted_output(&[
+            r#"{"type":"error","error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"You have exhausted your capacity"}}"#.into()
+        ]));
+        assert!(is_quota_exhausted_output(&[
+            r#"{"type":"result","is_error":true,"result":"HTTP 429 quota exceeded"}"#.into()
+        ]));
+        assert!(is_quota_exhausted_output(&[
+            r#"{"type":"result","subtype":"error_during_execution","result":"quota exceeded"}"#.into()
+        ]));
+        assert!(is_quota_exhausted_output(&[
+            r#"{"type":"turn.failed","error":{"code":429,"reason":"Too many requests"}}"#.into()
+        ]));
+        assert!(is_quota_exhausted_output(&[
+            r#"{"event":"failed","detail":"Weekly limit reached"}"#.into()
+        ]));
+        assert!(is_quota_exhausted_output(&[
+            r#"{"error":{"code":429,"message":"rate_limit"}}"#.into()
+        ]));
+
+        // Plain-text stderr diagnostics still match as before
+        assert!(is_quota_exhausted_output(&[
+            "transport error (ResourceExhausted, HTTP 429): You have exhausted your capacity on this model.".into()
+        ]));
     }
 }
