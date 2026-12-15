@@ -16,8 +16,8 @@ pub use notify::{
 };
 pub use store::{JobStore, MAX_LOG_TAIL_LINES, OUTPUT_LOG_FILENAME, SNAPSHOT_FILENAME};
 pub use supervisor::{
-    LineTransform, PostExitContext, PostExitHook, PostExitOutcome, SpawnJobRequest,
-    UnixProcessSupervisor,
+    FallbackCommandCandidate, LineTransform, PostExitContext, PostExitHook, PostExitOutcome,
+    RetryOnFailurePredicate, SpawnJobRequest, UnixProcessSupervisor,
 };
 
 #[cfg(test)]
@@ -56,6 +56,9 @@ mod tests {
             initial_metadata: BTreeMap::new(),
             line_transform: None,
             post_exit_hook: None,
+            attempt_label: None,
+            fallback_candidates: Vec::new(),
+            retry_on_failure: None,
         }
     }
 
@@ -926,5 +929,134 @@ done
         .unwrap();
         assert_eq!(disk_after["status"], "FAILED");
         assert_eq!(disk_after["metadata"]["reconciled_after_restart"], true);
+    }
+
+    /// `TC-48-03` & `TC-48-05`: Same-`job_id` quota fallback, single `PostExitHook` invocation,
+    /// persisted `fallback_events`, and `stop()` isolation preventing fallback spawn.
+    #[tokio::test]
+    async fn tc_48_05_supervisor_fallback_single_post_exit_hook_and_stop_isolation() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let temp = TempDir::new().unwrap();
+        let state_dir = temp.path().join("state");
+        let work_dir = temp.path().join("work");
+        fs::create_dir_all(&work_dir).unwrap();
+
+        let supervisor = UnixProcessSupervisor::with_noop_notifier(
+            SupervisorConfig::with_state_dir(&state_dir),
+        )
+        .unwrap();
+
+        // 1. Primary prints RESOURCE_EXHAUSTED and exits 1 -> fallback succeeds within same job_id,
+        //    post_exit_hook executes exactly once, and fallback_events are persisted in snapshot.json.
+        let hook_calls = Arc::new(AtomicUsize::new(0));
+        let hook_calls_clone = Arc::clone(&hook_calls);
+
+        let mut req1 = sh_request(
+            &work_dir,
+            "echo 'RESOURCE_EXHAUSTED: capacity exhausted' >&2; exit 1",
+            Duration::from_secs(10),
+        );
+        req1.attempt_label = Some("claude-opus-5-5-high".into());
+        // Even if line_transform filters out raw output lines, raw attempt capture still detects quota errors.
+        req1.line_transform = Some(Arc::new(|line| {
+            if line.contains("RESOURCE_EXHAUSTED") {
+                None
+            } else {
+                Some(line.to_owned())
+            }
+        }));
+        req1.fallback_candidates = vec![FallbackCommandCandidate {
+            label: "gemini-4-neon-high".into(),
+            program: OsString::from("/bin/sh"),
+            args: vec![
+                OsString::from("-c"),
+                OsString::from("echo 'fallback-succeeded'; exit 0"),
+            ],
+        }];
+        req1.retry_on_failure = Some(Arc::new(|_code, lines: &[String]| {
+            lines
+                .iter()
+                .any(|l| l.to_ascii_lowercase().contains("resource_exhausted"))
+        }));
+        req1.post_exit_hook = Some(Box::new(move |_ctx| {
+            let calls = Arc::clone(&hook_calls_clone);
+            Box::pin(async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                PostExitOutcome {
+                    modified_files: vec!["src/coder/mod.rs".into()],
+                    ..PostExitOutcome::default()
+                }
+            })
+        }));
+
+        let job1 = supervisor.spawn_job(req1).await.unwrap();
+        let term1 = wait_for_terminal(&supervisor, &job1, Duration::from_secs(5)).await;
+
+        assert_eq!(term1.status, JobStatus::Succeeded);
+        assert_eq!(term1.exit_code, Some(0));
+        assert_eq!(term1.modified_files, vec!["src/coder/mod.rs"]);
+        assert_eq!(hook_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            term1.metadata.get("selected_model"),
+            Some(&serde_json::json!("gemini-4-neon-high"))
+        );
+        assert_eq!(
+            term1.metadata.get("attempted_models"),
+            Some(&serde_json::json!([
+                "claude-opus-5-5-high",
+                "gemini-4-neon-high"
+            ]))
+        );
+
+        let disk_raw =
+            fs::read_to_string(supervisor.state_dir().join(&job1).join(SNAPSHOT_FILENAME)).unwrap();
+        let disk_json: Value = serde_json::from_str(&disk_raw).unwrap();
+        assert_eq!(disk_json["status"], "SUCCEEDED");
+        let events = disk_json["metadata"]["fallback_events"]
+            .as_array()
+            .expect("fallback_events persisted in snapshot.json");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["from"], "claude-opus-5-5-high");
+        assert_eq!(events[0]["to"], "gemini-4-neon-high");
+        assert_eq!(events[0]["reason"], "quota_exhausted");
+
+        let log_raw =
+            fs::read_to_string(supervisor.state_dir().join(&job1).join(OUTPUT_LOG_FILENAME))
+                .unwrap();
+        assert!(
+            log_raw.contains("falling back to 'gemini-4-neon-high'"),
+            "output.log missing fallback transition line:\n{log_raw}"
+        );
+
+        // 2. Primary sleeps and receives stop() -> JobStatus::Stopped, fallback is NEVER spawned.
+        let fallback_witness = temp.path().join("fallback-must-not-run.txt");
+        let mut req2 = sh_request(&work_dir, "echo READY; sleep 30", Duration::from_secs(20));
+        req2.attempt_label = Some("claude-opus-5-5-high".into());
+        req2.fallback_candidates = vec![FallbackCommandCandidate {
+            label: "gemini-4-neon-high".into(),
+            program: OsString::from("/bin/sh"),
+            args: vec![
+                OsString::from("-c"),
+                OsString::from(format!(
+                    "echo spawned > \"{}\"; exit 0",
+                    fallback_witness.display()
+                )),
+            ],
+        }];
+        // Even an always-true predicate must NOT trigger fallback when stop() is called.
+        req2.retry_on_failure = Some(Arc::new(|_code, _lines: &[String]| true));
+
+        let job2 = supervisor.spawn_job(req2).await.unwrap();
+        let log2 = supervisor.state_dir().join(&job2).join(OUTPUT_LOG_FILENAME);
+        wait_for_log_contains(&log2, "READY", Duration::from_secs(3)).await;
+
+        let stopped = supervisor.stop(&job2, "user_stop_during_primary").await.unwrap();
+        assert_eq!(stopped.status, JobStatus::Stopped);
+        assert!(
+            !fallback_witness.exists(),
+            "fallback command must NEVER be spawned after stop()"
+        );
+        assert!(!stopped.metadata.contains_key("fallback_events"));
     }
 }

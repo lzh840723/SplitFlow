@@ -177,6 +177,8 @@ pub struct DispatchCoderJobArgs {
     pub instruction: String,
     #[serde(default)]
     pub engine: WireCoderEngine,
+    #[serde(default)]
+    pub model_hint: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -316,7 +318,11 @@ pub fn build_tool_definitions() -> Vec<Tool> {
                         "description": "Strict relative file/directory prefixes the coding agent is permitted to modify."
                     },
                     "instruction": { "type": "string", "description": "Concise deterministic implementation or targeted hotfix instruction." },
-                    "engine": { "type": "string", "enum": ["agy", "claude", "codex"], "default": "agy" }
+                    "engine": { "type": "string", "enum": ["agy", "claude", "codex"], "default": "agy" },
+                    "model_hint": {
+                        "type": "string",
+                        "description": "Optional per-job model override (e.g. 'claude-opus-5-5-high' or 'gemini-4-neon-high'). When omitted on agy, uses SPLITFLOW_AGY_MODEL_CHAIN with quota preflight and 429 fallback."
+                    }
                 },
                 "required": ["repo", "issue_number", "spec_path", "allowed_paths", "instruction"]
             })),
@@ -560,6 +566,14 @@ impl SplitFlowMcpHandler {
 
                 let engine_kind: CoderEngineKind = args.engine.into();
 
+                if let Some(ref model_hint) = args.model_hint {
+                    if let Err(err) =
+                        splitflow_coder::validate_hint_token(model_hint, "model_hint")
+                    {
+                        return Err(ErrorData::invalid_params(err.to_string(), None));
+                    }
+                }
+
                 // Evaluate CoderTaskSpec::validate_contract() BEFORE worktree or engine lookup
                 // so malformed/escaping allowed_paths or docs/design/ overlaps always return -32602.
                 let placeholder_spec = CoderTaskSpec {
@@ -576,7 +590,7 @@ impl SplitFlowMcpHandler {
                     instruction: args.instruction.clone(),
                     test_commands: Vec::new(),
                     engine: engine_kind,
-                    model_hint: None,
+                    model_hint: args.model_hint,
                     effort_hint: None,
                     max_runtime_seconds: self.state.config.coder_max_runtime_seconds,
                 };

@@ -114,7 +114,11 @@
             "description": "Strict relative file/directory prefixes the coding agent is permitted to modify."
           },
           "instruction": { "type": "string", "description": "Concise deterministic implementation or targeted hotfix instruction." },
-          "engine": { "type": "string", "enum": ["agy", "claude", "codex"], "default": "agy" }
+          "engine": { "type": "string", "enum": ["agy", "claude", "codex"], "default": "agy" },
+          "model_hint": {
+            "type": "string",
+            "description": "Optional per-job model override (e.g. 'claude-opus-5-5-high' or 'gemini-4-neon-high'). When omitted on agy, uses SPLITFLOW_AGY_MODEL_CHAIN with quota preflight and 429 fallback."
+          }
         },
         "required": ["repo", "issue_number", "spec_path", "allowed_paths", "instruction"]
       }

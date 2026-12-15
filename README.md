@@ -130,7 +130,7 @@ flowchart TB
 | **通道一：场地与门禁** | `workspace_cleanup` | 同步 | 验证代码已安全合入远端后，销毁对应临时 worktree 与分支，同步主干 |
 | **通道二：测试与构建门禁** | `run_integration_probe` | 异步 (`job_id`) | 0-Agy-Token 两段式验证：Stage 4a CLI 全量单测/构建门禁（`runtime_kind="cli"`，支持 `.splitflow/probe.json` 命名场景与 `package.json` 自动探测）→ Stage 4b 真实应用宿主（Electron CDP / Web / Backend）支持多步 CDP 交互剧本 `steps`（`wait_for`/`click`/`fill`/`press_key`/`assert_text`/`screenshot`）、冒烟断言、抓截图与全链路日志 |
 | **通道二：测试与画面** | `dispatch_local_gemini_gui` | 异步 (`job_id`) | （可选）通过 GUI 桥接驱动本机 `Gemini for macOS` 执行探索性画面交互测试并回收报告 |
-| **通道三：纯粹编码与控制** | `dispatch_coder_job` | 异步 (`job_id`) | 在指定隔离 worktree 中唤醒无头编码引擎（默认 `agy -p`）仅编写实现与单测源码（禁止全仓测试/打包），强制校验 `CoderTaskSpec::validate_contract()` |
+| **通道三：纯粹编码与控制** | `dispatch_coder_job` | 异步 (`job_id`) | 在指定隔离 worktree 中唤醒无头编码引擎（默认 `agy -p`）仅编写实现与单测源码（禁止全仓测试/打包），强制校验 `CoderTaskSpec::validate_contract()`；支持可选 `model_hint` 单次覆写，默认按 `SPLITFLOW_AGY_MODEL_CHAIN`（默认 `claude-opus-5-5-high,gemini-4-neon-high`）结合 `SPLITFLOW_AGY_USAGE_PREFLIGHT`（默认 `true`）执行 0-Token 额度预检与 429 / `RESOURCE_EXHAUSTED` 同 `job_id` 自动降级回退 |
 | **通道三：编码与控制** | `poll_job` | 同步 / 同回合长轮询 | 查询任意异步任务的运行状态、阶段进度、已修改文件清单、截图产物及尾部日志；推荐在同回合循环调用 `poll_job(wait_seconds=25, tail_lines=10)`（`wait_seconds` 支持 `0..=30`），并在 Stage 4b 终态开启 `include_screenshots=true`（`max_screenshots` 默认 `4`、上限 `10`）内联直传 MCP `ImageContent`（`image/png`）截图 |
 | **通道三：编码与控制** | `stop_job` | 同步 | 向指定 `job_id` 的后台进程组发送 `SIGTERM`/`SIGKILL` 熔断中止，并清理残留测试子进程 |
 

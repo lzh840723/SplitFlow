@@ -298,6 +298,7 @@ fn tc01_cli_parsing_and_env_file_fail_closed() {
 async fn tc02_full_real_adapter_assembly_oauth_and_mcp_e2e() {
     let agy_script = r#"#!/bin/sh
 set -eu
+if [ "${1:-}" = "usage" ]; then exit 1; fi
 echo '{"type":"progress","msg":"editing allowed file"}'
 echo "updated by fake agy" >> src/app.txt
 exit 0
@@ -793,6 +794,7 @@ async fn tc04_composite_supervisor_ownership_stop_shutdown_and_stale_reconciliat
 
     let agy_script = format!(
         r#"#!/bin/sh
+if [ "${{1:-}}" = "usage" ]; then exit 1; fi
 sleep 60 &
 GPID=$!
 if [ ! -f "{w1}" ]; then

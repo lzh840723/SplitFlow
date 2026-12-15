@@ -2507,3 +2507,108 @@ async fn tc_39_06_schema_parity_instructions_and_skill_md_stage4b_visual_contrac
 
     server.shutdown().await.unwrap();
 }
+
+// ---------------------------------------------------------------------------
+// TC-48-06: Gateway dispatch_coder_job.model_hint Validation, Forwarding & Schema Parity
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn tc_48_06_dispatch_coder_job_model_hint_validation_forwarding_and_config() {
+    let env = full_env_map();
+    let cfg = DaemonConfig::from_lookup(|k| env.get(k).cloned()).unwrap();
+    assert_eq!(
+        cfg.agy_model_chain,
+        vec![
+            "claude-opus-5-5-high".to_string(),
+            "gemini-4-neon-high".to_string()
+        ]
+    );
+    assert!(cfg.agy_usage_preflight);
+
+    let server = TestServer::spawn(cfg, Arc::new(MockAuthGuard::default_users())).await;
+    let (session_id, _) = server.mcp_initialize("tok-lzh").await;
+
+    // 1. Flag-injection model_hint returns JSON-RPC -32602 synchronously BEFORE worktree lookup.
+    let (status, bad_resp) = server
+        .mcp_rpc(
+            "tok-lzh",
+            &session_id,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 48061,
+                "method": "tools/call",
+                "params": {
+                    "name": "dispatch_coder_job",
+                    "arguments": {
+                        "repo": "SplitFlow",
+                        "issue_number": 48,
+                        "spec_path": "docs/design/issue-48/design.md",
+                        "allowed_paths": ["crates/splitflow-coder"],
+                        "instruction": "Implement issue 48",
+                        "model_hint": "--dangerously-skip-permissions"
+                    }
+                }
+            }),
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        bad_resp["error"]["code"],
+        json!(-32602),
+        "malicious model_hint must fail with JSON-RPC -32602 before worktree lookup: {bad_resp}"
+    );
+    assert!(server.agy_coder.calls.lock().unwrap().is_empty());
+
+    // 2. Prepare worktree and dispatch with valid model_hint -> forwarded to registered coder adapter.
+    let (_, prep) = server
+        .mcp_rpc(
+            "tok-lzh",
+            &session_id,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 48062,
+                "method": "tools/call",
+                "params": {
+                    "name": "workspace_prepare",
+                    "arguments": {
+                        "repo": "SplitFlow",
+                        "issue_number": 48,
+                        "branch": "feat/48-agy-model-chain-quota-fallback"
+                    }
+                }
+            }),
+        )
+        .await;
+    assert_ne!(prep["result"]["isError"], json!(true));
+
+    let (status, ok_resp) = server
+        .mcp_rpc(
+            "tok-lzh",
+            &session_id,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 48063,
+                "method": "tools/call",
+                "params": {
+                    "name": "dispatch_coder_job",
+                    "arguments": {
+                        "repo": "SplitFlow",
+                        "issue_number": 48,
+                        "spec_path": "docs/design/issue-48/design.md",
+                        "allowed_paths": ["crates/splitflow-coder"],
+                        "instruction": "Implement issue 48",
+                        "model_hint": "gemini-4-neon-high"
+                    }
+                }
+            }),
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_ne!(ok_resp["result"]["isError"], json!(true));
+
+    let calls = server.agy_coder.calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].model_hint.as_deref(), Some("gemini-4-neon-high"));
+    drop(calls);
+
+    server.shutdown().await.unwrap();
+}

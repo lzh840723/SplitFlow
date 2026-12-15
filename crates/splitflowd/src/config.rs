@@ -150,6 +150,8 @@ pub struct DaemonConfig {
     // Section 6: Focused Coding Engine
     pub default_coder_engine: CoderEngineKind,
     pub agy_bin: PathBuf,
+    pub agy_model_chain: Vec<String>,
+    pub agy_usage_preflight: bool,
     pub claude_bin: PathBuf,
     pub codex_bin: PathBuf,
     pub custom_coder_bin: Option<PathBuf>,
@@ -342,6 +344,20 @@ impl DaemonConfig {
             get_nonempty(&get, "SPLITFLOW_AGY_BIN").unwrap_or_else(|| "/usr/local/bin/agy".into());
         let agy_bin = expand_tilde_path(&agy_bin_raw, "SPLITFLOW_AGY_BIN", &get)?;
 
+        let agy_model_chain = match get("SPLITFLOW_AGY_MODEL_CHAIN") {
+            Some(raw) => splitflow_coder::parse_model_chain(&raw)?,
+            None => splitflow_coder::DEFAULT_AGY_MODEL_CHAIN
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+        };
+
+        let agy_usage_preflight = parse_bool(
+            get_nonempty(&get, "SPLITFLOW_AGY_USAGE_PREFLIGHT").as_deref(),
+            "SPLITFLOW_AGY_USAGE_PREFLIGHT",
+            true,
+        )?;
+
         let claude_bin_raw =
             get_nonempty(&get, "SPLITFLOW_CLAUDE_BIN").unwrap_or_else(|| "claude".into());
         let claude_bin = expand_tilde_path(&claude_bin_raw, "SPLITFLOW_CLAUDE_BIN", &get)?;
@@ -521,6 +537,8 @@ impl DaemonConfig {
             macos_gemini_app_name,
             default_coder_engine,
             agy_bin,
+            agy_model_chain,
+            agy_usage_preflight,
             claude_bin,
             codex_bin,
             custom_coder_bin,
@@ -847,4 +865,74 @@ pub(crate) fn validate_resolved_github_owner(raw: &str) -> SplitFlowResult<()> {
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+
+    fn minimal_local_env() -> BTreeMap<String, String> {
+        BTreeMap::from([
+            ("HOME".into(), "/Users/tester".into()),
+            ("SPLITFLOW_INGRESS_MODE".into(), "local".into()),
+            ("SPLITFLOW_REPO_ROOTS".into(), "/tmp".into()),
+        ])
+    }
+
+    #[test]
+    fn tc_48_06_daemon_config_agy_model_chain_and_preflight_parsing() {
+        let base = minimal_local_env();
+        let default_cfg = DaemonConfig::from_lookup(|k| base.get(k).cloned()).unwrap();
+        assert_eq!(
+            default_cfg.agy_model_chain,
+            vec![
+                "claude-opus-5-5-high".to_string(),
+                "gemini-4-neon-high".to_string()
+            ]
+        );
+        assert!(default_cfg.agy_usage_preflight);
+
+        // Custom chain + preflight disabled
+        let mut custom = minimal_local_env();
+        custom.insert(
+            "SPLITFLOW_AGY_MODEL_CHAIN".into(),
+            "gemini-4-neon-high, claude-opus-5-5-high , gemini-4-neon-high".into(),
+        );
+        custom.insert("SPLITFLOW_AGY_USAGE_PREFLIGHT".into(), "false".into());
+        let custom_cfg = DaemonConfig::from_lookup(|k| custom.get(k).cloned()).unwrap();
+        assert_eq!(
+            custom_cfg.agy_model_chain,
+            vec![
+                "gemini-4-neon-high".to_string(),
+                "claude-opus-5-5-high".to_string()
+            ]
+        );
+        assert!(!custom_cfg.agy_usage_preflight);
+
+        // Explicit empty chain disables forced --model
+        let mut empty_chain = minimal_local_env();
+        empty_chain.insert("SPLITFLOW_AGY_MODEL_CHAIN".into(), "".into());
+        let empty_cfg = DaemonConfig::from_lookup(|k| empty_chain.get(k).cloned()).unwrap();
+        assert!(empty_cfg.agy_model_chain.is_empty());
+
+        // Injection / invalid boolean fail closed with ContractViolation
+        let mut bad_chain = minimal_local_env();
+        bad_chain.insert(
+            "SPLITFLOW_AGY_MODEL_CHAIN".into(),
+            "--dangerously-skip-permissions".into(),
+        );
+        assert!(matches!(
+            DaemonConfig::from_lookup(|k| bad_chain.get(k).cloned()),
+            Err(SplitFlowError::ContractViolation(_))
+        ));
+
+        let mut bad_bool = minimal_local_env();
+        bad_bool.insert("SPLITFLOW_AGY_USAGE_PREFLIGHT".into(), "maybe".into());
+        assert!(matches!(
+            DaemonConfig::from_lookup(|k| bad_bool.get(k).cloned()),
+            Err(SplitFlowError::ContractViolation(_))
+        ));
+    }
 }
