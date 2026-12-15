@@ -15,21 +15,27 @@ pub mod adapter;
 pub mod config;
 pub mod diff_guard;
 pub mod prompt;
+pub mod quota;
 pub mod spawner;
 pub mod stream_filter;
 
 pub use adapter::HeadlessCoderAdapter;
 pub use config::{
-    validate_task_hygiene, verify_frozen_spec_on_disk, verify_isolated_worktree, CoderConfig,
-    MAX_RUNTIME_SECONDS,
+    parse_model_chain, validate_hint_token, validate_task_hygiene, verify_frozen_spec_on_disk,
+    verify_isolated_worktree, CoderConfig, DEFAULT_AGY_MODEL_CHAIN,
+    DEFAULT_USAGE_PREFLIGHT_TIMEOUT_MS, MAX_MODEL_CHAIN_LEN, MAX_RUNTIME_SECONDS,
 };
 pub use diff_guard::{
     audit_post_run_changes, DiskFingerprint, PreEntryFingerprint, WorktreeBaseline,
     EXEMPT_IGNORED_BUILD_DIRS, MAX_NON_EXEMPT_IGNORED_ENTRIES,
 };
 pub use prompt::{build_engine_command, compile_contract_prompt};
+pub use quota::{
+    infer_agy_model_group, is_quota_exhausted_output, parse_agy_usage_exhausted_groups,
+    probe_agy_exhausted_groups, resolve_agy_candidate_models,
+};
 pub use spawner::{
     CoderLineFilter, CoderPostExitAudit, CoderProcessSpawner, CoderSpawnRequest,
-    LocalTestSupervisor, PostRunAuditOutcome,
+    FallbackCommandCandidate, LocalTestSupervisor, PostRunAuditOutcome, RetryOnFailurePredicate,
 };
 pub use stream_filter::condense_coder_output_line;

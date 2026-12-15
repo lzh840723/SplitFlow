@@ -1,4 +1,6 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use splitflow_core::{CoderEngineKind, CoderTaskSpec, SplitFlowError, SplitFlowResult};
 use tokio::process::Command;
@@ -6,7 +8,16 @@ use tokio::process::Command;
 /// Maximum permitted runtime for a single headless coding job (2 hours).
 pub const MAX_RUNTIME_SECONDS: u64 = 7200;
 
-/// Configuration for [`crate::HeadlessCoderAdapter`] (`DD-1`).
+/// Default ordered model priority chain for Antigravity (`agy`) (`DD-48-1`).
+pub const DEFAULT_AGY_MODEL_CHAIN: &[&str] = &["claude-opus-5-5-high", "gemini-4-neon-high"];
+
+/// Maximum number of deduplicated model entries permitted in a model priority chain (`DD-48-1`).
+pub const MAX_MODEL_CHAIN_LEN: usize = 8;
+
+/// Default timeout in milliseconds for the 0-token `agy usage --json` preflight probe (`DD-48-1`).
+pub const DEFAULT_USAGE_PREFLIGHT_TIMEOUT_MS: u64 = 3_000;
+
+/// Configuration for [`crate::HeadlessCoderAdapter`] (`DD-1`, `DD-48-1`).
 #[derive(Debug, Clone)]
 pub struct CoderConfig {
     pub engine: CoderEngineKind,
@@ -16,6 +27,9 @@ pub struct CoderConfig {
     pub custom_bin: Option<PathBuf>,
     pub custom_args: Vec<String>,
     pub require_frozen_spec: bool,
+    pub agy_model_chain: Vec<String>,
+    pub agy_usage_preflight: bool,
+    pub usage_preflight_timeout: Duration,
 }
 
 impl Default for CoderConfig {
@@ -28,6 +42,12 @@ impl Default for CoderConfig {
             custom_bin: None,
             custom_args: Vec::new(),
             require_frozen_spec: true,
+            agy_model_chain: DEFAULT_AGY_MODEL_CHAIN
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+            agy_usage_preflight: true,
+            usage_preflight_timeout: Duration::from_millis(DEFAULT_USAGE_PREFLIGHT_TIMEOUT_MS),
         }
     }
 }
@@ -35,7 +55,8 @@ impl Default for CoderConfig {
 impl CoderConfig {
     /// Load configuration from environment variables (`SPLITFLOW_CODER_ENGINE`,
     /// `SPLITFLOW_AGY_BIN`, `SPLITFLOW_CLAUDE_BIN`, `SPLITFLOW_CODEX_BIN`,
-    /// `SPLITFLOW_REQUIRE_FROZEN_SPEC`).
+    /// `SPLITFLOW_REQUIRE_FROZEN_SPEC`, `SPLITFLOW_AGY_MODEL_CHAIN`,
+    /// `SPLITFLOW_AGY_USAGE_PREFLIGHT`).
     pub fn from_env() -> SplitFlowResult<Self> {
         let mut cfg = Self::default();
 
@@ -86,8 +107,63 @@ impl CoderConfig {
             }
         }
 
+        if let Ok(raw_chain) = std::env::var("SPLITFLOW_AGY_MODEL_CHAIN") {
+            cfg.agy_model_chain = parse_model_chain(&raw_chain)?;
+        }
+        if let Ok(raw_preflight) = std::env::var("SPLITFLOW_AGY_USAGE_PREFLIGHT") {
+            let trimmed = raw_preflight.trim().to_ascii_lowercase();
+            if !trimmed.is_empty() {
+                cfg.agy_usage_preflight = match trimmed.as_str() {
+                    "true" | "1" | "yes" => true,
+                    "false" | "0" | "no" => false,
+                    other => {
+                        return Err(SplitFlowError::ContractViolation(format!(
+                            "invalid SPLITFLOW_AGY_USAGE_PREFLIGHT boolean '{other}'"
+                        )));
+                    }
+                };
+            }
+        }
+
         Ok(cfg)
     }
+}
+
+/// Parse and validate a comma-separated model priority chain (`DD-48-1`).
+///
+/// - Empty / whitespace-only input returns `Ok(Vec::new())` (explicitly disables forced `--model`).
+/// - Rejects any empty comma-separated segment (e.g. `"a,,b"` or trailing comma).
+/// - Validates each trimmed token with [`validate_hint_token`].
+/// - Deduplicates preserving first-seen order and rejects length `> MAX_MODEL_CHAIN_LEN`.
+pub fn parse_model_chain(raw: &str) -> SplitFlowResult<Vec<String>> {
+    if raw.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut seen = HashSet::new();
+    let mut chain = Vec::new();
+
+    for segment in raw.split(',') {
+        let token = segment.trim();
+        if token.is_empty() {
+            return Err(SplitFlowError::ContractViolation(
+                "agy_model_chain must not contain empty comma-separated segments".into(),
+            ));
+        }
+        validate_hint_token(token, "agy_model_chain")?;
+        if seen.insert(token.to_owned()) {
+            chain.push(token.to_owned());
+        }
+    }
+
+    if chain.len() > MAX_MODEL_CHAIN_LEN {
+        return Err(SplitFlowError::ContractViolation(format!(
+            "agy_model_chain length {} exceeds maximum {MAX_MODEL_CHAIN_LEN}",
+            chain.len()
+        )));
+    }
+
+    Ok(chain)
 }
 
 /// Gate 1 (`DD-1`): Validate `CoderTaskSpec` contract, runtime bounds, hint
@@ -123,7 +199,8 @@ pub fn validate_task_hygiene(spec: &CoderTaskSpec) -> SplitFlowResult<()> {
     Ok(())
 }
 
-pub(crate) fn validate_hint_token(hint: &str, field_name: &str) -> SplitFlowResult<()> {
+/// Validate a CLI model/effort hint token against option injection and disallowed characters (`DD-1`, `DD-48-1`).
+pub fn validate_hint_token(hint: &str, field_name: &str) -> SplitFlowResult<()> {
     if hint != hint.trim() {
         return Err(SplitFlowError::ContractViolation(format!(
             "{field_name} must not have leading or trailing whitespace"

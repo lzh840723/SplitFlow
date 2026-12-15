@@ -16,9 +16,9 @@ use splitflow_core::{
     SplitFlowResult,
 };
 use splitflow_supervisor::{
-    now_rfc3339_ms, validate_job_id, NoopNotificationHook, PostExitContext, PostExitOutcome,
-    SpawnJobRequest, SupervisorConfig, UnixProcessSupervisor, WebhookNotificationConfig,
-    WebhookNotificationHook, WebhookPayloadFormat, SNAPSHOT_FILENAME,
+    now_rfc3339_ms, validate_job_id, FallbackCommandCandidate, NoopNotificationHook,
+    PostExitContext, PostExitOutcome, SpawnJobRequest, SupervisorConfig, UnixProcessSupervisor,
+    WebhookNotificationConfig, WebhookNotificationHook, WebhookPayloadFormat, SNAPSHOT_FILENAME,
 };
 use splitflow_verifier_cdp::{CdpProbeVerifier, CdpVerifierConfig};
 use splitflow_verifier_macos::{MacOsGeminiGuiVerifier, MacOsGuiVerifierConfig};
@@ -246,6 +246,16 @@ impl CoderProcessSpawner for SupervisorCoderSpawner {
                 as std::pin::Pin<Box<dyn std::future::Future<Output = PostExitOutcome> + Send>>
         });
 
+        let fallback_candidates = req
+            .fallback_candidates
+            .into_iter()
+            .map(|cand| FallbackCommandCandidate {
+                label: cand.label,
+                program: cand.program,
+                args: cand.args,
+            })
+            .collect();
+
         let spawn_req = SpawnJobRequest {
             channel: "coder".to_owned(),
             engine: engine_label.to_owned(),
@@ -258,6 +268,9 @@ impl CoderProcessSpawner for SupervisorCoderSpawner {
             initial_metadata: req.initial_metadata,
             line_transform: Some(req.line_filter),
             post_exit_hook: Some(post_exit_hook),
+            attempt_label: req.attempt_label,
+            fallback_candidates,
+            retry_on_failure: req.retry_on_failure,
         };
 
         let job_id = self.supervisor.spawn_job(spawn_req).await?;
@@ -589,6 +602,9 @@ pub fn build_production_adapters_with_auth_guard(
             custom_bin: config.custom_coder_bin.clone(),
             custom_args: Vec::new(),
             require_frozen_spec: config.require_frozen_spec,
+            agy_model_chain: config.agy_model_chain.clone(),
+            agy_usage_preflight: config.agy_usage_preflight,
+            ..CoderConfig::default()
         };
         coder_engines.insert(
             CoderEngineKey(engine),
@@ -604,6 +620,9 @@ pub fn build_production_adapters_with_auth_guard(
             custom_bin: config.custom_coder_bin.clone(),
             custom_args: Vec::new(),
             require_frozen_spec: config.require_frozen_spec,
+            agy_model_chain: config.agy_model_chain.clone(),
+            agy_usage_preflight: config.agy_usage_preflight,
+            ..CoderConfig::default()
         };
         coder_engines.insert(
             CoderEngineKey(CoderEngineKind::Custom),

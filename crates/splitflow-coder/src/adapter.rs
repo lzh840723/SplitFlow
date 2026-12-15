@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,7 +11,12 @@ use crate::config::{
 };
 use crate::diff_guard::{audit_post_run_changes, WorktreeBaseline};
 use crate::prompt::{build_engine_command, compile_contract_prompt};
-use crate::spawner::{CoderProcessSpawner, CoderSpawnRequest};
+use crate::quota::{
+    is_quota_exhausted_output, probe_agy_exhausted_groups, resolve_agy_candidate_models,
+};
+use crate::spawner::{
+    CoderProcessSpawner, CoderSpawnRequest, FallbackCommandCandidate, RetryOnFailurePredicate,
+};
 use crate::stream_filter::condense_coder_output_line;
 
 /// Controlled headless coding engine adapter implementing [`CoderEngineAdapter`] (`DD-1`..`DD-5`).
@@ -52,16 +57,71 @@ impl<S: CoderProcessSpawner + 'static> CoderEngineAdapter for HeadlessCoderAdapt
             verify_frozen_spec_on_disk(&canonical_worktree, &spec.spec_path)?;
         }
 
+        let mut env = BTreeMap::new();
+        env.insert("GIT_TERMINAL_PROMPT".into(), "0".into());
+        env.insert("CI".into(), "true".into());
+
+        // Resolve agy model candidate chain + optional 0-token quota preflight (DD-48-2, DD-48-3)
+        let (candidate_models, preflight_skipped) = if spec.engine == CoderEngineKind::Agy {
+            let exhausted_groups = if spec.model_hint.is_none()
+                && self.config.agy_model_chain.len() > 1
+                && self.config.agy_usage_preflight
+            {
+                probe_agy_exhausted_groups(
+                    &self.config.agy_bin,
+                    &canonical_worktree,
+                    &env,
+                    self.config.usage_preflight_timeout,
+                )
+                .await
+            } else {
+                BTreeSet::new()
+            };
+            resolve_agy_candidate_models(
+                spec.model_hint.as_deref(),
+                &self.config.agy_model_chain,
+                &exhausted_groups,
+            )
+        } else {
+            (vec![spec.model_hint.clone()], Vec::new())
+        };
+
         // Capture pre-spawn HEAD + dirty/ignored SHA-256 baseline
         let baseline = WorktreeBaseline::capture(&canonical_worktree).await?;
 
         // Compile deterministic contract prompt and engine argv (no shell)
         let compiled_prompt = compile_contract_prompt(&spec);
-        let (program, args) = build_engine_command(&self.config, &spec, &compiled_prompt)?;
+        let primary_model = candidate_models.first().cloned().flatten();
+        let primary_spec = CoderTaskSpec {
+            model_hint: primary_model.clone(),
+            ..spec.clone()
+        };
+        let (program, args) = build_engine_command(&self.config, &primary_spec, &compiled_prompt)?;
 
-        let mut env = BTreeMap::new();
-        env.insert("GIT_TERMINAL_PROMPT".into(), "0".into());
-        env.insert("CI".into(), "true".into());
+        let mut fallback_candidates = Vec::new();
+        for candidate_model in candidate_models.iter().skip(1) {
+            let cand_spec = CoderTaskSpec {
+                model_hint: candidate_model.clone(),
+                ..spec.clone()
+            };
+            let (cand_program, cand_args) =
+                build_engine_command(&self.config, &cand_spec, &compiled_prompt)?;
+            fallback_candidates.push(FallbackCommandCandidate {
+                label: candidate_model
+                    .clone()
+                    .unwrap_or_else(|| "default".to_owned()),
+                program: cand_program,
+                args: cand_args,
+            });
+        }
+
+        let retry_on_failure: Option<RetryOnFailurePredicate> = if !fallback_candidates.is_empty() {
+            Some(Arc::new(|_code, lines: &[String]| {
+                is_quota_exhausted_output(lines)
+            }))
+        } else {
+            None
+        };
 
         let mut initial_metadata = BTreeMap::new();
         initial_metadata.insert("repo_name".into(), json!(spec.worktree.repo_name));
@@ -69,6 +129,18 @@ impl<S: CoderProcessSpawner + 'static> CoderEngineAdapter for HeadlessCoderAdapt
         initial_metadata.insert("branch_name".into(), json!(spec.worktree.branch_name));
         initial_metadata.insert("spec_path".into(), json!(spec.spec_path));
         initial_metadata.insert("allowed_paths".into(), json!(spec.allowed_paths));
+
+        if let Some(ref selected) = primary_model {
+            initial_metadata.insert("selected_model".into(), json!(selected));
+            initial_metadata.insert("attempted_models".into(), json!([selected]));
+        }
+        let effective_chain: Vec<String> = candidate_models.iter().flatten().cloned().collect();
+        if !effective_chain.is_empty() {
+            initial_metadata.insert("model_chain".into(), json!(effective_chain));
+        }
+        if !preflight_skipped.is_empty() {
+            initial_metadata.insert("quota_preflight_skipped".into(), json!(preflight_skipped));
+        }
 
         let audit_worktree = canonical_worktree.clone();
         let audit_allowed = spec.allowed_paths.clone();
@@ -91,6 +163,9 @@ impl<S: CoderProcessSpawner + 'static> CoderEngineAdapter for HeadlessCoderAdapt
             initial_metadata,
             line_filter: Arc::new(condense_coder_output_line),
             post_exit_audit,
+            attempt_label: primary_model,
+            fallback_candidates,
+            retry_on_failure,
         };
 
         self.spawner.spawn_coder_process(req).await
@@ -197,11 +272,20 @@ mod tests {
         fn write_fake_cli(&self, name: &str, body: &str) -> PathBuf {
             let script_path = self.bin_dir.join(name);
             let full_script = format!(
-                "#!/bin/sh\nset -eu\nWITNESS=\"{}\"\n{{\n  printf 'PWD=%s\\n' \"$(pwd -P)\"\n  printf 'PROG=%s\\n' \"$0\"\n  printf 'GIT_TERMINAL_PROMPT=%s\\n' \"${{GIT_TERMINAL_PROMPT:-}}\"\n  printf 'CI=%s\\n' \"${{CI:-}}\"\n  for a in \"$@\"; do\n    printf 'ARG=%s\\n' \"$a\"\n  done\n}} > \"$WITNESS\"\n{}\n",
+                "#!/bin/sh\nset -eu\nif [ \"${{1:-}}\" = \"usage\" ]; then exit 1; fi\nWITNESS=\"{}\"\n{{\n  printf 'PWD=%s\\n' \"$(pwd -P)\"\n  printf 'PROG=%s\\n' \"$0\"\n  printf 'GIT_TERMINAL_PROMPT=%s\\n' \"${{GIT_TERMINAL_PROMPT:-}}\"\n  printf 'CI=%s\\n' \"${{CI:-}}\"\n  for a in \"$@\"; do\n    printf 'ARG=%s\\n' \"$a\"\n  done\n}} > \"$WITNESS\"\n{}\n",
                 self.witness_path.display(),
                 body
             );
             fs::write(&script_path, full_script).expect("write fake cli");
+            let mut perms = fs::metadata(&script_path).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&script_path, perms).expect("chmod +x");
+            script_path
+        }
+
+        fn write_raw_fake_cli(&self, name: &str, full_script: &str) -> PathBuf {
+            let script_path = self.bin_dir.join(name);
+            fs::write(&script_path, full_script).expect("write raw fake cli");
             let mut perms = fs::metadata(&script_path).unwrap().permissions();
             perms.set_mode(0o755);
             fs::set_permissions(&script_path, perms).expect("chmod +x");
@@ -886,5 +970,241 @@ exit 0
                 .unwrap();
             assert!(!job_id.is_empty());
         }
+    }
+
+    /// TC-48-01: Model chain parsing, defaults, deduplication, and CLI injection hygiene.
+    #[test]
+    fn tc48_01_model_chain_parsing_and_injection_hygiene() {
+        let default_cfg = CoderConfig::default();
+        assert_eq!(
+            default_cfg.agy_model_chain,
+            vec![
+                "claude-opus-5-5-high".to_string(),
+                "gemini-4-neon-high".to_string()
+            ]
+        );
+        assert!(default_cfg.agy_usage_preflight);
+
+        assert_eq!(
+            crate::parse_model_chain(
+                "claude-opus-5-5-high, gemini-4-neon-high , claude-opus-5-5-high"
+            )
+            .unwrap(),
+            vec![
+                "claude-opus-5-5-high".to_string(),
+                "gemini-4-neon-high".to_string()
+            ]
+        );
+
+        assert_eq!(crate::parse_model_chain("").unwrap(), Vec::<String>::new());
+        assert_eq!(
+            crate::parse_model_chain("   ").unwrap(),
+            Vec::<String>::new()
+        );
+
+        for invalid in [
+            "--yolo,gemini-4-neon-high",
+            "claude-opus-5-5-high,,gemini-4-neon-high",
+            "claude-opus-5-5-high,",
+            "bad;rm -rf /",
+            "m1,m2,m3,m4,m5,m6,m7,m8,m9",
+        ] {
+            assert!(
+                matches!(
+                    crate::parse_model_chain(invalid),
+                    Err(SplitFlowError::ContractViolation(_))
+                ),
+                "expected ContractViolation for model chain '{invalid}'"
+            );
+        }
+    }
+
+    /// TC-48-02: 0-token quota preflight skips exhausted Opus 5.5 and dispatches Neon directly.
+    #[tokio::test]
+    async fn tc48_02_zero_token_quota_preflight_skips_exhausted_opus_to_neon() {
+        let fx = GitFixture::new();
+        let script = format!(
+            r#"#!/bin/sh
+set -eu
+if [ "${{1:-}}" = "usage" ] && [ "${{2:-}}" = "--json" ]; then
+  printf '{{"groups":[{{"group":"claude","remaining_percent":0}},{{"group":"gemini","remaining_percent":85}}]}}\n'
+  exit 0
+fi
+MODEL=""
+PREV=""
+for a in "$@"; do
+  if [ "$PREV" = "--model" ]; then
+    MODEL="$a"
+  fi
+  PREV="$a"
+done
+printf 'MODEL=%s\n' "$MODEL" >> "{witness}"
+if [ "$MODEL" = "claude-opus-5-5-high" ]; then
+  exit 99
+fi
+if [ "$MODEL" = "gemini-4-neon-high" ]; then
+  printf '// updated by neon after preflight\n' >> src/coder/mod.rs
+  printf '{{"type":"result","result":"done with neon"}}\n'
+  exit 0
+fi
+exit 98
+"#,
+            witness = fx.witness_path.display()
+        );
+        let fake_agy = fx.write_raw_fake_cli("fake-agy-preflight.sh", &script);
+        let cfg = CoderConfig {
+            agy_bin: fake_agy,
+            ..CoderConfig::default()
+        };
+        let adapter = HeadlessCoderAdapter::new(cfg, LocalTestSupervisor::new());
+        let job_id = adapter
+            .dispatch_coding(fx.base_spec(vec!["src/coder"]))
+            .await
+            .expect("dispatch");
+        let snap = wait_for_terminal(adapter.spawner(), &job_id).await;
+
+        assert_eq!(snap.status, JobStatus::Succeeded);
+        assert_eq!(snap.exit_code, Some(0));
+        assert_eq!(snap.modified_files, vec!["src/coder/mod.rs"]);
+        assert_eq!(
+            snap.metadata.get("selected_model"),
+            Some(&serde_json::json!("gemini-4-neon-high"))
+        );
+        assert_eq!(
+            snap.metadata.get("quota_preflight_skipped"),
+            Some(&serde_json::json!(["claude-opus-5-5-high"]))
+        );
+
+        let witness = fs::read_to_string(&fx.witness_path).expect("read witness");
+        assert!(
+            witness.contains("MODEL=gemini-4-neon-high\n"),
+            "witness missing gemini-4-neon-high:\n{witness}"
+        );
+        assert!(
+            !witness.contains("claude-opus-5-5-high"),
+            "claude-opus-5-5-high must never be invoked when preflight reports 0 remaining:\n{witness}"
+        );
+    }
+
+    /// TC-48-03: Preflight fail-open and runtime 429/RESOURCE_EXHAUSTED auto-fallback within same job_id.
+    #[tokio::test]
+    async fn tc48_03_preflight_fail_open_and_runtime_429_auto_fallback() {
+        let fx = GitFixture::new();
+        let script = format!(
+            r#"#!/bin/sh
+set -eu
+if [ "${{1:-}}" = "usage" ] && [ "${{2:-}}" = "--json" ]; then
+  exit 1
+fi
+MODEL=""
+PREV=""
+for a in "$@"; do
+  if [ "$PREV" = "--model" ]; then
+    MODEL="$a"
+  fi
+  PREV="$a"
+done
+printf 'MODEL=%s\n' "$MODEL" >> "{witness}"
+if [ "$MODEL" = "claude-opus-5-5-high" ]; then
+  printf 'transport error (ResourceExhausted, HTTP 429): You have exhausted your capacity on this model.\n' >&2
+  exit 1
+fi
+if [ "$MODEL" = "gemini-4-neon-high" ]; then
+  printf '// fallback edit by neon\n' >> src/coder/mod.rs
+  printf '{{"type":"result","result":"completed via fallback"}}\n'
+  exit 0
+fi
+exit 97
+"#,
+            witness = fx.witness_path.display()
+        );
+        let fake_agy = fx.write_raw_fake_cli("fake-agy-fallback.sh", &script);
+        let cfg = CoderConfig {
+            agy_bin: fake_agy,
+            ..CoderConfig::default()
+        };
+        let adapter = HeadlessCoderAdapter::new(cfg, LocalTestSupervisor::new());
+        let job_id = adapter
+            .dispatch_coding(fx.base_spec(vec!["src/coder"]))
+            .await
+            .expect("dispatch");
+        let snap = wait_for_terminal(adapter.spawner(), &job_id).await;
+
+        assert_eq!(snap.status, JobStatus::Succeeded);
+        assert_eq!(snap.exit_code, Some(0));
+        assert_eq!(snap.modified_files, vec!["src/coder/mod.rs"]);
+        assert_eq!(
+            snap.metadata.get("selected_model"),
+            Some(&serde_json::json!("gemini-4-neon-high"))
+        );
+        assert_eq!(
+            snap.metadata.get("attempted_models"),
+            Some(&serde_json::json!([
+                "claude-opus-5-5-high",
+                "gemini-4-neon-high"
+            ]))
+        );
+        let fallback_events = snap
+            .metadata
+            .get("fallback_events")
+            .and_then(|v| v.as_array())
+            .expect("fallback_events array must exist");
+        assert_eq!(fallback_events.len(), 1);
+        assert_eq!(fallback_events[0]["from"], "claude-opus-5-5-high");
+        assert_eq!(fallback_events[0]["to"], "gemini-4-neon-high");
+        assert_eq!(fallback_events[0]["reason"], "quota_exhausted");
+    }
+
+    /// TC-48-04: Non-quota compiler/test/auth failures must NOT trigger fallback.
+    #[tokio::test]
+    async fn tc48_04_non_quota_failure_does_not_trigger_fallback() {
+        let fx = GitFixture::new();
+        let script = format!(
+            r#"#!/bin/sh
+set -eu
+if [ "${{1:-}}" = "usage" ] && [ "${{2:-}}" = "--json" ]; then
+  exit 1
+fi
+MODEL=""
+PREV=""
+for a in "$@"; do
+  if [ "$PREV" = "--model" ]; then
+    MODEL="$a"
+  fi
+  PREV="$a"
+done
+printf 'MODEL=%s\n' "$MODEL" >> "{witness}"
+if [ "$MODEL" = "claude-opus-5-5-high" ]; then
+  printf 'error[E0425]: cannot find value `foo` in this scope\n' >&2
+  exit 1
+fi
+exit 0
+"#,
+            witness = fx.witness_path.display()
+        );
+        let fake_agy = fx.write_raw_fake_cli("fake-agy-non-quota.sh", &script);
+        let cfg = CoderConfig {
+            agy_bin: fake_agy,
+            ..CoderConfig::default()
+        };
+        let adapter = HeadlessCoderAdapter::new(cfg, LocalTestSupervisor::new());
+        let job_id = adapter
+            .dispatch_coding(fx.base_spec(vec!["src/coder"]))
+            .await
+            .expect("dispatch");
+        let snap = wait_for_terminal(adapter.spawner(), &job_id).await;
+
+        assert_eq!(snap.status, JobStatus::Failed);
+        assert_eq!(snap.exit_code, Some(1));
+        assert_eq!(
+            snap.metadata.get("attempted_models"),
+            Some(&serde_json::json!(["claude-opus-5-5-high"]))
+        );
+        assert!(!snap.metadata.contains_key("fallback_events"));
+
+        let witness = fs::read_to_string(&fx.witness_path).expect("read witness");
+        assert_eq!(witness.lines().count(), 1);
+        assert!(witness.contains("MODEL=claude-opus-5-5-high"));
+        assert!(!witness.contains("gemini-4-neon-high"));
     }
 }

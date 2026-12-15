@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::OsString;
 use std::future::Future;
 use std::path::PathBuf;
@@ -30,6 +30,20 @@ const PIPE_DRAIN_DEADLINE: Duration = Duration::from_millis(200);
 const GRACE_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const NOTIFY_DISPATCH_TIMEOUT: Duration = Duration::from_secs(10);
 const NOTIFY_LOG_TAIL_LINES: usize = 20;
+const MAX_CAPTURED_ATTEMPT_LINES: usize = 256;
+
+/// Ordered fallback command candidate executed within the same `job_id` when
+/// `retry_on_failure` returns `true` (`DD-48-3`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FallbackCommandCandidate {
+    pub label: String,
+    pub program: OsString,
+    pub args: Vec<OsString>,
+}
+
+/// Pure predicate deciding whether a naturally failed attempt should transition to the
+/// next fallback candidate (`DD-48-3`).
+pub type RetryOnFailurePredicate = Arc<dyn Fn(Option<i32>, &[String]) -> bool + Send + Sync>;
 
 /// Optional per-line stream transformer invoked before writing complete lines to `output.log` (`DD-2`).
 pub type LineTransform = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
@@ -62,7 +76,7 @@ pub struct PostExitOutcome {
     pub extra_metadata: BTreeMap<String, serde_json::Value>,
 }
 
-/// Generic process-group spawn request consumed by coder and verifier crates (`DD-2`).
+/// Generic process-group spawn request consumed by coder and verifier crates (`DD-2`, `DD-48-3`).
 pub struct SpawnJobRequest {
     pub channel: String,
     pub engine: String,
@@ -75,6 +89,9 @@ pub struct SpawnJobRequest {
     pub initial_metadata: BTreeMap<String, serde_json::Value>,
     pub line_transform: Option<LineTransform>,
     pub post_exit_hook: Option<PostExitHook>,
+    pub attempt_label: Option<String>,
+    pub fallback_candidates: Vec<FallbackCommandCandidate>,
+    pub retry_on_failure: Option<RetryOnFailurePredicate>,
 }
 
 impl SpawnJobRequest {
@@ -105,6 +122,18 @@ impl SpawnJobRequest {
                 "SpawnJobRequest.cwd '{}' does not exist or is not a directory",
                 self.cwd.display()
             )));
+        }
+        for (idx, candidate) in self.fallback_candidates.iter().enumerate() {
+            if candidate.label.trim().is_empty() {
+                return Err(SplitFlowError::ContractViolation(format!(
+                    "SpawnJobRequest.fallback_candidates[{idx}].label must not be empty"
+                )));
+            }
+            if candidate.program.is_empty() {
+                return Err(SplitFlowError::ContractViolation(format!(
+                    "SpawnJobRequest.fallback_candidates[{idx}].program must not be empty"
+                )));
+            }
         }
         Ok(())
     }
@@ -265,6 +294,15 @@ impl UnixProcessSupervisor {
         let max_runtime = req.max_runtime;
         let line_transform = req.line_transform;
         let post_exit_hook = req.post_exit_hook;
+        let cwd = req.cwd;
+        let env = req.env;
+        let clear_env = req.clear_env;
+        let current_attempt_label = req
+            .attempt_label
+            .filter(|label| !label.trim().is_empty())
+            .unwrap_or_else(|| snapshot.engine.clone());
+        let fallback_candidates = VecDeque::from(req.fallback_candidates);
+        let retry_on_failure = req.retry_on_failure;
 
         tokio::spawn(async move {
             supervise_job(SuperviseArgs {
@@ -285,6 +323,12 @@ impl UnixProcessSupervisor {
                 hook_timeout,
                 line_transform,
                 post_exit_hook,
+                cwd,
+                env,
+                clear_env,
+                current_attempt_label,
+                fallback_candidates,
+                retry_on_failure,
             })
             .await;
         });
@@ -382,9 +426,17 @@ struct SuperviseArgs {
     hook_timeout: Duration,
     line_transform: Option<LineTransform>,
     post_exit_hook: Option<PostExitHook>,
+    cwd: PathBuf,
+    env: BTreeMap<String, String>,
+    clear_env: bool,
+    current_attempt_label: String,
+    fallback_candidates: VecDeque<FallbackCommandCandidate>,
+    retry_on_failure: Option<RetryOnFailurePredicate>,
 }
 
 async fn supervise_job(mut args: SuperviseArgs) {
+    let overall_deadline = Instant::now() + args.max_runtime;
+
     let log_writer = match tokio::fs::OpenOptions::new()
         .append(true)
         .open(&args.output_log_path)
@@ -401,127 +453,272 @@ async fn supervise_job(mut args: SuperviseArgs) {
         }
     };
 
-    let mut stdout_task = args.stdout.map(|pipe| {
-        let writer = log_writer.clone();
-        let transform = args.line_transform.clone();
-        tokio::spawn(async move { pump_stream(pipe, writer, transform).await })
-    });
-    let mut stderr_task = args.stderr.map(|pipe| {
-        let writer = log_writer.clone();
-        let transform = args.line_transform.clone();
-        tokio::spawn(async move { pump_stream(pipe, writer, transform).await })
-    });
-
-    // Kernel-backed PGID anchor: waitid(P_PID, pgid, WEXITED | WNOWAIT) detects leader exit
-    // WITHOUT reaping the leader zombie, guaranteeing PID/PGID reuse cannot occur before final SIGKILL.
-    let leader_rx = spawn_leader_wnowait_waiter(args.pgid);
-    tokio::pin!(leader_rx);
-
-    let timeout_sleep = tokio::time::sleep(args.max_runtime);
-    tokio::pin!(timeout_sleep);
-
-    let mut leader_exited = false;
-
     enum TerminationTrigger {
         NaturalExit,
         Stopped(String),
         TimedOut,
     }
 
-    let trigger = tokio::select! {
-        _ = &mut leader_rx => {
-            leader_exited = true;
-            TerminationTrigger::NaturalExit
-        }
-        _ = &mut timeout_sleep => TerminationTrigger::TimedOut,
-        maybe_reason = args.stop_rx.recv() => {
-            TerminationTrigger::Stopped(maybe_reason.unwrap_or_default())
-        }
-    };
+    let mut child = args.child;
+    let mut pgid = args.pgid;
+    let mut stdout = args.stdout;
+    let mut stderr = args.stderr;
+    let mut current_label = args.current_attempt_label;
+    let mut fallback_candidates = args.fallback_candidates;
+    let retry_on_failure = args.retry_on_failure;
 
-    let mut provisional_status = match trigger {
-        TerminationTrigger::NaturalExit => {
-            // Leader is pinned as an unreaped WNOWAIT zombie: sweep any detached descendants in -pgid,
-            // then permanently lock out signaling before reaping via child.wait().
+    let (provisional_status, exit_code) = loop {
+        let raw_capture = if retry_on_failure.is_some() && !fallback_candidates.is_empty() {
+            Some(Arc::new(Mutex::new(VecDeque::with_capacity(
+                MAX_CAPTURED_ATTEMPT_LINES.min(64),
+            ))))
+        } else {
+            None
+        };
+
+        let mut stdout_task = stdout.take().map(|pipe| {
+            let writer = log_writer.clone();
+            let transform = args.line_transform.clone();
+            let capture = raw_capture.clone();
+            tokio::spawn(async move { pump_stream(pipe, writer, transform, capture).await })
+        });
+        let mut stderr_task = stderr.take().map(|pipe| {
+            let writer = log_writer.clone();
+            let transform = args.line_transform.clone();
+            let capture = raw_capture.clone();
+            tokio::spawn(async move { pump_stream(pipe, writer, transform, capture).await })
+        });
+
+        // Kernel-backed PGID anchor: waitid(P_PID, pgid, WEXITED | WNOWAIT) detects leader exit
+        // WITHOUT reaping the leader zombie, guaranteeing PID/PGID reuse cannot occur before final SIGKILL.
+        let leader_rx = spawn_leader_wnowait_waiter(pgid);
+        tokio::pin!(leader_rx);
+
+        let timeout_sleep = tokio::time::sleep_until(overall_deadline);
+        tokio::pin!(timeout_sleep);
+
+        let mut leader_exited = false;
+
+        let trigger = tokio::select! {
+            _ = &mut leader_rx => {
+                leader_exited = true;
+                TerminationTrigger::NaturalExit
+            }
+            _ = &mut timeout_sleep => TerminationTrigger::TimedOut,
+            maybe_reason = args.stop_rx.recv() => {
+                TerminationTrigger::Stopped(maybe_reason.unwrap_or_default())
+            }
+        };
+
+        let is_natural_exit = matches!(trigger, TerminationTrigger::NaturalExit);
+
+        let mut provisional_status = match trigger {
+            TerminationTrigger::NaturalExit => {
+                // Leader is pinned as an unreaped WNOWAIT zombie: sweep any detached descendants in -pgid,
+                // then permanently lock out signaling before reaping via child.wait().
+                {
+                    let mut state = args.handle.lifecycle.lock().await;
+                    if let LifecycleState::Active { pgid } = *state {
+                        send_pgid_signal(pgid, libc::SIGKILL);
+                        *state = LifecycleState::Reaped;
+                    }
+                }
+                JobStatus::Succeeded
+            }
+            TerminationTrigger::Stopped(reason) => {
+                if !reason.is_empty() {
+                    args.snapshot
+                        .metadata
+                        .insert("stop_reason".into(), json!(reason));
+                }
+                terminate_process_group(
+                    &args.handle.lifecycle,
+                    pgid,
+                    args.grace_period,
+                    &mut leader_exited,
+                    leader_rx.as_mut(),
+                )
+                .await;
+                JobStatus::Stopped
+            }
+            TerminationTrigger::TimedOut => {
+                terminate_process_group(
+                    &args.handle.lifecycle,
+                    pgid,
+                    args.grace_period,
+                    &mut leader_exited,
+                    leader_rx.as_mut(),
+                )
+                .await;
+                JobStatus::TimedOut
+            }
+        };
+
+        // Only reap leader_pid AFTER LifecycleState::Reaped is locked and all -pgid signals have been sent.
+        let exit_code = match child.wait().await {
+            Ok(status) => {
+                if provisional_status == JobStatus::Succeeded && !status.success() {
+                    provisional_status = JobStatus::Failed;
+                }
+                status.code()
+            }
+            Err(err) => {
+                warn!(
+                    job_id = %args.snapshot.job_id,
+                    error = %err,
+                    "child.wait() returned error during reap"
+                );
+                if provisional_status == JobStatus::Succeeded {
+                    provisional_status = JobStatus::Failed;
+                }
+                None
+            }
+        };
+
+        // Unconditional 200ms post-reap pipe-drain bound (DD-4): never depends on kill(-pgid, 0) == ESRCH.
+        let drain_fut = async {
+            if let Some(task) = stdout_task.as_mut() {
+                let _ = task.await;
+            }
+            if let Some(task) = stderr_task.as_mut() {
+                let _ = task.await;
+            }
+        };
+        if tokio::time::timeout(PIPE_DRAIN_DEADLINE, drain_fut)
+            .await
+            .is_err()
+        {
+            if let Some(task) = stdout_task {
+                task.abort();
+            }
+            if let Some(task) = stderr_task {
+                task.abort();
+            }
+        }
+
+        if let Some(ref writer) = log_writer {
+            let mut guard = writer.lock().await;
+            let _ = guard.flush().await;
+        }
+
+        // Same-job_id fallback transition on natural quota failure (DD-48-3).
+        if is_natural_exit && provisional_status == JobStatus::Failed {
+            // Honor any stop request that arrived concurrently before spawning a fallback.
+            if let Ok(reason) = args.stop_rx.try_recv() {
+                if !reason.is_empty() {
+                    args.snapshot
+                        .metadata
+                        .insert("stop_reason".into(), json!(reason));
+                }
+                break (JobStatus::Stopped, exit_code);
+            }
+
+            let should_retry = if let (Some(ref pred), Some(ref capture)) =
+                (&retry_on_failure, &raw_capture)
             {
-                let mut state = args.handle.lifecycle.lock().await;
-                if let LifecycleState::Active { pgid } = *state {
-                    send_pgid_signal(pgid, libc::SIGKILL);
-                    *state = LifecycleState::Reaped;
+                if !fallback_candidates.is_empty() && overall_deadline > Instant::now() {
+                    let captured_lines: Vec<String> =
+                        capture.lock().await.iter().cloned().collect();
+                    pred(exit_code, &captured_lines)
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+            if should_retry {
+                if let Some(next_candidate) = fallback_candidates.pop_front() {
+                    let prev_label = current_label.clone();
+                    let transition_line = format!(
+                        "[splitflow] model '{prev_label}' exhausted quota (exit_code={exit_code:?}); falling back to '{}'\n",
+                        next_candidate.label
+                    );
+                    if let Some(ref writer) = log_writer {
+                        let mut guard = writer.lock().await;
+                        let _ = guard.write_all(transition_line.as_bytes()).await;
+                        let _ = guard.flush().await;
+                    }
+
+                    record_fallback_metadata(
+                        &mut args.snapshot.metadata,
+                        &prev_label,
+                        &next_candidate.label,
+                        exit_code,
+                    );
+
+                    let mut cmd = Command::new(&next_candidate.program);
+                    cmd.args(&next_candidate.args)
+                        .current_dir(&args.cwd)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped())
+                        .kill_on_drop(true);
+                    if args.clear_env {
+                        cmd.env_clear();
+                    }
+                    cmd.envs(&args.env);
+
+                    #[cfg(unix)]
+                    {
+                        cmd.process_group(0);
+                    }
+
+                    match cmd.spawn() {
+                        Ok(mut next_child) => {
+                            let new_pgid = next_child
+                                .id()
+                                .and_then(|pid| i32::try_from(pid).ok());
+                            if let Some(new_pgid) = new_pgid {
+                                {
+                                    let mut state = args.handle.lifecycle.lock().await;
+                                    *state = LifecycleState::Active { pgid: new_pgid };
+                                }
+                                args.snapshot
+                                    .metadata
+                                    .insert("pgid".into(), json!(new_pgid));
+                                args.snapshot.status = JobStatus::Running;
+                                if let Err(err) = args
+                                    .store
+                                    .write_snapshot_atomic(&args.job_dir, &args.snapshot)
+                                {
+                                    warn!(
+                                        job_id = %args.snapshot.job_id,
+                                        error = %err,
+                                        "failed to persist fallback RUNNING snapshot.json"
+                                    );
+                                }
+                                let _ = args.watch_tx.send(args.snapshot.clone());
+
+                                stdout = next_child.stdout.take();
+                                stderr = next_child.stderr.take();
+                                child = next_child;
+                                pgid = new_pgid;
+                                current_label = next_candidate.label;
+                                continue;
+                            } else {
+                                let _ = next_child.kill().await;
+                                let _ = next_child.wait().await;
+                                args.snapshot.metadata.insert(
+                                    "spawn_error".into(),
+                                    json!("fallback child had no valid i32 OS PID"),
+                                );
+                                break (JobStatus::Failed, None);
+                            }
+                        }
+                        Err(err) => {
+                            args.snapshot
+                                .metadata
+                                .insert("spawn_error".into(), json!(err.to_string()));
+                            break (JobStatus::Failed, None);
+                        }
+                    }
                 }
             }
-            JobStatus::Succeeded
         }
-        TerminationTrigger::Stopped(reason) => {
-            if !reason.is_empty() {
-                args.snapshot
-                    .metadata
-                    .insert("stop_reason".into(), json!(reason));
-            }
-            terminate_process_group(
-                &args.handle.lifecycle,
-                args.pgid,
-                args.grace_period,
-                &mut leader_exited,
-                leader_rx.as_mut(),
-            )
-            .await;
-            JobStatus::Stopped
-        }
-        TerminationTrigger::TimedOut => {
-            terminate_process_group(
-                &args.handle.lifecycle,
-                args.pgid,
-                args.grace_period,
-                &mut leader_exited,
-                leader_rx.as_mut(),
-            )
-            .await;
-            JobStatus::TimedOut
-        }
-    };
 
-    // Only reap leader_pid AFTER LifecycleState::Reaped is locked and all -pgid signals have been sent.
-    let exit_code = match args.child.wait().await {
-        Ok(status) => {
-            if provisional_status == JobStatus::Succeeded && !status.success() {
-                provisional_status = JobStatus::Failed;
-            }
-            status.code()
-        }
-        Err(err) => {
-            warn!(
-                job_id = %args.snapshot.job_id,
-                error = %err,
-                "child.wait() returned error during reap"
-            );
-            if provisional_status == JobStatus::Succeeded {
-                provisional_status = JobStatus::Failed;
-            }
-            None
-        }
+        break (provisional_status, exit_code);
     };
-
-    // Unconditional 200ms post-reap pipe-drain bound (DD-4): never depends on kill(-pgid, 0) == ESRCH.
-    let drain_fut = async {
-        if let Some(task) = stdout_task.as_mut() {
-            let _ = task.await;
-        }
-        if let Some(task) = stderr_task.as_mut() {
-            let _ = task.await;
-        }
-    };
-    if tokio::time::timeout(PIPE_DRAIN_DEADLINE, drain_fut)
-        .await
-        .is_err()
-    {
-        if let Some(task) = stdout_task {
-            task.abort();
-        }
-        if let Some(task) = stderr_task {
-            task.abort();
-        }
-    }
 
     if let Some(writer) = log_writer {
         let mut guard = writer.lock().await;
@@ -809,11 +1006,46 @@ fn parse_linux_proc_stat(stat: &str) -> Option<(char, i32)> {
     Some((state, pgrp))
 }
 
-/// Chunk-bounded (`64 KiB`) pipe reader with lossy UTF-8 decoding and optional `line_transform` (`DD-4`).
+fn record_fallback_metadata(
+    metadata: &mut BTreeMap<String, serde_json::Value>,
+    prev_label: &str,
+    next_label: &str,
+    exit_code: Option<i32>,
+) {
+    metadata.insert("selected_model".into(), json!(next_label));
+
+    match metadata.get_mut("attempted_models") {
+        Some(serde_json::Value::Array(arr)) => {
+            arr.push(json!(next_label));
+        }
+        _ => {
+            metadata.insert("attempted_models".into(), json!([prev_label, next_label]));
+        }
+    }
+
+    let event = json!({
+        "from": prev_label,
+        "to": next_label,
+        "exit_code": exit_code,
+        "reason": "quota_exhausted",
+    });
+    match metadata.get_mut("fallback_events") {
+        Some(serde_json::Value::Array(arr)) => {
+            arr.push(event);
+        }
+        _ => {
+            metadata.insert("fallback_events".into(), json!([event]));
+        }
+    }
+}
+
+/// Chunk-bounded (`64 KiB`) pipe reader with lossy UTF-8 decoding, bounded raw-line capture,
+/// and optional `line_transform` (`DD-4`, `DD-48-3`).
 async fn pump_stream<R: AsyncRead + Unpin>(
     reader: R,
     writer: Option<Arc<Mutex<tokio::fs::File>>>,
     transform: Option<LineTransform>,
+    raw_capture: Option<Arc<Mutex<VecDeque<String>>>>,
 ) {
     let mut buf_reader = BufReader::new(reader);
     let mut chunk = Vec::with_capacity(4096);
@@ -856,8 +1088,23 @@ async fn pump_stream<R: AsyncRead + Unpin>(
             break;
         }
 
+        let decoded = String::from_utf8_lossy(&chunk);
+
+        if let Some(ref capture) = raw_capture {
+            let raw_line = if saw_newline {
+                let without_nl = decoded.strip_suffix('\n').unwrap_or(&decoded);
+                without_nl.strip_suffix('\r').unwrap_or(without_nl)
+            } else {
+                decoded.strip_suffix('\r').unwrap_or(&decoded)
+            };
+            let mut guard = capture.lock().await;
+            if guard.len() >= MAX_CAPTURED_ATTEMPT_LINES {
+                guard.pop_front();
+            }
+            guard.push_back(raw_line.to_owned());
+        }
+
         if let Some(ref writer) = writer {
-            let decoded = String::from_utf8_lossy(&chunk);
             let to_write: Option<String> = if saw_newline {
                 let line = decoded
                     .strip_suffix('\n')
