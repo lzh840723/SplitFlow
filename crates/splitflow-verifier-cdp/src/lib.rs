@@ -1752,6 +1752,7 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
         assert_text_matches: bool,
         click_redirects_to: Option<String>,
         emit_frame_navigated_on_click: Option<String>,
+        focus_fail_reason: Option<String>,
     }
 
     #[derive(Clone)]
@@ -1945,10 +1946,14 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
                                 .await;
                         }
                         json!({ "ok": true })
-                    } else if decl.contains("HTMLInputElement.prototype")
-                        || decl.contains("el.focus()")
-                    {
+                    } else if decl.contains("HTMLInputElement.prototype") {
                         json!({ "ok": true })
+                    } else if decl.contains("el.focus()") {
+                        if let Some(reason) = &state.behavior.focus_fail_reason {
+                            json!({ "ok": false, "reason": reason })
+                        } else {
+                            json!({ "ok": true })
+                        }
                     } else {
                         json!({ "found": true, "visible": true })
                     };
@@ -2020,8 +2025,7 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
             start_interactive_mock_cdp_server(InteractiveMockCdpBehavior {
                 assert_text_actual: Some("Submitted ok".into()),
                 assert_text_matches: true,
-                click_redirects_to: None,
-                emit_frame_navigated_on_click: None,
+                ..Default::default()
             })
             .await;
 
@@ -2150,8 +2154,7 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
             start_interactive_mock_cdp_server(InteractiveMockCdpBehavior {
                 assert_text_actual: Some("Pending Sync".into()),
                 assert_text_matches: false,
-                click_redirects_to: None,
-                emit_frame_navigated_on_click: None,
+                ..Default::default()
             })
             .await;
 
@@ -2293,6 +2296,7 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
                 assert_text_matches: true,
                 click_redirects_to: Some("https://evil.example.com/phish".into()),
                 emit_frame_navigated_on_click: Some("https://evil.example.com/phish".into()),
+                ..Default::default()
             })
             .await;
 
@@ -2326,5 +2330,314 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
             reason.contains("non-loopback") || reason.contains("evil.example.com"),
             "expected loopback/origin violation in failure_reason, got '{reason}'"
         );
+    }
+
+    fn run_node_js_json(script: &str) -> Option<Value> {
+        match StdCommand::new("node").arg("-e").arg(script).output() {
+            Ok(out) => {
+                assert!(
+                    out.status.success(),
+                    "node helper check failed: stdout={}, stderr={}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                let parsed: Value = serde_json::from_slice(&out.stdout)
+                    .expect("parse JSON output from node helper check");
+                Some(parsed)
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => panic!("failed to execute node: {err}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn tc39_04_focus_element_rejects_disabled_unfocused_and_press_key_times_out_with_reason() {
+        let js = cdp_client::JS_FOCUS_ELEMENT;
+        let disabled_pos = js
+            .find("if (el.disabled) return { ok: false, reason: 'disabled' };")
+            .expect("JS_FOCUS_ELEMENT must reject disabled elements");
+        let focus_pos = js
+            .find("if (typeof el.focus === 'function')")
+            .expect("JS_FOCUS_ELEMENT must invoke el.focus()");
+        let root_pos = js
+            .find("getRootNode")
+            .expect("JS_FOCUS_ELEMENT must check getRootNode()");
+        let active_pos = js
+            .find("activeElement")
+            .expect("JS_FOCUS_ELEMENT must check activeElement");
+        let not_focused_pos = js
+            .find("reason: 'not_focused'")
+            .expect("JS_FOCUS_ELEMENT must return reason 'not_focused'");
+        let ok_pos = js
+            .find("return { ok: true };")
+            .expect("JS_FOCUS_ELEMENT must return ok: true");
+        assert!(
+            disabled_pos < focus_pos,
+            "disabled check must happen before el.focus()"
+        );
+        assert!(
+            focus_pos < root_pos && root_pos < active_pos && active_pos < not_focused_pos && not_focused_pos < ok_pos,
+            "focus verification must occur after el.focus() and before returning ok: true"
+        );
+
+        // Execute JS_FOCUS_ELEMENT in Node when available to verify runtime DOM semantics.
+        let harness = format!(
+            r#"
+const focusFn = ({js});
+globalThis.window = {{
+  getComputedStyle: () => ({{ display: 'block', visibility: 'visible', opacity: '1' }})
+}};
+const visibleMetrics = {{
+  getBoundingClientRect: () => ({{ width: 100, height: 24 }}),
+  getClientRects: () => [{{ width: 100, height: 24 }}],
+}};
+
+let disabledFocusCalled = false;
+const disabledEl = {{
+  ...visibleMetrics,
+  disabled: true,
+  focus() {{ disabledFocusCalled = true; document.activeElement = disabledEl; }},
+  getRootNode() {{ return document; }},
+}};
+
+const nonFocusableDiv = {{
+  ...visibleMetrics,
+  disabled: false,
+  focus() {{ /* non-focusable element does not become activeElement */ }},
+  getRootNode() {{ return document; }},
+}};
+
+const focusableInput = {{
+  ...visibleMetrics,
+  disabled: false,
+  focus() {{ document.activeElement = focusableInput; }},
+  getRootNode() {{ return document; }},
+}};
+
+const shadowRoot = {{ activeElement: null }};
+const shadowHost = {{}};
+const shadowInput = {{
+  ...visibleMetrics,
+  disabled: false,
+  focus() {{ shadowRoot.activeElement = shadowInput; document.activeElement = shadowHost; }},
+  getRootNode() {{ return shadowRoot; }},
+}};
+
+const elements = {{
+  '#disabled': disabledEl,
+  '#non-focusable': nonFocusableDiv,
+  '#focusable': focusableInput,
+  '#shadow': shadowInput,
+}};
+globalThis.document = {{
+  activeElement: null,
+  querySelector: (sel) => elements[sel] ?? null,
+}};
+
+const out = {{
+  disabled: focusFn('#disabled'),
+  disabledFocusCalled,
+  unfocused: focusFn('#non-focusable'),
+  focusedLight: focusFn('#focusable'),
+  focusedShadow: focusFn('#shadow'),
+}};
+process.stdout.write(JSON.stringify(out));
+"#
+        );
+        if let Some(out) = run_node_js_json(&harness) {
+            assert_eq!(out["disabled"], json!({ "ok": false, "reason": "disabled" }));
+            assert_eq!(out["disabledFocusCalled"], json!(false));
+            assert_eq!(
+                out["unfocused"],
+                json!({ "ok": false, "reason": "not_focused" })
+            );
+            assert_eq!(out["focusedLight"], json!({ "ok": true }));
+            assert_eq!(out["focusedShadow"], json!({ "ok": true }));
+        }
+
+        // Verify CdpSession::press_key fails with timeout + last_reason and never dispatches key events.
+        for expected_reason in ["disabled", "not_focused"] {
+            let (port, call_fn_calls, key_calls, _released, _srv) =
+                start_interactive_mock_cdp_server(InteractiveMockCdpBehavior {
+                    focus_fail_reason: Some(expected_reason.into()),
+                    ..Default::default()
+                })
+                .await;
+
+            let ws_url = url::Url::parse(&format!("ws://127.0.0.1:{port}/devtools/page/1")).unwrap();
+            let session = CdpSession::connect(&ws_url, Duration::from_secs(2))
+                .await
+                .expect("connect mock cdp session");
+
+            let err = session
+                .press_key(Some("#target"), "Enter", Duration::from_millis(120))
+                .await
+                .expect_err("press_key must fail when focus is not acquired");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("press_key focus failed on '#target'")
+                    && msg.contains(&format!("last_reason={expected_reason}")),
+                "unexpected press_key error message: {msg}"
+            );
+            assert!(
+                key_calls.lock().unwrap().is_empty(),
+                "Input.dispatchKeyEvent must not be sent when focus fails ({expected_reason})"
+            );
+
+            let calls = call_fn_calls.lock().unwrap().clone();
+            assert!(!calls.is_empty(), "expected JS_FOCUS_ELEMENT call");
+            assert_eq!(
+                calls[0]["functionDeclaration"].as_str(),
+                Some(cdp_client::JS_FOCUS_ELEMENT)
+            );
+            assert_eq!(calls[0]["arguments"][0]["value"], json!("#target"));
+        }
+    }
+
+    #[tokio::test]
+    async fn tc39_05_assert_text_prefers_form_control_value_over_inner_text() {
+        let js = cdp_client::JS_ASSERT_TEXT;
+        assert!(
+            js.contains("typeof HTMLInputElement !== 'undefined' && el instanceof HTMLInputElement"),
+            "JS_ASSERT_TEXT must guard HTMLInputElement instanceof"
+        );
+        assert!(
+            js.contains("typeof HTMLTextAreaElement !== 'undefined' && el instanceof HTMLTextAreaElement"),
+            "JS_ASSERT_TEXT must guard HTMLTextAreaElement instanceof"
+        );
+        assert!(
+            js.contains("typeof HTMLSelectElement !== 'undefined' && el instanceof HTMLSelectElement"),
+            "JS_ASSERT_TEXT must guard HTMLSelectElement instanceof"
+        );
+        let value_pos = js
+            .find("el.value ?? ''")
+            .expect("JS_ASSERT_TEXT must read el.value ?? '' for form controls");
+        let text_pos = js
+            .find("el.innerText ?? el.textContent ?? ''")
+            .expect("JS_ASSERT_TEXT must fall back to innerText ?? textContent ?? ''");
+        assert!(
+            value_pos < text_pos,
+            "JS_ASSERT_TEXT must check form control .value before innerText/textContent"
+        );
+        assert!(
+            js.contains("actual.includes(expected)"),
+            "JS_ASSERT_TEXT must keep actual.includes(expected)"
+        );
+
+        // Execute JS_ASSERT_TEXT in Node when available to verify form control vs non-form behavior.
+        let harness = format!(
+            r#"
+const assertTextFn = ({js});
+class HTMLInputElement {{
+  constructor(value, innerText, textContent) {{
+    this.value = value;
+    this.innerText = innerText;
+    this.textContent = textContent;
+  }}
+}}
+class HTMLTextAreaElement {{
+  constructor(value, innerText, textContent) {{
+    this.value = value;
+    this.innerText = innerText;
+    this.textContent = textContent;
+  }}
+}}
+class HTMLSelectElement {{
+  constructor(value, innerText, textContent) {{
+    this.value = value;
+    this.innerText = innerText;
+    this.textContent = textContent;
+  }}
+}}
+globalThis.HTMLInputElement = HTMLInputElement;
+globalThis.HTMLTextAreaElement = HTMLTextAreaElement;
+globalThis.HTMLSelectElement = HTMLSelectElement;
+
+const elements = {{
+  '#email': new HTMLInputElement('alice@example.com', '', ''),
+  '#notes': new HTMLTextAreaElement('updated-body', '', 'stale-default'),
+  '#plan': new HTMLSelectElement('pro_tier', 'Free\nPro Tier', 'Free Pro Tier'),
+  '#badge': {{ innerText: 'Visible label', textContent: 'Fallback label', value: 'ignored-prop' }},
+  '#svg-text': {{ innerText: undefined, textContent: 'SVG content' }},
+}};
+globalThis.document = {{
+  querySelector: (sel) => elements[sel] ?? null,
+}};
+
+const out = {{
+  inputMatch: assertTextFn('#email', 'alice@example.com'),
+  textareaMatch: assertTextFn('#notes', 'updated-body'),
+  textareaNoStale: assertTextFn('#notes', 'stale-default'),
+  selectMatch: assertTextFn('#plan', 'pro_tier'),
+  selectNoOptionText: assertTextFn('#plan', 'Free'),
+  divInnerText: assertTextFn('#badge', 'Visible label'),
+  svgTextContent: assertTextFn('#svg-text', 'SVG content'),
+  missing: assertTextFn('#nope', 'anything'),
+}};
+process.stdout.write(JSON.stringify(out));
+"#
+        );
+        if let Some(out) = run_node_js_json(&harness) {
+            assert_eq!(
+                out["inputMatch"],
+                json!({ "found": true, "matched": true, "actual": "alice@example.com" })
+            );
+            assert_eq!(
+                out["textareaMatch"],
+                json!({ "found": true, "matched": true, "actual": "updated-body" })
+            );
+            assert_eq!(
+                out["textareaNoStale"],
+                json!({ "found": true, "matched": false, "actual": "updated-body" })
+            );
+            assert_eq!(
+                out["selectMatch"],
+                json!({ "found": true, "matched": true, "actual": "pro_tier" })
+            );
+            assert_eq!(
+                out["selectNoOptionText"],
+                json!({ "found": true, "matched": false, "actual": "pro_tier" })
+            );
+            assert_eq!(
+                out["divInnerText"],
+                json!({ "found": true, "matched": true, "actual": "Visible label" })
+            );
+            assert_eq!(
+                out["svgTextContent"],
+                json!({ "found": true, "matched": true, "actual": "SVG content" })
+            );
+            assert_eq!(
+                out["missing"],
+                json!({ "found": false, "matched": false, "actual": "" })
+            );
+        }
+
+        // Verify CdpSession::assert_text sends JS_ASSERT_TEXT via Runtime.callFunctionOn.
+        let (port, call_fn_calls, _key_calls, _released, _srv) =
+            start_interactive_mock_cdp_server(InteractiveMockCdpBehavior {
+                assert_text_actual: Some("alice@example.com".into()),
+                assert_text_matches: true,
+                ..Default::default()
+            })
+            .await;
+
+        let ws_url = url::Url::parse(&format!("ws://127.0.0.1:{port}/devtools/page/1")).unwrap();
+        let session = CdpSession::connect(&ws_url, Duration::from_secs(2))
+            .await
+            .expect("connect mock cdp session");
+
+        session
+            .assert_text("#email", "alice@example.com", Duration::from_millis(200))
+            .await
+            .expect("assert_text should succeed");
+
+        let calls = call_fn_calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0]["functionDeclaration"].as_str(),
+            Some(cdp_client::JS_ASSERT_TEXT)
+        );
+        assert_eq!(calls[0]["arguments"][0]["value"], json!("#email"));
+        assert_eq!(calls[0]["arguments"][1]["value"], json!("alice@example.com"));
     }
 }

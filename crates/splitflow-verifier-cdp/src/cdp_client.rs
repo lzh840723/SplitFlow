@@ -99,7 +99,7 @@ const JS_FILL_ELEMENT: &str = r#"function(selector, text) {
   return { ok: true };
 }"#;
 
-const JS_FOCUS_ELEMENT: &str = r#"function(selector) {
+pub(crate) const JS_FOCUS_ELEMENT: &str = r#"function(selector) {
   const el = document.querySelector(selector);
   if (!el) return { ok: false, reason: 'not_found' };
   const style = window.getComputedStyle(el);
@@ -109,16 +109,25 @@ const JS_FOCUS_ELEMENT: &str = r#"function(selector) {
     && style.opacity !== '0'
     && (rect.width > 0 || rect.height > 0 || el.getClientRects().length > 0);
   if (!visible) return { ok: false, reason: 'not_visible' };
+  if (el.disabled) return { ok: false, reason: 'disabled' };
   if (typeof el.focus === 'function') {
     el.focus();
   }
+  const root = typeof el.getRootNode === 'function' ? el.getRootNode() : document;
+  const active = (root && 'activeElement' in root) ? root.activeElement : document.activeElement;
+  if (active !== el && document.activeElement !== el) return { ok: false, reason: 'not_focused' };
   return { ok: true };
 }"#;
 
-const JS_ASSERT_TEXT: &str = r#"function(selector, expected) {
+pub(crate) const JS_ASSERT_TEXT: &str = r#"function(selector, expected) {
   const el = document.querySelector(selector);
   if (!el) return { found: false, matched: false, actual: '' };
-  const raw = (el.innerText ?? el.textContent ?? el.value ?? '');
+  const isFormControl = (typeof HTMLInputElement !== 'undefined' && el instanceof HTMLInputElement)
+    || (typeof HTMLTextAreaElement !== 'undefined' && el instanceof HTMLTextAreaElement)
+    || (typeof HTMLSelectElement !== 'undefined' && el instanceof HTMLSelectElement);
+  const raw = isFormControl
+    ? (el.value ?? '')
+    : (el.innerText ?? el.textContent ?? '');
   const actual = String(raw);
   return { found: true, matched: actual.includes(expected), actual: actual };
 }"#;
