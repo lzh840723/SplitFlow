@@ -22,7 +22,7 @@ description: >-
    - 凡是建/删 `git worktree`、装锁文件依赖、查本地分支状态、拉尾部日志，一律调用通道一（`workspace_*`），禁止派发 AI 子任务。
 3. **结合测试、全量构建/单测与画面确认 0-Agy-Token 两段式隔离（Stage 4a → Stage 4b）**
    - **Stage 4a（0-Agy-Token CLI 全量单测与构建门禁）**：先调用 `run_integration_probe(runtime_kind="cli", routes_or_scenarios=[...])` 在 Mac 本机以 0 Agy Token 执行全仓单测与构建（复用 `.splitflow/probe.json` 命名场景如 `"test"` / `"verify"` 或自动探测 `package.json` 脚本），通过后再进入真机宿主探测。
-   - **Stage 4b（0-Agy-Token 真机宿主探针）**：调用 `run_integration_probe(runtime_kind="electron"|"web"|"backend_service", ...)`（探索性 UI 交互可选 `dispatch_local_gemini_gui`），由你在云端直接审阅回传的截图、日志与异常摘要。
+   - **Stage 4b（0-Agy-Token 真机宿主探针与多模态视觉裁决）**：调用 `run_integration_probe(runtime_kind="electron"|"web"|"backend_service", ..., steps=[...], capture_screenshots=true)`（Electron/Web UI 变更支持编排多步交互动作序列 `steps`：`navigate` / `wait_for` / `click` / `fill` / `press_key` / `assert_visible` / `assert_text` / `sleep_ms` / `screenshot`；探索性 UI 交互可选 `dispatch_local_gemini_gui`），并通过 `poll_job(job_id, wait_seconds=25, include_screenshots=true)` 在终态直接接收内联 MCP `ImageContent`（`image/png`）像素截图，由你在云端审阅真实画面、日志与异常摘要。
    - 仅当 Stage 4a 或 Stage 4b 抓出确凿的代码缺陷时，才由你先阅读日志尾部定位到**具体文件、符号与修复逻辑**，再以最小范围 `allowed_paths` 点射唤醒一次 `dispatch_coder_job` 做热修。
 4. **同回合连续服务端长轮询（严禁 `invoke_subagent` 定时唤醒断帧）**
    - `dispatch_coder_job`、`run_integration_probe`、`dispatch_local_gemini_gui` 均为异步接口，拿到 `job_id` 后必须在**当前同一用户回合（same turn）内连续循环调用 `poll_job(job_id, wait_seconds=25, tail_lines=10)`**（最多 20–24 次 ≈ 8–10 分钟，期间状态变终态立即返回），直至进入终态。
@@ -79,13 +79,13 @@ description: >-
 1. **代码与评论静态核查**：调用 `gh_pr_read(include_diff=true, include_reviews=true)` 一次拉齐 PR 元数据、可合并状态、评审评论与截断保护 Diff，逐条核对 Issue AC 以及自动化/人工行内评论（如 Codex Review 指出的隐患）。
 2. **Stage 4a — 0-Agy-Token CLI 全量单测与构建门禁**：
    - 调用 `run_integration_probe(repo, issue_number, runtime_kind="cli", routes_or_scenarios=["test"], capture_screenshots=false)`（或对应仓库 `.splitflow/probe.json` 命名场景 / `package.json` 自动探测的 `verify:release`/`verify`/`test`），在同回合循环 `poll_job(job_id, wait_seconds=25, tail_lines=10)` 直至全仓测试与构建产出通过（gitignored 构建产物如 `out/`、`dist/`、`*.tsbuildinfo` 保留供 Stage 4b 复用）。
-3. **Stage 4b — 0-Agy-Token 真机宿主运行与画面确认**：
-   - **默认走轨道 A**：调用 `run_integration_probe(repo, issue_number, runtime_kind="electron"|"web"|"backend_service", routes_or_scenarios, capture_screenshots=true)`，按真实项目形态（Electron 必须走真实宿主 + CDP，Web 走无头浏览器，后端走真实服务进程）验证运行时行为。
+3. **Stage 4b — 0-Agy-Token 真机宿主交互探针与画面确认**：
+   - **默认走轨道 A**：调用 `run_integration_probe(repo, issue_number, runtime_kind="electron"|"web"|"backend_service", routes_or_scenarios, steps=[...], capture_screenshots=true)`，按真实项目形态（Electron 必须走真实宿主 + CDP，Web 走无头浏览器，后端走真实服务进程）验证运行时行为；凡涉及 Electron/Web UI 交互变更，必须编排结构化 CDP `steps`（如 `wait_for` → `fill` → `click` → `press_key` → `assert_text` → `screenshot`）执行真实页面交互。
    - **探索性交互走轨道 B（仅当用户指定或需复杂动态视觉探索，且本机桌面未锁屏时）**：调用 `dispatch_local_gemini_gui` 交由本机 `Gemini for macOS` 按剧本交互并回收报告。
-4. **云端视觉与日志裁决**：在同回合通过 `poll_job(job_id, wait_seconds=25, tail_lines=10)` 获取探针终态快照，严格核查：
+4. **云端多模态视觉与日志裁决（进入 `dclose` 前必检）**：在同回合通过 `poll_job(job_id, wait_seconds=25, tail_lines=10)` 轮询，并对 UI 探针使用 `poll_job(job_id, wait_seconds=25, include_screenshots=true)` 在终态直取内联 MCP `ImageContent`（`image/png`）真机像素截图，严格核查：
    - `uncaught_exceptions` 必须为空；
    - `console_errors` 必须为空；
-   - 截图画面布局、状态挂载与服务端日志完全正常。
+   - 直传的 `ImageContent` 截图画面布局、交互状态挂载与服务端日志完全正常（若步骤失败则核查 `metadata.failed_step_index` 与 `step-XX-failed.png` 故障现场截图）。
 5. **缺陷热修闭环（如有 Stage 4a 或 Stage 4b 失败）**：
    - **由你在云端阅读日志尾部完成根因定位**，直接精确到出错文件、符号与修复逻辑；
    - 调用 `dispatch_coder_job` 下发**窄范围热修指令**（仅开放出错文件对应的 `allowed_paths` + 回归测试路径，同样禁止在 `agy` 内跑全量套件）；

@@ -4,7 +4,7 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
@@ -21,13 +21,168 @@ use uuid::Uuid;
 const MAX_CDP_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
 const PNG_MAGIC_HEADER: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 const SAME_DOC_FALLBACK_WAIT: Duration = Duration::from_millis(500);
+const ACTION_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const PRESS_KEY_SETTLE: Duration = Duration::from_millis(50);
 
-/// Accumulated CDP telemetry collected asynchronously by [`CdpSession`] (`DD-3`).
+pub(crate) const JS_CHECK_VISIBLE: &str = r#"function(selector) {
+  const el = document.querySelector(selector);
+  if (!el) return { found: false, visible: false };
+  const style = window.getComputedStyle(el);
+  const rect = el.getBoundingClientRect();
+  let visible = style.display !== 'none'
+    && style.visibility !== 'hidden'
+    && parseFloat(style.opacity) > 0
+    && (rect.width > 0 || rect.height > 0 || el.getClientRects().length > 0);
+  if (visible) {
+    for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
+      const curStyle = window.getComputedStyle(cur);
+      if (!(curStyle.display !== 'none' && parseFloat(curStyle.opacity) > 0)) {
+        visible = false;
+        break;
+      }
+    }
+  }
+  return { found: true, visible: visible };
+}"#;
+
+pub(crate) const JS_CLICK_ELEMENT: &str = r#"function(selector) {
+  const el = document.querySelector(selector);
+  if (!el) return { ok: false, reason: 'not_found' };
+  const style = window.getComputedStyle(el);
+  const rect = el.getBoundingClientRect();
+  let visible = style.display !== 'none'
+    && style.visibility !== 'hidden'
+    && parseFloat(style.opacity) > 0
+    && (rect.width > 0 || rect.height > 0 || el.getClientRects().length > 0);
+  if (visible) {
+    for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
+      const curStyle = window.getComputedStyle(cur);
+      if (!(curStyle.display !== 'none' && parseFloat(curStyle.opacity) > 0)) {
+        visible = false;
+        break;
+      }
+    }
+  }
+  if (!visible) return { ok: false, reason: 'not_visible' };
+  const isDisabled = Boolean(el.disabled) || (typeof el.matches === 'function' && el.matches(':disabled'));
+  if (isDisabled) return { ok: false, reason: 'disabled' };
+  if (typeof el.scrollIntoView === 'function') {
+    el.scrollIntoView({ block: 'center', inline: 'center' });
+  }
+  if (typeof el.focus === 'function') {
+    el.focus();
+  }
+  if (typeof el.click === 'function') {
+    el.click();
+  } else {
+    el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, composed: true }));
+  }
+  return { ok: true };
+}"#;
+
+pub(crate) const JS_FILL_ELEMENT: &str = r#"function(selector, text) {
+  const el = document.querySelector(selector);
+  if (!el) return { ok: false, reason: 'not_found' };
+  const style = window.getComputedStyle(el);
+  const rect = el.getBoundingClientRect();
+  let visible = style.display !== 'none'
+    && style.visibility !== 'hidden'
+    && parseFloat(style.opacity) > 0
+    && (rect.width > 0 || rect.height > 0 || el.getClientRects().length > 0);
+  if (visible) {
+    for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
+      const curStyle = window.getComputedStyle(cur);
+      if (!(curStyle.display !== 'none' && parseFloat(curStyle.opacity) > 0)) {
+        visible = false;
+        break;
+      }
+    }
+  }
+  if (!visible) return { ok: false, reason: 'not_visible' };
+  const isDisabled = Boolean(el.disabled) || (typeof el.matches === 'function' && el.matches(':disabled'));
+  if (isDisabled) return { ok: false, reason: 'disabled' };
+  if (el.readOnly) return { ok: false, reason: 'readonly' };
+  const isContentEditable = el.isContentEditable === true;
+  let proto = null;
+  if (!isContentEditable) {
+    if (typeof HTMLInputElement !== 'undefined' && el instanceof HTMLInputElement) {
+      proto = HTMLInputElement.prototype;
+    } else if (typeof HTMLTextAreaElement !== 'undefined' && el instanceof HTMLTextAreaElement) {
+      proto = HTMLTextAreaElement.prototype;
+    } else if (typeof HTMLSelectElement !== 'undefined' && el instanceof HTMLSelectElement) {
+      proto = HTMLSelectElement.prototype;
+    } else {
+      return { ok: false, reason: 'not_editable' };
+    }
+  }
+  if (typeof el.focus === 'function') {
+    el.focus();
+  }
+  if (isContentEditable) {
+    el.textContent = text;
+  } else {
+    const desc = proto ? Object.getOwnPropertyDescriptor(proto, 'value') : null;
+    if (desc && typeof desc.set === 'function') {
+      desc.set.call(el, text);
+    } else {
+      el.value = text;
+    }
+  }
+  el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+  el.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+  return { ok: true };
+}"#;
+
+pub(crate) const JS_FOCUS_ELEMENT: &str = r#"function(selector) {
+  const el = document.querySelector(selector);
+  if (!el) return { ok: false, reason: 'not_found' };
+  const style = window.getComputedStyle(el);
+  const rect = el.getBoundingClientRect();
+  let visible = style.display !== 'none'
+    && style.visibility !== 'hidden'
+    && parseFloat(style.opacity) > 0
+    && (rect.width > 0 || rect.height > 0 || el.getClientRects().length > 0);
+  if (visible) {
+    for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
+      const curStyle = window.getComputedStyle(cur);
+      if (!(curStyle.display !== 'none' && parseFloat(curStyle.opacity) > 0)) {
+        visible = false;
+        break;
+      }
+    }
+  }
+  if (!visible) return { ok: false, reason: 'not_visible' };
+  const isDisabled = Boolean(el.disabled) || (typeof el.matches === 'function' && el.matches(':disabled'));
+  if (isDisabled) return { ok: false, reason: 'disabled' };
+  if (typeof el.focus === 'function') {
+    el.focus();
+  }
+  const root = typeof el.getRootNode === 'function' ? el.getRootNode() : document;
+  const active = (root && 'activeElement' in root) ? root.activeElement : document.activeElement;
+  if (active !== el && document.activeElement !== el) return { ok: false, reason: 'not_focused' };
+  return { ok: true };
+}"#;
+
+pub(crate) const JS_ASSERT_TEXT: &str = r#"function(selector, expected) {
+  const el = document.querySelector(selector);
+  if (!el) return { found: false, matched: false, actual: '' };
+  const isFormControl = (typeof HTMLInputElement !== 'undefined' && el instanceof HTMLInputElement)
+    || (typeof HTMLTextAreaElement !== 'undefined' && el instanceof HTMLTextAreaElement)
+    || (typeof HTMLSelectElement !== 'undefined' && el instanceof HTMLSelectElement);
+  const raw = isFormControl
+    ? (el.value ?? '')
+    : (el.innerText ?? el.textContent ?? '');
+  const actual = String(raw);
+  return { found: true, matched: actual.includes(expected), actual: actual };
+}"#;
+
+/// Accumulated CDP telemetry collected asynchronously by [`CdpSession`] (`DD-3`, `DD-39-2`).
 #[derive(Debug, Default, Clone)]
 pub struct CdpTelemetry {
     pub uncaught_exceptions: Vec<String>,
     pub console_errors: Vec<String>,
     pub document_http_errors: Vec<String>,
+    pub navigated_urls: Vec<String>,
 }
 
 /// Lightweight `tokio-tungstenite` Chrome DevTools Protocol (CDP) multiplexer (`DD-3`).
@@ -269,6 +424,307 @@ impl CdpSession {
             .unwrap_or(Value::Null))
     }
 
+    /// Execute a compile-time static JS helper function via `Runtime.callFunctionOn` with
+    /// JSON-serialized arguments (`DD-39-2`), guaranteeing zero dynamic JS string interpolation.
+    pub async fn call_global_function(
+        &self,
+        function_declaration: &'static str,
+        args: Vec<Value>,
+        timeout: Duration,
+    ) -> SplitFlowResult<Value> {
+        let eval_resp = self
+            .send_command(
+                "Runtime.evaluate",
+                json!({
+                    "expression": "globalThis",
+                    "returnByValue": false
+                }),
+                timeout,
+            )
+            .await?;
+
+        if let Some(exc) = eval_resp.get("exceptionDetails") {
+            let text = format_exception_details(exc);
+            self.push_uncaught_exception(text.clone());
+            return Err(SplitFlowError::Verifier(format!(
+                "Runtime.evaluate('globalThis') threw exception: {text}"
+            )));
+        }
+
+        let object_id = eval_resp
+            .get("result")
+            .and_then(|r| r.get("objectId"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                SplitFlowError::Verifier(
+                    "Runtime.evaluate('globalThis') did not return a valid objectId".into(),
+                )
+            })?
+            .to_string();
+
+        let arguments: Vec<Value> = args.into_iter().map(|v| json!({ "value": v })).collect();
+        let call_res = self
+            .send_command(
+                "Runtime.callFunctionOn",
+                json!({
+                    "functionDeclaration": function_declaration,
+                    "objectId": object_id,
+                    "arguments": arguments,
+                    "returnByValue": true,
+                    "awaitPromise": true
+                }),
+                timeout,
+            )
+            .await;
+
+        let release_timeout = Duration::from_secs(2).min(timeout);
+        let _ = self
+            .send_command(
+                "Runtime.releaseObject",
+                json!({ "objectId": object_id }),
+                release_timeout,
+            )
+            .await;
+
+        let call_resp = call_res?;
+        if let Some(exc) = call_resp.get("exceptionDetails") {
+            let text = format_exception_details(exc);
+            self.push_uncaught_exception(text.clone());
+            return Err(SplitFlowError::Verifier(format!(
+                "Runtime.callFunctionOn threw exception: {text}"
+            )));
+        }
+
+        Ok(call_resp
+            .get("result")
+            .and_then(|r| r.get("value"))
+            .cloned()
+            .unwrap_or(Value::Null))
+    }
+
+    /// Poll every 50ms until `selector` matches a visible DOM element (`DD-39-2`).
+    pub async fn wait_for_visible(
+        &self,
+        selector: &str,
+        timeout: Duration,
+    ) -> SplitFlowResult<()> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let call_timeout = remaining.max(ACTION_POLL_INTERVAL).min(timeout);
+            let res = self
+                .call_global_function(JS_CHECK_VISIBLE, vec![json!(selector)], call_timeout)
+                .await?;
+            if res.get("visible").and_then(Value::as_bool) == Some(true) {
+                return Ok(());
+            }
+            let found = res.get("found").and_then(Value::as_bool).unwrap_or(false);
+            let last_state = if found {
+                "found_but_hidden"
+            } else {
+                "not_found"
+            };
+            if Instant::now() >= deadline {
+                return Err(SplitFlowError::Verifier(format!(
+                    "selector '{selector}' not visible within {}ms (last_state={last_state})",
+                    timeout.as_millis()
+                )));
+            }
+            let sleep_dur = ACTION_POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now()));
+            if !sleep_dur.is_zero() {
+                tokio::time::sleep(sleep_dur).await;
+            }
+        }
+    }
+
+    /// Poll every 50ms until `selector` is visible and enabled, scroll into view, focus, click,
+    /// and wait `post_load_settle` (`DD-39-2`).
+    pub async fn click_element(
+        &self,
+        selector: &str,
+        timeout: Duration,
+        post_load_settle: Duration,
+    ) -> SplitFlowResult<()> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let call_timeout = remaining.max(ACTION_POLL_INTERVAL).min(timeout);
+            let res = self
+                .call_global_function(JS_CLICK_ELEMENT, vec![json!(selector)], call_timeout)
+                .await?;
+            if res.get("ok").and_then(Value::as_bool) == Some(true) {
+                if !post_load_settle.is_zero() {
+                    tokio::time::sleep(post_load_settle).await;
+                }
+                return Ok(());
+            }
+            let last_reason = res
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            if Instant::now() >= deadline {
+                return Err(SplitFlowError::Verifier(format!(
+                    "click failed on '{selector}' within {}ms (last_reason={last_reason})",
+                    timeout.as_millis()
+                )));
+            }
+            let sleep_dur = ACTION_POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now()));
+            if !sleep_dur.is_zero() {
+                tokio::time::sleep(sleep_dur).await;
+            }
+        }
+    }
+
+    /// Poll every 50ms until `selector` is visible, enabled, and writable, then set its value via
+    /// React-compatible native prototype setter and dispatch `input` + `change` events (`DD-39-2`).
+    pub async fn fill_element(
+        &self,
+        selector: &str,
+        value: &str,
+        timeout: Duration,
+    ) -> SplitFlowResult<()> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let call_timeout = remaining.max(ACTION_POLL_INTERVAL).min(timeout);
+            let res = self
+                .call_global_function(
+                    JS_FILL_ELEMENT,
+                    vec![json!(selector), json!(value)],
+                    call_timeout,
+                )
+                .await?;
+            if res.get("ok").and_then(Value::as_bool) == Some(true) {
+                return Ok(());
+            }
+            let last_reason = res
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            if Instant::now() >= deadline {
+                return Err(SplitFlowError::Verifier(format!(
+                    "fill failed on '{selector}' within {}ms (last_reason={last_reason})",
+                    timeout.as_millis()
+                )));
+            }
+            let sleep_dur = ACTION_POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now()));
+            if !sleep_dur.is_zero() {
+                tokio::time::sleep(sleep_dur).await;
+            }
+        }
+    }
+
+    /// Optionally focus `selector` when visible, then dispatch trusted CDP `Input.dispatchKeyEvent`
+    /// (`keyDown` + `keyUp`) and sleep 50ms (`DD-39-2`).
+    pub async fn press_key(
+        &self,
+        selector: Option<&str>,
+        key: &str,
+        timeout: Duration,
+    ) -> SplitFlowResult<()> {
+        let deadline = Instant::now() + timeout;
+        if let Some(sel) = selector {
+            loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let call_timeout = remaining.max(ACTION_POLL_INTERVAL).min(timeout);
+                let res = self
+                    .call_global_function(JS_FOCUS_ELEMENT, vec![json!(sel)], call_timeout)
+                    .await?;
+                if res.get("ok").and_then(Value::as_bool) == Some(true) {
+                    break;
+                }
+                let last_reason = res
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                if Instant::now() >= deadline {
+                    return Err(SplitFlowError::Verifier(format!(
+                        "press_key focus failed on '{sel}' within {}ms (last_reason={last_reason})",
+                        timeout.as_millis()
+                    )));
+                }
+                let sleep_dur =
+                    ACTION_POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now()));
+                if !sleep_dur.is_zero() {
+                    tokio::time::sleep(sleep_dur).await;
+                }
+            }
+        }
+
+        let (dom_key, virtual_key_code) = map_virtual_key(key);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let cmd_timeout = remaining.max(ACTION_POLL_INTERVAL).min(timeout);
+
+        let mut key_down = json!({
+            "type": "keyDown",
+            "key": dom_key,
+        });
+        let mut key_up = json!({
+            "type": "keyUp",
+            "key": dom_key,
+        });
+        if let Some(vk) = virtual_key_code {
+            key_down["windowsVirtualKeyCode"] = json!(vk);
+            key_down["nativeVirtualKeyCode"] = json!(vk);
+            key_up["windowsVirtualKeyCode"] = json!(vk);
+            key_up["nativeVirtualKeyCode"] = json!(vk);
+        }
+        if dom_key == "Enter" {
+            key_down["text"] = json!("\r");
+        } else if dom_key.chars().count() == 1 {
+            key_down["text"] = json!(dom_key);
+        }
+
+        self.send_command("Input.dispatchKeyEvent", key_down, cmd_timeout)
+            .await?;
+        self.send_command("Input.dispatchKeyEvent", key_up, cmd_timeout)
+            .await?;
+        tokio::time::sleep(PRESS_KEY_SETTLE).await;
+        Ok(())
+    }
+
+    /// Poll every 50ms until `selector` exists and contains `expected` substring (`DD-39-2`).
+    pub async fn assert_text(
+        &self,
+        selector: &str,
+        expected: &str,
+        timeout: Duration,
+    ) -> SplitFlowResult<()> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let call_timeout = remaining.max(ACTION_POLL_INTERVAL).min(timeout);
+            let res = self
+                .call_global_function(
+                    JS_ASSERT_TEXT,
+                    vec![json!(selector), json!(expected)],
+                    call_timeout,
+                )
+                .await?;
+            if res.get("matched").and_then(Value::as_bool) == Some(true) {
+                return Ok(());
+            }
+            let last_found = res.get("found").and_then(Value::as_bool).unwrap_or(false);
+            let last_actual = res
+                .get("actual")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+
+            if Instant::now() >= deadline {
+                let truncated: String = last_actual.chars().take(200).collect();
+                return Err(SplitFlowError::Verifier(format!(
+                    "assert_text on '{selector}' timed out after {}ms: expected '{expected}', observed '{truncated}' (found={last_found})",
+                    timeout.as_millis()
+                )));
+            }
+            let sleep_dur = ACTION_POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now()));
+            if !sleep_dur.is_zero() {
+                tokio::time::sleep(sleep_dur).await;
+            }
+        }
+    }
+
     /// Navigate to a pre-validated URL, handling both cross-document (`loaderId` present ->
     /// `Page.loadEventFired`) and same-document (`loaderId` omitted/empty ->
     /// `Page.navigatedWithinDocument`) transitions, then optionally capture a PNG screenshot (`DD-3`).
@@ -340,6 +796,20 @@ impl CdpSession {
         step_index: usize,
         timeout: Duration,
     ) -> SplitFlowResult<String> {
+        self.capture_screenshot_with_suffix(screenshot_dir, step_index, None, timeout)
+            .await
+    }
+
+    /// Capture a PNG screenshot with an optional validated label suffix (`step-XX.png` or
+    /// `step-XX-<suffix>.png`), validating PNG magic bytes and persisting atomically (`0o600`)
+    /// (`DD-39-2`).
+    pub async fn capture_screenshot_with_suffix(
+        &self,
+        screenshot_dir: &Path,
+        step_index: usize,
+        suffix: Option<&str>,
+        timeout: Duration,
+    ) -> SplitFlowResult<String> {
         let resp = self
             .send_command("Page.captureScreenshot", json!({ "format": "png" }), timeout)
             .await?;
@@ -364,8 +834,12 @@ impl CdpSession {
             ));
         }
 
-        let target_path = screenshot_dir.join(format!("step-{step_index:02}.png"));
-        let tmp_path = screenshot_dir.join(format!(".step-{step_index:02}.tmp.{}", Uuid::new_v4().simple()));
+        let filename = match suffix.filter(|s| !s.is_empty()) {
+            Some(sfx) => format!("step-{step_index:02}-{sfx}.png"),
+            None => format!("step-{step_index:02}.png"),
+        };
+        let target_path = screenshot_dir.join(&filename);
+        let tmp_path = screenshot_dir.join(format!(".{filename}.tmp.{}", Uuid::new_v4().simple()));
 
         let write_result = (|| -> SplitFlowResult<()> {
             let mut opts = OpenOptions::new();
@@ -519,6 +993,25 @@ fn handle_cdp_event(
         "Page.loadEventFired" => {
             let _ = load_tx.send(());
         }
+        "Page.frameNavigated" => {
+            if let Some(frame) = params.get("frame") {
+                let has_parent = frame
+                    .get("parentId")
+                    .map(|v| !v.is_null() && v.as_str().map(|s| !s.is_empty()).unwrap_or(true))
+                    .unwrap_or(false);
+                if !has_parent {
+                    if let Some(url) = frame
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        if let Ok(mut guard) = telemetry.lock() {
+                            guard.navigated_urls.push(url.to_string());
+                        }
+                    }
+                }
+            }
+        }
         "Page.navigatedWithinDocument" => {
             let url = params
                 .get("url")
@@ -595,5 +1088,20 @@ fn format_console_args(args: Option<&Value>) -> String {
         "console.error".to_string()
     } else {
         parts.join(" ")
+    }
+}
+
+fn map_virtual_key(key: &str) -> (&str, Option<u16>) {
+    match key {
+        "Enter" => ("Enter", Some(13)),
+        "Escape" => ("Escape", Some(27)),
+        "Tab" => ("Tab", Some(9)),
+        "Backspace" => ("Backspace", Some(8)),
+        "Space" | " " => (" ", Some(32)),
+        "ArrowUp" => ("ArrowUp", Some(38)),
+        "ArrowDown" => ("ArrowDown", Some(40)),
+        "ArrowLeft" => ("ArrowLeft", Some(37)),
+        "ArrowRight" => ("ArrowRight", Some(39)),
+        other => (other, None),
     }
 }

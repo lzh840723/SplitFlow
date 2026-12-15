@@ -113,6 +113,37 @@ impl CoderTaskSpec {
     }
 }
 
+/// Supported interactive CDP action step types for Track A `IntegrationProbeSpec` (`DD-39-1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ProbeActionKind {
+    Navigate,
+    WaitFor,
+    Click,
+    Fill,
+    PressKey,
+    AssertVisible,
+    AssertText,
+    SleepMs,
+    Screenshot,
+}
+
+/// Flat JSON-schema-friendly interactive CDP action step (`DD-39-1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProbeActionStep {
+    pub action: ProbeActionKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selector: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
 /// Specification for Track A: 0-Agy-token deterministic CDP / process integration probe.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct IntegrationProbeSpec {
@@ -122,6 +153,8 @@ pub struct IntegrationProbeSpec {
     pub target_url_or_entry: Option<String>,
     #[serde(default)]
     pub routes_or_scenarios: Vec<String>,
+    #[serde(default)]
+    pub steps: Vec<ProbeActionStep>,
     pub capture_screenshots: bool,
     pub fail_on_console_error: bool,
     pub timeout_seconds: u64,

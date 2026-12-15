@@ -316,6 +316,7 @@ mod tests {
                 start_command: None,
                 target_url_or_entry: Some("http://127.0.0.1:3000".into()),
                 routes_or_scenarios: vec![],
+                steps: vec![],
                 capture_screenshots: false,
                 fail_on_console_error: true,
                 timeout_seconds: 10,

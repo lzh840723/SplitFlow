@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use base64::Engine;
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, ORIGIN};
 use reqwest::{Client, Response};
 use serde_json::{json, Value};
@@ -252,6 +253,7 @@ impl CoderEngineAdapter for MockCoderEngine {
 struct MockJobSupervisor {
     statuses: Mutex<BTreeMap<String, JobStatus>>,
     status_sequences: Mutex<BTreeMap<String, VecDeque<JobStatus>>>,
+    custom_snapshots: Mutex<BTreeMap<String, JobSnapshot>>,
     poll_calls: Mutex<Vec<(String, usize)>>,
     stop_calls: Mutex<Vec<(String, String)>>,
 }
@@ -261,6 +263,7 @@ impl MockJobSupervisor {
         Self {
             statuses: Mutex::new(BTreeMap::new()),
             status_sequences: Mutex::new(BTreeMap::new()),
+            custom_snapshots: Mutex::new(BTreeMap::new()),
             poll_calls: Mutex::new(Vec::new()),
             stop_calls: Mutex::new(Vec::new()),
         }
@@ -271,6 +274,13 @@ impl MockJobSupervisor {
             .lock()
             .unwrap()
             .insert(job_id.to_owned(), status);
+    }
+
+    fn set_snapshot(&self, snapshot: JobSnapshot) {
+        self.custom_snapshots
+            .lock()
+            .unwrap()
+            .insert(snapshot.job_id.clone(), snapshot);
     }
 
     fn set_status_sequence(&self, job_id: &str, seq: Vec<JobStatus>) {
@@ -314,6 +324,9 @@ impl JobSupervisor for MockJobSupervisor {
             } {
                 return Ok(Self::snapshot(job_id, next));
             }
+        }
+        if let Some(custom) = self.custom_snapshots.lock().unwrap().get(job_id).cloned() {
+            return Ok(custom);
         }
         let status = self
             .statuses
@@ -2057,4 +2070,438 @@ fn tc_38_06_skill_md_and_probe_json_contract_assertions() {
         joined.contains("cargo test --workspace"),
         "cli.scenarios.test must invoke 'cargo test --workspace', got '{joined}'"
     );
+}
+
+const VALID_PNG_BYTES: &[u8] = &[
+    0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D',
+    b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+    0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, b'I', b'D', b'A', b'T', 0x78, 0x9C, 0x63, 0x00,
+    0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, b'I',
+    b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+];
+
+// ---------------------------------------------------------------------------
+// TC-39-03 (MCP Boundary): Invalid steps rejected with JSON-RPC -32602
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn tc_39_03_mcp_boundary_rejects_invalid_probe_steps_with_invalid_params() {
+    let env = full_env_map();
+    let cfg = DaemonConfig::from_lookup(|k| env.get(k).cloned()).unwrap();
+    let server = TestServer::spawn(cfg, Arc::new(MockAuthGuard::default_users())).await;
+    let (session_id, _) = server.mcp_initialize("tok-lzh").await;
+
+    let bad_step_calls = vec![
+        json!({
+            "repo": "SplitFlow",
+            "issue_number": 39,
+            "runtime_kind": "cli",
+            "steps": [{ "action": "screenshot" }]
+        }),
+        json!({
+            "repo": "SplitFlow",
+            "issue_number": 39,
+            "runtime_kind": "web",
+            "steps": [{ "action": "click", "selector": "" }]
+        }),
+        json!({
+            "repo": "SplitFlow",
+            "issue_number": 39,
+            "runtime_kind": "web",
+            "steps": [{ "action": "navigate", "route": "https://evil.example.com" }]
+        }),
+        json!({
+            "repo": "SplitFlow",
+            "issue_number": 39,
+            "runtime_kind": "web",
+            "steps": [{ "action": "screenshot", "label": "../x" }]
+        }),
+        json!({
+            "repo": "SplitFlow",
+            "issue_number": 39,
+            "runtime_kind": "web",
+            "steps": [{ "action": "sleep_ms", "timeout_ms": 99999 }]
+        }),
+    ];
+
+    for (idx, arguments) in bad_step_calls.into_iter().enumerate() {
+        let (_, resp) = server
+            .mcp_rpc(
+                "tok-lzh",
+                &session_id,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 39030 + idx,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "run_integration_probe",
+                        "arguments": arguments
+                    }
+                }),
+            )
+            .await;
+        assert_eq!(
+            resp["error"]["code"],
+            json!(-32602),
+            "invalid steps case #{idx} must return -32602 before worktree lookup, got {resp}"
+        );
+    }
+    assert!(server.probe_verifier.probe_calls.lock().unwrap().is_empty());
+
+    server.shutdown().await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// TC-39-04: poll_job(include_screenshots=true) ImageContent Delivery & Guards
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn tc_39_04_poll_job_attaches_png_image_content_only_on_terminal_snapshots() {
+    let state_tmp = tempfile::tempdir().unwrap();
+    let job_id = "probe-tc3904";
+    let shots_dir = state_tmp
+        .path()
+        .join("cdp")
+        .join(job_id)
+        .join("screenshots");
+    std::fs::create_dir_all(&shots_dir).unwrap();
+    let shot0 = shots_dir.join("step-00.png");
+    let shot1 = shots_dir.join("step-01.png");
+    std::fs::write(&shot0, VALID_PNG_BYTES).unwrap();
+    std::fs::write(&shot1, VALID_PNG_BYTES).unwrap();
+
+    let mut env = full_env_map();
+    env.insert(
+        "SPLITFLOW_STATE_DIR".into(),
+        state_tmp.path().to_string_lossy().to_string(),
+    );
+    let cfg = DaemonConfig::from_lookup(|k| env.get(k).cloned()).unwrap();
+    let server = TestServer::spawn(cfg, Arc::new(MockAuthGuard::default_users())).await;
+    let (session_id, _) = server.mcp_initialize("tok-lzh").await;
+
+    let make_probe_snapshot = |status: JobStatus| JobSnapshot {
+        job_id: job_id.to_string(),
+        channel: "verifier_cdp".into(),
+        engine: "cdp_probe".into(),
+        status,
+        started_at: "2026-12-15T00:00:00Z".into(),
+        finished_at: if status == JobStatus::Running {
+            None
+        } else {
+            Some("2026-12-15T00:00:02Z".into())
+        },
+        exit_code: None,
+        modified_files: vec![],
+        screenshot_paths: vec![
+            shot0.to_string_lossy().to_string(),
+            shot1.to_string_lossy().to_string(),
+        ],
+        uncaught_exceptions: vec![],
+        console_errors: vec![],
+        log_tail: vec![],
+        metadata: BTreeMap::new(),
+    };
+
+    // (a) RUNNING job with include_screenshots: true -> 1 text block only (0 image blocks)
+    server
+        .supervisor
+        .set_snapshot(make_probe_snapshot(JobStatus::Running));
+    let (status_a, resp_a) = server
+        .mcp_rpc(
+            "tok-lzh",
+            &session_id,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 39040,
+                "method": "tools/call",
+                "params": {
+                    "name": "poll_job",
+                    "arguments": {
+                        "job_id": job_id,
+                        "include_screenshots": true
+                    }
+                }
+            }),
+        )
+        .await;
+    assert_eq!(status_a, 200);
+    assert_ne!(resp_a["result"]["isError"], json!(true));
+    let content_a = resp_a["result"]["content"].as_array().unwrap();
+    assert_eq!(content_a.len(), 1, "RUNNING job must not attach images");
+    assert_eq!(content_a[0]["type"], json!("text"));
+
+    // (b) SUCCEEDED job with include_screenshots: true, max_screenshots: 1 -> 1 text + 1 image
+    server
+        .supervisor
+        .set_snapshot(make_probe_snapshot(JobStatus::Succeeded));
+    let (status_b, resp_b) = server
+        .mcp_rpc(
+            "tok-lzh",
+            &session_id,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 39041,
+                "method": "tools/call",
+                "params": {
+                    "name": "poll_job",
+                    "arguments": {
+                        "job_id": job_id,
+                        "include_screenshots": true,
+                        "max_screenshots": 1
+                    }
+                }
+            }),
+        )
+        .await;
+    assert_eq!(status_b, 200);
+    assert_ne!(resp_b["result"]["isError"], json!(true));
+    let content_b = resp_b["result"]["content"].as_array().unwrap();
+    assert_eq!(content_b.len(), 2, "expected 1 text + 1 image block");
+    assert_eq!(content_b[0]["type"], json!("text"));
+    let snap_b: Value = serde_json::from_str(content_b[0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(snap_b["metadata"]["attached_screenshot_count"], json!(1));
+    assert_eq!(snap_b["metadata"]["omitted_screenshot_count"], json!(1));
+
+    assert_eq!(content_b[1]["type"], json!("image"));
+    assert_eq!(content_b[1]["mimeType"], json!("image/png"));
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(content_b[1]["data"].as_str().unwrap())
+        .expect("decode base64 PNG");
+    assert_eq!(decoded, VALID_PNG_BYTES);
+
+    // (c) max_screenshots: 0 and 11 -> JSON-RPC -32602
+    for (idx, bad_max) in [0usize, 11usize].into_iter().enumerate() {
+        let (_, resp_c) = server
+            .mcp_rpc(
+                "tok-lzh",
+                &session_id,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 39042 + idx,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "poll_job",
+                        "arguments": {
+                            "job_id": job_id,
+                            "include_screenshots": true,
+                            "max_screenshots": bad_max
+                        }
+                    }
+                }),
+            )
+            .await;
+        assert_eq!(
+            resp_c["error"]["code"],
+            json!(-32602),
+            "max_screenshots={bad_max} must return -32602, got {resp_c}"
+        );
+    }
+
+    server.shutdown().await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// TC-39-05: poll_job Blocks Symlink Escapes, Cross-Job Paths & Non-PNG Files
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn tc_39_05_poll_job_blocks_symlink_cross_job_and_non_png_screenshots() {
+    let state_tmp = tempfile::tempdir().unwrap();
+    let job_id = "probe-tc3905";
+    let shots_dir = state_tmp
+        .path()
+        .join("cdp")
+        .join(job_id)
+        .join("screenshots");
+    let other_shots_dir = state_tmp
+        .path()
+        .join("cdp")
+        .join("other-job")
+        .join("screenshots");
+    std::fs::create_dir_all(&shots_dir).unwrap();
+    std::fs::create_dir_all(&other_shots_dir).unwrap();
+
+    // (1) Cross-job real PNG file
+    let other_shot = other_shots_dir.join("step-00.png");
+    std::fs::write(&other_shot, VALID_PNG_BYTES).unwrap();
+
+    // (2) Symlink inside screenshots/ pointing outside
+    let symlink_shot = shots_dir.join("symlink-escape.png");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&other_shot, &symlink_shot).unwrap();
+
+    // (3) Corrupt non-PNG file inside screenshots/
+    let corrupt_shot = shots_dir.join("corrupt.png");
+    std::fs::write(&corrupt_shot, b"NOT_A_PNG_PAYLOAD_123456").unwrap();
+
+    let mut env = full_env_map();
+    env.insert(
+        "SPLITFLOW_STATE_DIR".into(),
+        state_tmp.path().to_string_lossy().to_string(),
+    );
+    let cfg = DaemonConfig::from_lookup(|k| env.get(k).cloned()).unwrap();
+    let server = TestServer::spawn(cfg, Arc::new(MockAuthGuard::default_users())).await;
+    let (session_id, _) = server.mcp_initialize("tok-lzh").await;
+
+    server.supervisor.set_snapshot(JobSnapshot {
+        job_id: job_id.to_string(),
+        channel: "verifier_cdp".into(),
+        engine: "cdp_probe".into(),
+        status: JobStatus::Succeeded,
+        started_at: "2026-12-15T00:00:00Z".into(),
+        finished_at: Some("2026-12-15T00:00:02Z".into()),
+        exit_code: None,
+        modified_files: vec![],
+        screenshot_paths: vec![
+            "../other-job/screenshots/step-00.png".into(),
+            symlink_shot.to_string_lossy().to_string(),
+            corrupt_shot.to_string_lossy().to_string(),
+        ],
+        uncaught_exceptions: vec![],
+        console_errors: vec![],
+        log_tail: vec![],
+        metadata: BTreeMap::new(),
+    });
+
+    let (status, resp) = server
+        .mcp_rpc(
+            "tok-lzh",
+            &session_id,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 39050,
+                "method": "tools/call",
+                "params": {
+                    "name": "poll_job",
+                    "arguments": {
+                        "job_id": job_id,
+                        "include_screenshots": true
+                    }
+                }
+            }),
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_ne!(resp["result"]["isError"], json!(true));
+    let content = resp["result"]["content"].as_array().unwrap();
+    assert_eq!(
+        content.len(),
+        1,
+        "must only return 1 text block and 0 leaked image blocks"
+    );
+    assert_eq!(content[0]["type"], json!("text"));
+    let snap: Value = serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(snap["metadata"]["attached_screenshot_count"], json!(0));
+    assert_eq!(snap["metadata"]["skipped_screenshot_count"], json!(3));
+
+    server.shutdown().await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// TC-39-06: 1:1 Schema Parity, Instructions Budget & SKILL.md Stage 4b Sync
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn tc_39_06_schema_parity_instructions_and_skill_md_stage4b_visual_contract() {
+    assert!(
+        splitflowd::SPLITFLOW_MCP_INSTRUCTIONS.len() <= 1200,
+        "SPLITFLOW_MCP_INSTRUCTIONS must be <= 1200 bytes, got {}",
+        splitflowd::SPLITFLOW_MCP_INSTRUCTIONS.len()
+    );
+    for token in [
+        "Stage 4a",
+        "Stage 4b",
+        "include_screenshots",
+        "wait_seconds=25",
+        "allowed_paths",
+        "gh_*",
+    ] {
+        assert!(
+            splitflowd::SPLITFLOW_MCP_INSTRUCTIONS.contains(token),
+            "SPLITFLOW_MCP_INSTRUCTIONS missing '{token}'"
+        );
+    }
+
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let contract_raw =
+        std::fs::read_to_string(repo_root.join("contracts/mcp-tools.schema.json")).unwrap();
+    let contract_json: Value = serde_json::from_str(&contract_raw).unwrap();
+    let expected_tools = contract_json["tools"].as_array().unwrap();
+
+    let env = full_env_map();
+    let cfg = DaemonConfig::from_lookup(|k| env.get(k).cloned()).unwrap();
+    let server = TestServer::spawn(cfg, Arc::new(MockAuthGuard::default_users())).await;
+    let (session_id, _) = server.mcp_initialize("tok-lzh").await;
+
+    let (status, resp) = server
+        .mcp_rpc(
+            "tok-lzh",
+            &session_id,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 39060,
+                "method": "tools/list",
+                "params": {}
+            }),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let actual_tools = resp["result"]["tools"].as_array().unwrap();
+    assert_eq!(actual_tools.len(), expected_tools.len());
+
+    let actual_by_name: BTreeMap<&str, &Value> = actual_tools
+        .iter()
+        .map(|t| (t["name"].as_str().unwrap(), t))
+        .collect();
+
+    for expected in expected_tools {
+        let name = expected["name"].as_str().unwrap();
+        let actual = actual_by_name[name];
+        assert_eq!(
+            actual["description"], expected["description"],
+            "description mismatch for '{name}'"
+        );
+        assert_eq!(
+            actual["inputSchema"], expected["inputSchema"],
+            "inputSchema mismatch for '{name}'"
+        );
+    }
+
+    let probe_steps = &actual_by_name["run_integration_probe"]["inputSchema"]["properties"]["steps"];
+    assert_eq!(probe_steps["maxItems"], json!(64));
+    assert_eq!(
+        probe_steps["items"]["properties"]["action"]["enum"],
+        json!([
+            "navigate",
+            "wait_for",
+            "click",
+            "fill",
+            "press_key",
+            "assert_visible",
+            "assert_text",
+            "sleep_ms",
+            "screenshot"
+        ])
+    );
+
+    let poll_props = &actual_by_name["poll_job"]["inputSchema"]["properties"];
+    assert_eq!(poll_props["include_screenshots"]["default"], json!(false));
+    assert_eq!(poll_props["max_screenshots"]["default"], json!(4));
+    assert_eq!(poll_props["max_screenshots"]["minimum"], json!(1));
+    assert_eq!(poll_props["max_screenshots"]["maximum"], json!(10));
+
+    let skill_md =
+        std::fs::read_to_string(repo_root.join("skills/splitflow-orchestrator/SKILL.md")).unwrap();
+    for token in ["steps", "include_screenshots=true", "ImageContent", "Stage 4b"] {
+        assert!(
+            skill_md.contains(token),
+            "SKILL.md missing required Issue #39 token '{token}'"
+        );
+    }
+
+    let readme_md = std::fs::read_to_string(repo_root.join("README.md")).unwrap();
+    for token in ["steps", "include_screenshots=true", "ImageContent", "Stage 4b"] {
+        assert!(
+            readme_md.contains(token),
+            "README.md missing required Issue #39 token '{token}'"
+        );
+    }
+
+    server.shutdown().await.unwrap();
 }
