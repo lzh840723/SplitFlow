@@ -10,6 +10,8 @@ use splitflow_core::{
 
 use crate::config::DaemonConfig;
 use crate::github_tools::GitHubControlPlaneAdapter;
+use crate::livekit_tools::LiveKitOpsAdapter;
+use crate::railway_tools::RailwayOpsAdapter;
 use crate::shutdown::ShutdownHook;
 
 /// Maximum number of active job IDs tracked in memory for shutdown reclamation (`DD-2`).
@@ -63,6 +65,8 @@ pub struct GatewayAdapters {
     pub notification_hook: Arc<dyn NotificationHookAdapter>,
     pub shutdown_hook: Option<Arc<dyn ShutdownHook>>,
     pub github_control_plane: Option<Arc<dyn GitHubControlPlaneAdapter>>,
+    pub railway_ops: Option<Arc<dyn RailwayOpsAdapter>>,
+    pub livekit_ops: Option<Arc<dyn LiveKitOpsAdapter>>,
 }
 
 impl GatewayAdapters {

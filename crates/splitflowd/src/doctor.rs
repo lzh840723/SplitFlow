@@ -252,6 +252,30 @@ fn check_local_toolchains(config: &DaemonConfig) -> DoctorCheck {
         }
     }
 
+    // 3b. Optional Railway CLI (`railway`) when Railway ops tools are enabled (`DD-45-1`)
+    if config.enable_railway_tools {
+        if resolve_executable(&config.railway_bin).is_some() {
+            ok_bins.push(format!("railway({})", config.railway_bin.display()));
+        } else {
+            failures.push(format!(
+                "Railway CLI 'railway' not found or not executable at '{}' (required when SPLITFLOW_ENABLE_RAILWAY_TOOLS=true)",
+                config.railway_bin.display()
+            ));
+        }
+    }
+
+    // 3c. Optional LiveKit CLI (`lk`) when LiveKit ops tools are enabled (`DD-45-1`)
+    if config.enable_livekit_tools {
+        if resolve_executable(&config.livekit_bin).is_some() {
+            ok_bins.push(format!("lk({})", config.livekit_bin.display()));
+        } else {
+            failures.push(format!(
+                "LiveKit CLI 'lk' not found or not executable at '{}' (required when SPLITFLOW_ENABLE_LIVEKIT_TOOLS=true)",
+                config.livekit_bin.display()
+            ));
+        }
+    }
+
     // 4. Optional tunnel binary matching ingress mode
     match config.ingress_mode {
         IngressMode::Tailscale => {

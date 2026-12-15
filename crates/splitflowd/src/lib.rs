@@ -11,8 +11,10 @@ pub mod config;
 pub mod doctor;
 pub mod github_tools;
 pub mod launchd;
+pub mod livekit_tools;
 pub mod mcp_router;
 pub mod oauth_routes;
+pub mod railway_tools;
 pub mod shutdown;
 pub mod state;
 pub mod tools;
@@ -37,10 +39,18 @@ pub use github_tools::{
     GitHubToolError, GITHUB_TOOL_NAMES, GH_CLI_TIMEOUT_SECONDS,
 };
 pub use launchd::{render_launchd_plist, write_launchd_plist, xml_escape, LaunchdOptions};
+pub use livekit_tools::{
+    build_livekit_tool_definitions, is_livekit_tool_name, LiveKitCliOps, LiveKitOpsAdapter,
+    LiveKitToolError, LIVEKIT_TOOL_NAMES,
+};
 pub use mcp_router::{
     build_router, build_router_with_oauth, serve_gateway_with_oauth_and_shutdown,
 };
 pub use oauth_routes::{build_oauth_and_health_routes, html_escape};
+pub use railway_tools::{
+    build_railway_tool_definitions, is_railway_tool_name, RailwayCliOps, RailwayOpsAdapter,
+    RailwayToolError, RAILWAY_TOOL_NAMES,
+};
 pub use shutdown::{
     os_shutdown_signal, reclaim_active_jobs, serve_gateway_with_shutdown, ShutdownHook,
 };

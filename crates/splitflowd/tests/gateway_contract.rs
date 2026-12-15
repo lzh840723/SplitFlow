@@ -489,6 +489,8 @@ impl TestServer {
             notification_hook: Arc::new(MockNotificationHook),
             shutdown_hook: Some(Arc::clone(&shutdown_hook) as Arc<dyn ShutdownHook>),
             github_control_plane: None,
+            railway_ops: None,
+            livekit_ops: None,
         };
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -168,6 +168,14 @@ pub struct DaemonConfig {
     pub gh_bin: PathBuf,
     pub github_default_owner: Option<String>,
     pub allowed_github_owners: Vec<String>,
+
+    // Section 9: Local Ops Tools (Railway Deploy & LiveKit CLI)
+    pub enable_railway_tools: bool,
+    pub railway_bin: PathBuf,
+    pub railway_timeout_seconds: u64,
+    pub enable_livekit_tools: bool,
+    pub livekit_bin: PathBuf,
+    pub livekit_timeout_seconds: u64,
 }
 
 impl DaemonConfig {
@@ -450,6 +458,43 @@ impl DaemonConfig {
             }
         }
 
+        // Section 9: Local Ops Tools (Railway Deploy & LiveKit CLI)
+        let enable_railway_tools = parse_bool(
+            get_nonempty(&get, "SPLITFLOW_ENABLE_RAILWAY_TOOLS").as_deref(),
+            "SPLITFLOW_ENABLE_RAILWAY_TOOLS",
+            false,
+        )?;
+
+        let railway_bin_raw =
+            get_nonempty(&get, "SPLITFLOW_RAILWAY_BIN").unwrap_or_else(|| "railway".into());
+        let railway_bin = expand_tilde_path(&railway_bin_raw, "SPLITFLOW_RAILWAY_BIN", &get)?;
+
+        let railway_timeout_seconds = parse_u64_range(
+            get_nonempty(&get, "SPLITFLOW_RAILWAY_TIMEOUT_SECONDS").as_deref(),
+            "SPLITFLOW_RAILWAY_TIMEOUT_SECONDS",
+            120,
+            5,
+            600,
+        )?;
+
+        let enable_livekit_tools = parse_bool(
+            get_nonempty(&get, "SPLITFLOW_ENABLE_LIVEKIT_TOOLS").as_deref(),
+            "SPLITFLOW_ENABLE_LIVEKIT_TOOLS",
+            false,
+        )?;
+
+        let livekit_bin_raw =
+            get_nonempty(&get, "SPLITFLOW_LIVEKIT_BIN").unwrap_or_else(|| "lk".into());
+        let livekit_bin = expand_tilde_path(&livekit_bin_raw, "SPLITFLOW_LIVEKIT_BIN", &get)?;
+
+        let livekit_timeout_seconds = parse_u64_range(
+            get_nonempty(&get, "SPLITFLOW_LIVEKIT_TIMEOUT_SECONDS").as_deref(),
+            "SPLITFLOW_LIVEKIT_TIMEOUT_SECONDS",
+            30,
+            5,
+            120,
+        )?;
+
         Ok(Self {
             bind_ip,
             port,
@@ -490,6 +535,12 @@ impl DaemonConfig {
             gh_bin,
             github_default_owner,
             allowed_github_owners,
+            enable_railway_tools,
+            railway_bin,
+            railway_timeout_seconds,
+            enable_livekit_tools,
+            livekit_bin,
+            livekit_timeout_seconds,
         })
     }
 
