@@ -1,0 +1,52 @@
+{
+  "issue": 39,
+  "title": "feat(verifier-cdp,mcp): Phase 2A — CDP 真机交互动作序列剧本与截图 MCP ImageContent 直传云端 Gemini 视觉裁决",
+  "baseline_commit": "3434283651847b5109bab1ae079588c8d201c05f",
+  "requirements": [
+    {
+      "id": "REQ-39-1",
+      "summary": "Backward-compatible structured CDP interactive steps playbook with failure-site screenshot and failed_step_index reporting",
+      "designs": [
+        "DD-39-1",
+        "DD-39-2"
+      ],
+      "tests": [
+        "TC-39-01",
+        "TC-39-02"
+      ]
+    },
+    {
+      "id": "REQ-39-2",
+      "summary": "Zero-injection parameterized CDP Runtime.callFunctionOn execution and post-action loopback/worktree URL containment",
+      "designs": [
+        "DD-39-1",
+        "DD-39-2"
+      ],
+      "tests": [
+        "TC-39-01",
+        "TC-39-03"
+      ]
+    },
+    {
+      "id": "REQ-39-3",
+      "summary": "poll_job terminal MCP ImageContent (image/png) delivery with canonical directory sandbox, PNG magic check, and byte/count caps",
+      "designs": [
+        "DD-39-3"
+      ],
+      "tests": [
+        "TC-39-04",
+        "TC-39-05"
+      ]
+    },
+    {
+      "id": "REQ-39-4",
+      "summary": "1:1 MCP tool schema, SPLITFLOW_MCP_INSTRUCTIONS, SKILL.md, and README Stage 4b interactive visual verification sync",
+      "designs": [
+        "DD-39-4"
+      ],
+      "tests": [
+        "TC-39-06"
+      ]
+    }
+  ]
+}
