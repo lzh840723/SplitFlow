@@ -1,0 +1,64 @@
+{
+  "issue": 56,
+  "title": "feat(mcp,splitflowd): MCP 长轮询进度心跳（120s+）、派单首等与复合工具以压缩单回合工具步数",
+  "requirements": [
+    {
+      "ac": "AC-1",
+      "design_ids": ["DD-56-1"],
+      "test_ids": ["TC-56-01"],
+      "files": [
+        "crates/splitflowd/src/mcp_router.rs",
+        "crates/splitflowd/src/tools.rs",
+        "crates/splitflowd/tests/gateway_contract.rs"
+      ]
+    },
+    {
+      "ac": "AC-2",
+      "design_ids": ["DD-56-2"],
+      "test_ids": ["TC-56-02"],
+      "files": [
+        "crates/splitflowd/src/tools.rs",
+        "crates/splitflowd/tests/gateway_contract.rs"
+      ]
+    },
+    {
+      "ac": "AC-3",
+      "design_ids": ["DD-56-5"],
+      "test_ids": ["TC-56-05"],
+      "files": [
+        "crates/splitflowd/src/github_tools.rs",
+        "crates/splitflowd/src/tools.rs",
+        "crates/splitflowd/tests/github_tools_e2e.rs"
+      ]
+    },
+    {
+      "ac": "AC-4",
+      "design_ids": ["DD-56-4"],
+      "test_ids": ["TC-56-04"],
+      "files": [
+        "crates/splitflowd/src/github_tools.rs",
+        "crates/splitflowd/tests/github_tools_e2e.rs"
+      ]
+    },
+    {
+      "ac": "AC-5",
+      "design_ids": ["DD-56-3"],
+      "test_ids": ["TC-56-03"],
+      "files": [
+        "crates/splitflowd/src/tools.rs",
+        "crates/splitflowd/tests/gateway_contract.rs"
+      ]
+    },
+    {
+      "ac": "AC-6",
+      "design_ids": ["DD-56-1", "DD-56-2", "DD-56-3", "DD-56-4", "DD-56-5"],
+      "test_ids": ["TC-56-06"],
+      "files": [
+        "contracts/mcp-tools.schema.json",
+        "README.md",
+        "crates/splitflowd/tests/gateway_contract.rs",
+        "crates/splitflowd/tests/github_tools_e2e.rs"
+      ]
+    }
+  ]
+}
