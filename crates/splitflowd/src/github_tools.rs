@@ -1,5 +1,7 @@
 use std::borrow::Cow;
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -7,6 +9,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
+use chrono::DateTime;
 use rmcp::model::{JsonObject, Tool};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -19,8 +22,23 @@ use crate::config::{validate_resolved_github_owner, DaemonConfig};
 /// Default timeout for each `gh` CLI invocation (`DD-34-4`).
 pub const GH_CLI_TIMEOUT_SECONDS: u64 = 30;
 
-/// Exact list of the 9 built-in slim GitHub control-plane MCP tool names (`DD-34-4`).
-pub const GITHUB_TOOL_NAMES: [&str; 9] = [
+/// Maximum number of repository-relative file paths allowed in a single `gh_repo_read` batch (`DD-56-4`).
+pub const MAX_BATCH_REPO_READ_PATHS: usize = 20;
+
+/// Bounds and defaults for `gh_pr_wait_review` (`DD-56-5`).
+pub const MAX_PR_WAIT_SECONDS: u64 = 180;
+pub const DEFAULT_PR_WAIT_SECONDS: u64 = 120;
+pub const DEFAULT_PR_POLL_INTERVAL_SECONDS: u64 = 15;
+pub const MAX_PR_POLL_INTERVAL_SECONDS: u64 = 60;
+const PR_WAIT_HEARTBEAT_INTERVAL_SECS: u64 = 15;
+
+/// Best-effort async progress reporter callback bridged to MCP `notifications/progress` (`DD-56-5`).
+pub type GhProgressCallback = Arc<
+    dyn Fn(f64, Option<f64>, String) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync,
+>;
+
+/// Exact list of the 10 built-in slim GitHub control-plane MCP tool names (`DD-34-4`, `DD-56-5`).
+pub const GITHUB_TOOL_NAMES: [&str; 10] = [
     "gh_issue_list",
     "gh_issue_read",
     "gh_issue_write",
@@ -30,9 +48,10 @@ pub const GITHUB_TOOL_NAMES: [&str; 9] = [
     "gh_pr_create",
     "gh_pr_read",
     "gh_pr_merge",
+    "gh_pr_wait_review",
 ];
 
-/// Returns `true` if `name` is one of the 9 built-in slim `gh_*` tools.
+/// Returns `true` if `name` is one of the 10 built-in slim `gh_*` tools.
 pub fn is_github_tool_name(name: &str) -> bool {
     GITHUB_TOOL_NAMES.contains(&name)
 }
@@ -46,10 +65,22 @@ pub enum GitHubToolError {
     Domain(SplitFlowError),
 }
 
-/// Pluggable built-in slim GitHub control-plane adapter (`Channel 0`, `DD-34-4`).
+/// Pluggable built-in slim GitHub control-plane adapter (`Channel 0`, `DD-34-4`, `DD-56-5`).
 #[async_trait]
 pub trait GitHubControlPlaneAdapter: Send + Sync {
     async fn execute_gh_tool(&self, tool_name: &str, args: Value) -> Result<Value, GitHubToolError>;
+
+    /// Progress-aware execution entry point used by blocking GitHub tools such as
+    /// `gh_pr_wait_review` (`DD-56-5`). Defaults to delegating to [`Self::execute_gh_tool`]
+    /// so external and test adapters remain source-compatible.
+    async fn execute_gh_tool_with_progress(
+        &self,
+        tool_name: &str,
+        args: Value,
+        _progress: Option<GhProgressCallback>,
+    ) -> Result<Value, GitHubToolError> {
+        self.execute_gh_tool(tool_name, args).await
+    }
 }
 
 /// `gh` CLI-backed implementation of [`GitHubControlPlaneAdapter`] (`DD-34-4`).
@@ -100,11 +131,32 @@ impl GhCliControlPlane {
         args: &[String],
         stdin_json: Option<&Value>,
     ) -> Result<GhCommandOutput, SplitFlowError> {
+        self.run_gh_raw_with_timeout(args, stdin_json, self.timeout)
+            .await
+    }
+
+    async fn run_gh_raw_with_timeout(
+        &self,
+        args: &[String],
+        stdin_json: Option<&Value>,
+        timeout: Duration,
+    ) -> Result<GhCommandOutput, SplitFlowError> {
+        self.run_gh_raw_inner(args, stdin_json, timeout)
+            .await
+            .map_err(GhExecError::into_splitflow_error)
+    }
+
+    async fn run_gh_raw_inner(
+        &self,
+        args: &[String],
+        stdin_json: Option<&Value>,
+        timeout: Duration,
+    ) -> Result<GhCommandOutput, GhExecError> {
         let stdin_bytes = match stdin_json {
             Some(val) => Some(serde_json::to_vec(val).map_err(|err| {
-                SplitFlowError::ContractViolation(format!(
+                GhExecError::Other(SplitFlowError::ContractViolation(format!(
                     "failed to serialize JSON stdin for gh CLI: {err}"
-                ))
+                )))
             })?),
             None => None,
         };
@@ -121,13 +173,12 @@ impl GhCliControlPlane {
             .kill_on_drop(true);
 
         let mut child = cmd.spawn().map_err(|err| {
-            SplitFlowError::ProcessSupervision(format!(
+            GhExecError::Other(SplitFlowError::ProcessSupervision(format!(
                 "failed to spawn gh CLI '{}': {err}",
                 self.gh_bin.display()
-            ))
+            )))
         })?;
 
-        let timeout = self.timeout;
         let output = tokio::time::timeout(timeout, async move {
             if let Some(bytes) = stdin_bytes {
                 if let Some(mut stdin) = child.stdin.take() {
@@ -139,14 +190,11 @@ impl GhCliControlPlane {
             child.wait_with_output().await
         })
         .await
-        .map_err(|_| {
-            SplitFlowError::ProcessSupervision(format!(
-                "gh CLI command timed out after {}s",
-                timeout.as_secs()
-            ))
-        })?
+        .map_err(|_| GhExecError::TimedOut(timeout))?
         .map_err(|err| {
-            SplitFlowError::ProcessSupervision(format!("failed waiting for gh CLI: {err}"))
+            GhExecError::Other(SplitFlowError::ProcessSupervision(format!(
+                "failed waiting for gh CLI: {err}"
+            )))
         })?;
 
         Ok(GhCommandOutput {
@@ -162,19 +210,54 @@ impl GhCliControlPlane {
         args: &[String],
         stdin_json: Option<&Value>,
     ) -> Result<Value, SplitFlowError> {
-        let out = self.run_gh_raw(args, stdin_json).await?;
-        if !out.success {
-            return Err(SplitFlowError::ProcessSupervision(format!(
-                "gh exited with code {:?}: {}",
-                out.exit_code,
-                summarize_gh_error(&out)
-            )));
+        self.run_gh_json_with_timeout(args, stdin_json, self.timeout)
+            .await
+    }
+
+    async fn run_gh_json_with_timeout(
+        &self,
+        args: &[String],
+        stdin_json: Option<&Value>,
+        timeout: Duration,
+    ) -> Result<Value, SplitFlowError> {
+        let out = self
+            .run_gh_raw_with_timeout(args, stdin_json, timeout)
+            .await?;
+        parse_gh_json_output(&out)
+    }
+
+    async fn run_gh_json_for_wait_poll(
+        &self,
+        args: &[String],
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<Option<Value>, GitHubToolError> {
+        let Some(deadline) = deadline else {
+            return self
+                .run_gh_json_with_timeout(args, None, self.timeout)
+                .await
+                .map(Some)
+                .map_err(GitHubToolError::Domain);
+        };
+
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Ok(None);
         }
-        serde_json::from_str(&out.stdout).map_err(|err| {
-            SplitFlowError::ProcessSupervision(format!(
-                "failed to parse JSON output from gh CLI: {err}"
-            ))
-        })
+
+        if remaining < self.timeout {
+            match self.run_gh_raw_inner(args, None, remaining).await {
+                Ok(out) => parse_gh_json_output(&out)
+                    .map(Some)
+                    .map_err(GitHubToolError::Domain),
+                Err(GhExecError::TimedOut(_)) => Ok(None),
+                Err(GhExecError::Other(err)) => Err(GitHubToolError::Domain(err)),
+            }
+        } else {
+            self.run_gh_json_with_timeout(args, None, self.timeout)
+                .await
+                .map(Some)
+                .map_err(GitHubToolError::Domain)
+        }
     }
 
     async fn handle_issue_list(&self, raw: Value) -> Result<Value, GitHubToolError> {
@@ -412,11 +495,80 @@ impl GhCliControlPlane {
         }))
     }
 
+    async fn fetch_single_repo_file_for_batch(
+        &self,
+        owner: &str,
+        repo: &str,
+        relpath: &str,
+        validated_ref: Option<&str>,
+        max_bytes: usize,
+    ) -> Result<BatchFileRead, String> {
+        let mut endpoint = format!(
+            "repos/{owner}/{repo}/contents/{}",
+            encode_path_segments(relpath)
+        );
+        if let Some(ref_name) = validated_ref {
+            endpoint.push_str("?ref=");
+            endpoint.push_str(&encode_query_component(ref_name));
+        }
+
+        let cmd_args = vec![
+            "api".to_owned(),
+            endpoint,
+            "--method".to_owned(),
+            "GET".to_owned(),
+        ];
+
+        let resp = self
+            .run_gh_json(&cmd_args, None)
+            .await
+            .map_err(|err| err.to_string())?;
+
+        match resp {
+            Value::Array(_) => Err(format!(
+                "path '{relpath}' is a directory; batch 'paths' mode only reads files"
+            )),
+            Value::Object(obj) => {
+                let item_type = obj.get("type").and_then(Value::as_str).unwrap_or("");
+                if item_type != "file" {
+                    return Err(format!(
+                        "unsupported GitHub content type '{item_type}' for path '{relpath}'"
+                    ));
+                }
+                let encoded = obj
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "GitHub file response missing 'content' field".to_owned())?;
+                let compact_b64: String = encoded
+                    .chars()
+                    .filter(|c| !c.is_ascii_whitespace())
+                    .collect();
+                let decoded_bytes = BASE64_STANDARD
+                    .decode(&compact_b64)
+                    .map_err(|err| format!("failed to base64-decode GitHub file content: {err}"))?;
+                let text = String::from_utf8(decoded_bytes).map_err(|_| {
+                    format!("file '{relpath}' is binary or not valid UTF-8 text")
+                })?;
+                let (content, truncated) = truncate_utf8_bytes(&text, max_bytes);
+                Ok(BatchFileRead {
+                    path: obj
+                        .get("path")
+                        .cloned()
+                        .unwrap_or_else(|| json!(relpath)),
+                    sha: obj.get("sha").cloned().unwrap_or(Value::Null),
+                    size: obj.get("size").cloned().unwrap_or(Value::Null),
+                    truncated,
+                    content,
+                })
+            }
+            _ => Err("unexpected JSON shape from GitHub contents API".to_owned()),
+        }
+    }
+
     async fn handle_repo_read(&self, raw: Value) -> Result<Value, GitHubToolError> {
         let args: GhRepoReadArgs = parse_gh_args(raw)?;
         let owner = self.resolve_owner(args.owner.as_deref())?;
         let repo = validate_repo_name(&args.repo)?;
-        let relpath = validate_repo_relpath(&args.path, true, "path")?;
         if !(1024..=262_144).contains(&args.max_bytes) {
             return Err(GitHubToolError::InvalidParams(format!(
                 "parameter 'max_bytes' ({}) must be in 1024..=262144",
@@ -428,6 +580,91 @@ impl GhCliControlPlane {
             Some(r) if !r.is_empty() => Some(validate_git_ref_or_branch(r, "ref_name")?),
             _ => None,
         };
+
+        if let Some(raw_paths) = args.paths {
+            if !args.path.trim().is_empty() {
+                return Err(GitHubToolError::InvalidParams(
+                    "cannot specify both 'path' and 'paths'".into(),
+                ));
+            }
+            if raw_paths.is_empty() || raw_paths.len() > MAX_BATCH_REPO_READ_PATHS {
+                return Err(GitHubToolError::InvalidParams(format!(
+                    "parameter 'paths' length ({}) must be in 1..={MAX_BATCH_REPO_READ_PATHS}",
+                    raw_paths.len()
+                )));
+            }
+            let mut validated_paths = Vec::with_capacity(raw_paths.len());
+            for p in &raw_paths {
+                validated_paths.push(validate_repo_relpath(p, false, "paths[]")?);
+            }
+
+            let mut remaining_budget = args.max_bytes;
+            let mut total_bytes: usize = 0;
+            let mut any_truncated = false;
+            let mut files: Vec<Value> = Vec::with_capacity(validated_paths.len());
+
+            for relpath in validated_paths {
+                if remaining_budget == 0 {
+                    any_truncated = true;
+                    files.push(json!({
+                        "path": relpath,
+                        "ok": true,
+                        "truncated": true,
+                        "omitted_due_to_budget": true,
+                        "content": "",
+                    }));
+                    continue;
+                }
+
+                match self
+                    .fetch_single_repo_file_for_batch(
+                        &owner,
+                        &repo,
+                        &relpath,
+                        validated_ref.as_deref(),
+                        remaining_budget,
+                    )
+                    .await
+                {
+                    Ok(file_read) => {
+                        let content_len = file_read.content.len();
+                        total_bytes = total_bytes.saturating_add(content_len);
+                        if file_read.truncated {
+                            any_truncated = true;
+                            remaining_budget = 0;
+                        } else {
+                            remaining_budget = remaining_budget.saturating_sub(content_len);
+                        }
+                        files.push(json!({
+                            "path": file_read.path,
+                            "ok": true,
+                            "sha": file_read.sha,
+                            "size": file_read.size,
+                            "truncated": file_read.truncated,
+                            "content": file_read.content,
+                        }));
+                    }
+                    Err(err_msg) => {
+                        files.push(json!({
+                            "path": relpath,
+                            "ok": false,
+                            "error": err_msg,
+                        }));
+                    }
+                }
+            }
+
+            return Ok(json!({
+                "kind": "batch",
+                "ref_name": validated_ref,
+                "max_bytes": args.max_bytes,
+                "total_bytes": total_bytes,
+                "truncated": any_truncated,
+                "files": files,
+            }));
+        }
+
+        let relpath = validate_repo_relpath(&args.path, true, "path")?;
 
         let mut endpoint = if relpath.is_empty() {
             format!("repos/{owner}/{repo}/contents")
@@ -883,57 +1120,9 @@ impl GhCliControlPlane {
         );
 
         if args.include_reviews {
-            let reviews_args = vec![
-                "api".to_owned(),
-                format!("repos/{owner}/{repo}/pulls/{}/reviews", args.pull_number),
-                "--method".to_owned(),
-                "GET".to_owned(),
-                "--paginate".to_owned(),
-                "--slurp".to_owned(),
-            ];
-            let reviews_raw = self
-                .run_gh_json(&reviews_args, None)
-                .await
-                .map_err(GitHubToolError::Domain)?;
-            let reviews: Vec<Value> = flatten_paginated_json_array(reviews_raw)
-                .into_iter()
-                .map(|r| {
-                    json!({
-                        "id": r.get("id").cloned().unwrap_or(Value::Null),
-                        "user": r.get("user").and_then(|u| u.get("login")).cloned().unwrap_or(Value::Null),
-                        "state": r.get("state").cloned().unwrap_or(Value::Null),
-                        "body": r.get("body").cloned().unwrap_or(Value::Null),
-                        "submitted_at": r.get("submitted_at").cloned().unwrap_or(Value::Null),
-                    })
-                })
-                .collect();
-
-            let comments_args = vec![
-                "api".to_owned(),
-                format!("repos/{owner}/{repo}/pulls/{}/comments", args.pull_number),
-                "--method".to_owned(),
-                "GET".to_owned(),
-                "--paginate".to_owned(),
-                "--slurp".to_owned(),
-            ];
-            let comments_raw = self
-                .run_gh_json(&comments_args, None)
-                .await
-                .map_err(GitHubToolError::Domain)?;
-            let review_comments: Vec<Value> = flatten_paginated_json_array(comments_raw)
-                .into_iter()
-                .map(|c| {
-                    json!({
-                        "id": c.get("id").cloned().unwrap_or(Value::Null),
-                        "user": c.get("user").and_then(|u| u.get("login")).cloned().unwrap_or(Value::Null),
-                        "path": c.get("path").cloned().unwrap_or(Value::Null),
-                        "line": c.get("line").cloned().unwrap_or(Value::Null),
-                        "body": c.get("body").cloned().unwrap_or(Value::Null),
-                        "created_at": c.get("created_at").cloned().unwrap_or(Value::Null),
-                    })
-                })
-                .collect();
-
+            let (reviews, review_comments) = self
+                .fetch_pr_reviews_and_comments(&owner, &repo, args.pull_number)
+                .await?;
             out.insert("reviews".to_owned(), Value::Array(reviews));
             out.insert("review_comments".to_owned(), Value::Array(review_comments));
         }
@@ -1067,11 +1256,349 @@ impl GhCliControlPlane {
             "pull_number": args.pull_number,
         }))
     }
+    async fn fetch_pr_reviews_and_comments(
+        &self,
+        owner: &str,
+        repo: &str,
+        pull_number: u64,
+    ) -> Result<(Vec<Value>, Vec<Value>), GitHubToolError> {
+        let Some(pair) = self
+            .fetch_pr_reviews_and_comments_with_deadline(owner, repo, pull_number, None)
+            .await?
+        else {
+            unreachable!("unbounded PR review fetch cannot expire a wait deadline")
+        };
+        Ok(pair)
+    }
+
+    async fn fetch_pr_reviews_and_comments_with_deadline(
+        &self,
+        owner: &str,
+        repo: &str,
+        pull_number: u64,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<Option<(Vec<Value>, Vec<Value>)>, GitHubToolError> {
+        let reviews_args = vec![
+            "api".to_owned(),
+            format!("repos/{owner}/{repo}/pulls/{pull_number}/reviews"),
+            "--method".to_owned(),
+            "GET".to_owned(),
+            "--paginate".to_owned(),
+            "--slurp".to_owned(),
+        ];
+        let Some(reviews_raw) = self
+            .run_gh_json_for_wait_poll(&reviews_args, deadline)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let reviews: Vec<Value> = flatten_paginated_json_array(reviews_raw)
+            .into_iter()
+            .map(|r| {
+                json!({
+                    "id": r.get("id").cloned().unwrap_or(Value::Null),
+                    "user": r.get("user").and_then(|u| u.get("login")).cloned().unwrap_or(Value::Null),
+                    "state": r.get("state").cloned().unwrap_or(Value::Null),
+                    "body": r.get("body").cloned().unwrap_or(Value::Null),
+                    "submitted_at": r.get("submitted_at").cloned().unwrap_or(Value::Null),
+                })
+            })
+            .collect();
+
+        let comments_args = vec![
+            "api".to_owned(),
+            format!("repos/{owner}/{repo}/pulls/{pull_number}/comments"),
+            "--method".to_owned(),
+            "GET".to_owned(),
+            "--paginate".to_owned(),
+            "--slurp".to_owned(),
+        ];
+        let Some(comments_raw) = self
+            .run_gh_json_for_wait_poll(&comments_args, deadline)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let review_comments: Vec<Value> = flatten_paginated_json_array(comments_raw)
+            .into_iter()
+            .map(|c| {
+                json!({
+                    "id": c.get("id").cloned().unwrap_or(Value::Null),
+                    "user": c.get("user").and_then(|u| u.get("login")).cloned().unwrap_or(Value::Null),
+                    "path": c.get("path").cloned().unwrap_or(Value::Null),
+                    "line": c.get("line").cloned().unwrap_or(Value::Null),
+                    "body": c.get("body").cloned().unwrap_or(Value::Null),
+                    "created_at": c.get("created_at").cloned().unwrap_or(Value::Null),
+                })
+            })
+            .collect();
+
+        Ok(Some((reviews, review_comments)))
+    }
+
+    async fn handle_pr_wait_review(
+        &self,
+        raw: Value,
+        progress: Option<GhProgressCallback>,
+    ) -> Result<Value, GitHubToolError> {
+        let args: GhPrWaitReviewArgs = parse_gh_args(raw)?;
+        let owner = self.resolve_owner(args.owner.as_deref())?;
+        let repo = validate_repo_name(&args.repo)?;
+        require_positive_number(args.pull_number, "pull_number")?;
+        if args.wait_seconds > MAX_PR_WAIT_SECONDS {
+            return Err(GitHubToolError::InvalidParams(format!(
+                "parameter 'wait_seconds' ({}) exceeds maximum {MAX_PR_WAIT_SECONDS}",
+                args.wait_seconds
+            )));
+        }
+        if !(1..=MAX_PR_POLL_INTERVAL_SECONDS).contains(&args.poll_interval_seconds) {
+            return Err(GitHubToolError::InvalidParams(format!(
+                "parameter 'poll_interval_seconds' ({}) must be in 1..={MAX_PR_POLL_INTERVAL_SECONDS}",
+                args.poll_interval_seconds
+            )));
+        }
+
+        let reviewer_filter = match args.reviewer.as_deref() {
+            Some(raw_rev) => {
+                if raw_rev.chars().any(char::is_control) {
+                    return Err(GitHubToolError::InvalidParams(
+                        "parameter 'reviewer' must not contain control characters".into(),
+                    ));
+                }
+                let trimmed = raw_rev.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_owned())
+                }
+            }
+            None => None,
+        };
+
+        let since_timestamp = match args.since_timestamp.as_deref() {
+            Some(raw_ts) => {
+                if raw_ts.chars().any(char::is_control) {
+                    return Err(GitHubToolError::InvalidParams(
+                        "parameter 'since_timestamp' must not contain control characters".into(),
+                    ));
+                }
+                let trimmed = raw_ts.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_owned())
+                }
+            }
+            None => None,
+        };
+
+        let started = tokio::time::Instant::now();
+        let deadline = started + Duration::from_secs(args.wait_seconds);
+        let poll_interval = Duration::from_secs(args.poll_interval_seconds);
+        let heartbeat_chunk = Duration::from_secs(PR_WAIT_HEARTBEAT_INTERVAL_SECS);
+        let total_wait = Some(args.wait_seconds as f64);
+        let mut polls_executed: u64 = 0;
+        let mut last_fetched: Option<PrWaitFetchedState> = None;
+
+        loop {
+            let poll_deadline = if last_fetched.is_some() {
+                if tokio::time::Instant::now() >= deadline {
+                    return Ok(last_fetched
+                        .take()
+                        .expect("last_fetched checked above")
+                        .into_timed_out_response(args.pull_number, started));
+                }
+                Some(deadline)
+            } else {
+                None
+            };
+
+            let pr_args = vec![
+                "api".to_owned(),
+                format!("repos/{owner}/{repo}/pulls/{}", args.pull_number),
+                "--method".to_owned(),
+                "GET".to_owned(),
+            ];
+            let Some(pr) = self
+                .run_gh_json_for_wait_poll(&pr_args, poll_deadline)
+                .await?
+            else {
+                return Ok(last_fetched
+                    .take()
+                    .expect("budget expiry only occurs on subsequent polls")
+                    .into_timed_out_response(args.pull_number, started));
+            };
+
+            let Some((reviews, review_comments)) = self
+                .fetch_pr_reviews_and_comments_with_deadline(
+                    &owner,
+                    &repo,
+                    args.pull_number,
+                    poll_deadline,
+                )
+                .await?
+            else {
+                return Ok(last_fetched
+                    .take()
+                    .expect("budget expiry only occurs on subsequent polls")
+                    .into_timed_out_response(args.pull_number, started));
+            };
+
+            polls_executed += 1;
+
+            let matched_reviews: Vec<Value> = reviews
+                .iter()
+                .filter(|r| {
+                    if let Some(ref filter) = reviewer_filter {
+                        let Some(login) = r.get("user").and_then(Value::as_str) else {
+                            return false;
+                        };
+                        if !reviewer_matches(login, filter) {
+                            return false;
+                        }
+                    }
+                    if let Some(min_id) = args.since_review_id {
+                        r.get("id")
+                            .and_then(Value::as_u64)
+                            .is_some_and(|id| id > min_id)
+                    } else if let Some(ref ts) = since_timestamp {
+                        r.get("submitted_at")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| is_timestamp_after(s, ts))
+                    } else {
+                        true
+                    }
+                })
+                .cloned()
+                .collect();
+
+            let matched_review_comments: Vec<Value> = review_comments
+                .iter()
+                .filter(|c| {
+                    if let Some(ref filter) = reviewer_filter {
+                        let Some(login) = c.get("user").and_then(Value::as_str) else {
+                            return false;
+                        };
+                        if !reviewer_matches(login, filter) {
+                            return false;
+                        }
+                    }
+                    if let Some(min_id) = args.since_comment_id {
+                        c.get("id")
+                            .and_then(Value::as_u64)
+                            .is_some_and(|id| id > min_id)
+                    } else if let Some(ref ts) = since_timestamp {
+                        c.get("created_at")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| is_timestamp_after(s, ts))
+                    } else {
+                        true
+                    }
+                })
+                .cloned()
+                .collect();
+
+            let pr_state = pr.get("state").and_then(Value::as_str).unwrap_or("");
+            let pr_merged = pr.get("merged").and_then(Value::as_bool).unwrap_or(false);
+            let is_matched = !matched_reviews.is_empty() || !matched_review_comments.is_empty();
+            let is_pr_closed = !is_matched && (pr_state != "open" || pr_merged);
+            let is_timed_out = !is_matched
+                && !is_pr_closed
+                && (args.wait_seconds == 0 || tokio::time::Instant::now() >= deadline);
+
+            if is_matched || is_pr_closed || is_timed_out {
+                return Ok(build_pr_wait_review_response(
+                    args.pull_number,
+                    &pr,
+                    reviews,
+                    review_comments,
+                    matched_reviews,
+                    matched_review_comments,
+                    is_matched,
+                    is_pr_closed,
+                    is_timed_out,
+                    polls_executed,
+                    started,
+                ));
+            }
+
+            last_fetched = Some(PrWaitFetchedState {
+                pr,
+                reviews,
+                review_comments,
+                matched_reviews,
+                matched_review_comments,
+                polls_executed,
+            });
+
+            let now = tokio::time::Instant::now();
+            let remaining_total = deadline.saturating_duration_since(now);
+            let mut remaining_sleep = std::cmp::min(poll_interval, remaining_total);
+
+            if let Some(ref cb) = progress {
+                let elapsed_secs = started.elapsed().as_secs_f64();
+                cb(
+                    elapsed_secs,
+                    total_wait,
+                    format!(
+                        "gh_pr_wait_review {owner}/{repo}#{} poll #{polls_executed} waiting ({:.0}s elapsed)",
+                        args.pull_number, elapsed_secs
+                    ),
+                )
+                .await;
+            }
+
+            while !remaining_sleep.is_zero() {
+                let remaining_until_deadline =
+                    deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining_until_deadline.is_zero() {
+                    break;
+                }
+                let chunk = std::cmp::min(
+                    std::cmp::min(remaining_sleep, remaining_until_deadline),
+                    heartbeat_chunk,
+                );
+                tokio::time::sleep(chunk).await;
+                remaining_sleep = remaining_sleep.saturating_sub(chunk);
+                if !remaining_sleep.is_zero() && tokio::time::Instant::now() < deadline {
+                    if let Some(ref cb) = progress {
+                        let elapsed_secs = started.elapsed().as_secs_f64();
+                        cb(
+                            elapsed_secs,
+                            total_wait,
+                            format!(
+                                "gh_pr_wait_review {owner}/{repo}#{} poll #{polls_executed} waiting ({:.0}s elapsed)",
+                                args.pull_number, elapsed_secs
+                            ),
+                        )
+                        .await;
+                    }
+                }
+            }
+
+            if tokio::time::Instant::now() >= deadline {
+                return Ok(last_fetched
+                    .take()
+                    .expect("last_fetched saved before sleeping")
+                    .into_timed_out_response(args.pull_number, started));
+            }
+        }
+    }
 }
 
 #[async_trait]
 impl GitHubControlPlaneAdapter for GhCliControlPlane {
     async fn execute_gh_tool(&self, tool_name: &str, args: Value) -> Result<Value, GitHubToolError> {
+        self.execute_gh_tool_with_progress(tool_name, args, None)
+            .await
+    }
+
+    async fn execute_gh_tool_with_progress(
+        &self,
+        tool_name: &str,
+        args: Value,
+        progress: Option<GhProgressCallback>,
+    ) -> Result<Value, GitHubToolError> {
         match tool_name {
             "gh_issue_list" => self.handle_issue_list(args).await,
             "gh_issue_read" => self.handle_issue_read(args).await,
@@ -1082,11 +1609,146 @@ impl GitHubControlPlaneAdapter for GhCliControlPlane {
             "gh_pr_create" => self.handle_pr_create(args).await,
             "gh_pr_read" => self.handle_pr_read(args).await,
             "gh_pr_merge" => self.handle_pr_merge(args).await,
+            "gh_pr_wait_review" => self.handle_pr_wait_review(args, progress).await,
             unknown => Err(GitHubToolError::InvalidParams(format!(
                 "unknown GitHub MCP tool '{unknown}'"
             ))),
         }
     }
+}
+
+struct BatchFileRead {
+    path: Value,
+    sha: Value,
+    size: Value,
+    truncated: bool,
+    content: String,
+}
+
+fn reviewer_matches(login: &str, filter: &str) -> bool {
+    let login_lower = login.to_ascii_lowercase();
+    let filter_lower = filter.to_ascii_lowercase();
+    if login_lower == filter_lower {
+        return true;
+    }
+    if let Some(stripped) = login_lower.strip_suffix("[bot]") {
+        if stripped == filter_lower {
+            return true;
+        }
+    }
+    if let Some(stripped_filter) = filter_lower.strip_suffix("[bot]") {
+        if login_lower == stripped_filter {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_timestamp_after(candidate: &str, cursor: &str) -> bool {
+    match (
+        DateTime::parse_from_rfc3339(candidate),
+        DateTime::parse_from_rfc3339(cursor),
+    ) {
+        (Ok(c_dt), Ok(cur_dt)) => c_dt > cur_dt,
+        _ => candidate > cursor,
+    }
+}
+
+struct PrWaitFetchedState {
+    pr: Value,
+    reviews: Vec<Value>,
+    review_comments: Vec<Value>,
+    matched_reviews: Vec<Value>,
+    matched_review_comments: Vec<Value>,
+    polls_executed: u64,
+}
+
+impl PrWaitFetchedState {
+    fn into_timed_out_response(self, pull_number: u64, started: tokio::time::Instant) -> Value {
+        build_pr_wait_review_response(
+            pull_number,
+            &self.pr,
+            self.reviews,
+            self.review_comments,
+            self.matched_reviews,
+            self.matched_review_comments,
+            false,
+            false,
+            true,
+            self.polls_executed,
+            started,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_pr_wait_review_response(
+    pull_number: u64,
+    pr: &Value,
+    reviews: Vec<Value>,
+    review_comments: Vec<Value>,
+    matched_reviews: Vec<Value>,
+    matched_review_comments: Vec<Value>,
+    is_matched: bool,
+    is_pr_closed: bool,
+    is_timed_out: bool,
+    polls_executed: u64,
+    started: tokio::time::Instant,
+) -> Value {
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    json!({
+        "number": pr.get("number").cloned().unwrap_or_else(|| json!(pull_number)),
+        "state": pr.get("state").cloned().unwrap_or(Value::Null),
+        "merged": pr.get("merged").cloned().unwrap_or_else(|| json!(false)),
+        "mergeable": pr.get("mergeable").cloned().unwrap_or(Value::Null),
+        "mergeable_state": pr.get("mergeable_state").cloned().unwrap_or(Value::Null),
+        "head_sha": pr
+            .get("head")
+            .and_then(|h| h.get("sha"))
+            .cloned()
+            .unwrap_or(Value::Null),
+        "matched": is_matched,
+        "timed_out": is_timed_out,
+        "pr_closed": is_pr_closed,
+        "polls_executed": polls_executed,
+        "elapsed_ms": elapsed_ms,
+        "matched_reviews": matched_reviews,
+        "matched_review_comments": matched_review_comments,
+        "reviews": reviews,
+        "review_comments": review_comments,
+    })
+}
+
+enum GhExecError {
+    TimedOut(Duration),
+    Other(SplitFlowError),
+}
+
+impl GhExecError {
+    fn into_splitflow_error(self) -> SplitFlowError {
+        match self {
+            Self::TimedOut(timeout) => SplitFlowError::ProcessSupervision(format!(
+                "gh CLI command timed out after {}s",
+                timeout.as_secs()
+            )),
+            Self::Other(err) => err,
+        }
+    }
+}
+
+fn parse_gh_json_output(out: &GhCommandOutput) -> Result<Value, SplitFlowError> {
+    if !out.success {
+        return Err(SplitFlowError::ProcessSupervision(format!(
+            "gh exited with code {:?}: {}",
+            out.exit_code,
+            summarize_gh_error(out)
+        )));
+    }
+    serde_json::from_str(&out.stdout).map_err(|err| {
+        SplitFlowError::ProcessSupervision(format!(
+            "failed to parse JSON output from gh CLI: {err}"
+        ))
+    })
 }
 
 struct GhCommandOutput {
@@ -1161,6 +1823,14 @@ fn default_merge_method() -> String {
     "squash".to_owned()
 }
 
+fn default_pr_wait_seconds() -> u64 {
+    DEFAULT_PR_WAIT_SECONDS
+}
+
+fn default_pr_poll_interval_seconds() -> u64 {
+    DEFAULT_PR_POLL_INTERVAL_SECONDS
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct GhIssueListArgs {
     repo: String,
@@ -1207,6 +1877,8 @@ struct GhRepoReadArgs {
     repo: String,
     #[serde(default)]
     path: String,
+    #[serde(default)]
+    paths: Option<Vec<String>>,
     ref_name: Option<String>,
     owner: Option<String>,
     #[serde(default = "default_repo_read_max_bytes")]
@@ -1271,6 +1943,21 @@ struct GhPrMergeArgs {
     #[serde(default = "default_true")]
     delete_branch: bool,
     owner: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct GhPrWaitReviewArgs {
+    repo: String,
+    pull_number: u64,
+    owner: Option<String>,
+    reviewer: Option<String>,
+    since_review_id: Option<u64>,
+    since_comment_id: Option<u64>,
+    since_timestamp: Option<String>,
+    #[serde(default = "default_pr_wait_seconds")]
+    wait_seconds: u64,
+    #[serde(default = "default_pr_poll_interval_seconds")]
+    poll_interval_seconds: u64,
 }
 
 // ---------------------------------------------------------------------------
@@ -1477,7 +2164,7 @@ fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> (String, bool) {
 }
 
 // ---------------------------------------------------------------------------
-// 9 Built-in Slim GitHub MCP Tool Definitions
+// 10 Built-in Slim GitHub MCP Tool Definitions
 // ---------------------------------------------------------------------------
 
 fn schema_object(value: Value) -> Arc<JsonObject> {
@@ -1488,8 +2175,8 @@ fn schema_object(value: Value) -> Arc<JsonObject> {
     Arc::new(map)
 }
 
-/// Build the 9 opt-in built-in slim GitHub control-plane MCP tool definitions
-/// aligned 1:1 with `contracts/mcp-tools.schema.json["optionalGithubTools"]` (`DD-34-4`).
+/// Build the 10 opt-in built-in slim GitHub control-plane MCP tool definitions
+/// aligned 1:1 with `contracts/mcp-tools.schema.json["optionalGithubTools"]` (`DD-34-4`, `DD-56-5`).
 pub fn build_github_tool_definitions() -> Vec<Tool> {
     vec![
         Tool::new(
@@ -1556,13 +2243,20 @@ pub fn build_github_tool_definitions() -> Vec<Tool> {
         ),
         Tool::new(
             Cow::Borrowed("gh_repo_read"),
-            Cow::Borrowed("Read a repository text file (decoded UTF-8 inline) or list a directory at an optional git ref."),
+            Cow::Borrowed("Read a repository text file (decoded UTF-8 inline), list a directory, or batch-read up to 20 files via 'paths' at an optional git ref."),
             schema_object(json!({
                 "type": "object",
                 "properties": {
                     "owner": { "type": "string" },
                     "repo": { "type": "string" },
                     "path": { "type": "string", "default": "" },
+                    "paths": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 20,
+                        "items": { "type": "string" },
+                        "description": "Optional batch list of 1..=20 repository-relative file paths (mutually exclusive with non-empty 'path') sharing cumulative max_bytes budget."
+                    },
                     "ref_name": { "type": "string" },
                     "max_bytes": { "type": "integer", "minimum": 1024, "maximum": 262144, "default": 131072 }
                 },
@@ -1644,6 +2338,51 @@ pub fn build_github_tool_definitions() -> Vec<Tool> {
                     "commit_message": { "type": "string" },
                     "expected_head_sha": { "type": "string" },
                     "delete_branch": { "type": "boolean", "default": true }
+                },
+                "required": ["repo", "pull_number"]
+            })),
+        ),
+        Tool::new(
+            Cow::Borrowed("gh_pr_wait_review"),
+            Cow::Borrowed("Block server-side up to wait_seconds (0..=180) polling a pull request for new reviews or inline review comments with optional reviewer and cursor filters, emitting MCP progress heartbeats between polls."),
+            schema_object(json!({
+                "type": "object",
+                "properties": {
+                    "owner": { "type": "string" },
+                    "repo": { "type": "string" },
+                    "pull_number": { "type": "integer", "minimum": 1 },
+                    "reviewer": {
+                        "type": "string",
+                        "description": "Optional reviewer login filter (case-insensitive exact match, tolerating optional [bot] suffix)."
+                    },
+                    "since_review_id": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Match reviews with id > since_review_id."
+                    },
+                    "since_comment_id": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Match inline review comments with id > since_comment_id."
+                    },
+                    "since_timestamp": {
+                        "type": "string",
+                        "description": "Optional ISO-8601 UTC timestamp cursor used when since_review_id / since_comment_id is omitted."
+                    },
+                    "wait_seconds": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 180,
+                        "default": 120,
+                        "description": "Maximum server-side blocking wait duration in seconds (0..=180)."
+                    },
+                    "poll_interval_seconds": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 60,
+                        "default": 15,
+                        "description": "Polling interval in seconds between GitHub API checks (1..=60)."
+                    }
                 },
                 "required": ["repo", "pull_number"]
             })),

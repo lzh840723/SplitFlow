@@ -1,6 +1,8 @@
 use std::borrow::Cow;
 use std::fs;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -8,11 +10,11 @@ use base64::Engine;
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ErrorData,
-    Implementation, JsonObject, ListToolsResult, PaginatedRequestParams, ServerCapabilities,
-    ServerConfig, Tool,
+    Implementation, JsonObject, ListToolsResult, PaginatedRequestParams, ProgressNotificationParam,
+    ProgressToken, ServerCapabilities, ServerConfig, Tool,
 };
 use rmcp::schemars::{self, JsonSchema};
-use rmcp::service::RequestContext;
+use rmcp::service::{Peer, RequestContext};
 use rmcp::RoleServer;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -22,7 +24,7 @@ use splitflow_core::{
 };
 
 use crate::github_tools::{
-    build_github_tool_definitions, is_github_tool_name, GitHubToolError,
+    build_github_tool_definitions, is_github_tool_name, GhProgressCallback, GitHubToolError,
 };
 use crate::livekit_tools::{
     build_livekit_tool_definitions, is_livekit_tool_name, LiveKitToolError,
@@ -33,25 +35,31 @@ use crate::railway_tools::{
 use crate::state::GatewayState;
 
 /// Concise SplitFlow 5-stage workflow instructions injected via MCP
-/// `InitializeResult.instructions` (`DD-34-1`, `DD-38-3`, `DD-39-4`, <= 1,200 bytes).
+/// `InitializeResult.instructions` (`DD-34-1`, `DD-38-3`, `DD-39-4`, `DD-56-1`, <= 1,200 bytes).
 pub const SPLITFLOW_MCP_INSTRUCTIONS: &str = "\
 SplitFlow 5-stage workflow (Cloud Brain + local macOS splitflowd):
 1. Issue: align scope & AC, open structured GitHub Issue.
-2. dplan: freeze docs/design/issue-<N>/{design.md,test-design.md,traceability.json,review.md} via docs-only PR (Refs #<N>) and merge.
-3. dtask: workspace_prepare, then dispatch_coder_job (frozen spec_path + allowed_paths) to author code & unit-test files only (no full-repo tests/builds in agy); open PR.
-4. DAccept (0 Agy tokens): review PR, run Stage 4a run_integration_probe(cli) test/build gate -> Stage 4b real-host probe (steps + poll_job(include_screenshots=true) for UI visual check); narrow hotfix + re-probe on failure.
+2. dplan: freeze docs/design/issue-<N>/{design.md,test-design.md,traceability.json,review.md} via docs-only PR (Refs #<N>) & merge.
+3. dtask: workspace_prepare, then dispatch_coder_job (frozen spec_path + allowed_paths; supports wait_seconds & auto_run_cli_probe) for code/unit-test files only (no full tests/builds in agy); open PR.
+4. DAccept (0 Agy tokens): review PR (gh_pr_wait_review), run Stage 4a run_integration_probe(cli) gate -> Stage 4b real-host probe (steps + poll_job(include_screenshots=true)); narrow hotfix on failure.
 5. dclose: squash-merge PR, workspace_cleanup, post summary, close Issue.
 
 Hard invariants:
-- Require frozen spec_path (docs/design/issue-<N>/design.md) and non-empty allowed_paths (excluding docs/design/) for dispatch_coder_job.
-- Loop poll_job(wait_seconds=25, tail_lines=10) in the same user turn until terminal state; never yield to background timer subagents.
-- Never merge/close until probes pass (uncaught_exceptions==[], console_errors==[]) and reviews resolve.
+- Require frozen spec_path (docs/design/issue-<N>/design.md) & non-empty allowed_paths (no docs/design/) for dispatch_coder_job.
+- Loop poll_job(wait_seconds=120, tail_lines=10) in-turn until terminal; never use timer subagents.
+- Never merge/close until probes pass (uncaught_exceptions==[], console_errors==[]) & reviews resolve.
 - Use built-in gh_* tools directly when listed in tools/list.";
 
 const _: () = assert!(SPLITFLOW_MCP_INSTRUCTIONS.len() <= 1200);
 
-/// Maximum allowed `wait_seconds` for `poll_job` server-side long-polling (`DD-34-2`).
-pub const MAX_POLL_WAIT_SECONDS: u64 = 30;
+/// Maximum allowed `wait_seconds` for `poll_job` and inline waits (`DD-34-2`, `DD-56-1`).
+pub const MAX_POLL_WAIT_SECONDS: u64 = 180;
+
+/// Internal poll granularity in milliseconds for server-side waits (`DD-56-1`, `<200ms` wakeup).
+pub const POLL_STEP_MILLIS: u64 = 100;
+
+/// Best-effort MCP `notifications/progress` heartbeat interval in seconds (`DD-56-1`).
+pub const PROGRESS_HEARTBEAT_INTERVAL_SECS: u64 = 15;
 
 /// Default & maximum PNG screenshot attachment limits for `poll_job` (`DD-39-3`).
 pub const DEFAULT_POLL_MAX_SCREENSHOTS: usize = 4;
@@ -159,6 +167,10 @@ pub struct RunIntegrationProbeArgs {
     pub steps: Vec<ProbeActionStep>,
     #[serde(default = "default_true")]
     pub capture_screenshots: bool,
+    #[serde(default)]
+    pub wait_seconds: u64,
+    #[serde(default = "default_poll_tail")]
+    pub tail_lines: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -179,6 +191,14 @@ pub struct DispatchCoderJobArgs {
     pub engine: WireCoderEngine,
     #[serde(default)]
     pub model_hint: Option<String>,
+    #[serde(default)]
+    pub wait_seconds: u64,
+    #[serde(default = "default_poll_tail")]
+    pub tail_lines: usize,
+    #[serde(default)]
+    pub auto_run_cli_probe: bool,
+    #[serde(default)]
+    pub cli_probe_scenarios: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -256,7 +276,7 @@ pub fn build_tool_definitions() -> Vec<Tool> {
         ),
         Tool::new(
             Cow::Borrowed("run_integration_probe"),
-            Cow::Borrowed("Asynchronously run 0-Agy-token verification in the issue worktree: Stage 4a CLI test/build gates (runtime_kind='cli') or Stage 4b real application hosts (Electron + CDP, Headless Web, Backend) with optional interactive CDP action steps, collecting logs, error assertions, and screenshots. Returns job_id immediately."),
+            Cow::Borrowed("Asynchronously run 0-Agy-token verification in the issue worktree: Stage 4a CLI test/build gates (runtime_kind='cli') or Stage 4b real application hosts (Electron + CDP, Headless Web, Backend) with optional interactive CDP action steps, collecting logs, error assertions, and screenshots. Returns job_id immediately when wait_seconds=0, or waits up to wait_seconds (0..=180) and returns the JobSnapshot JSON directly."),
             schema_object(json!({
                 "type": "object",
                 "properties": {
@@ -284,7 +304,21 @@ pub fn build_tool_definitions() -> Vec<Tool> {
                             "required": ["action"]
                         }
                     },
-                    "capture_screenshots": { "type": "boolean", "default": true }
+                    "capture_screenshots": { "type": "boolean", "default": true },
+                    "wait_seconds": {
+                        "type": "integer",
+                        "default": 0,
+                        "minimum": 0,
+                        "maximum": 180,
+                        "description": "Optional inline wait duration in seconds (0..=180). When 0, returns job_id immediately; when > 0, waits up to wait_seconds with MCP progress heartbeats and returns JobSnapshot JSON."
+                    },
+                    "tail_lines": {
+                        "type": "integer",
+                        "default": 40,
+                        "minimum": 0,
+                        "maximum": 200,
+                        "description": "Maximum log tail lines included when wait_seconds > 0 (0..=200)."
+                    }
                 },
                 "required": ["repo", "issue_number", "runtime_kind"]
             })),
@@ -304,7 +338,7 @@ pub fn build_tool_definitions() -> Vec<Tool> {
         ),
         Tool::new(
             Cow::Borrowed("dispatch_coder_job"),
-            Cow::Borrowed("Asynchronously invoke the headless coding engine (default: Antigravity `agy -p`) inside the isolated issue worktree to author code and unit-test files only (full test suites and builds belong in run_integration_probe). Requires a frozen spec and explicit allowed_paths. Returns job_id immediately."),
+            Cow::Borrowed("Asynchronously invoke the headless coding engine (default: Antigravity `agy -p`) inside the isolated issue worktree to author code and unit-test files only (full test suites and builds belong in run_integration_probe). Requires a frozen spec and explicit allowed_paths. Returns job_id immediately when wait_seconds=0, or waits up to wait_seconds (0..=180) with optional Stage 4a CLI probe chaining (auto_run_cli_probe) and returns JobSnapshot JSON directly."),
             schema_object(json!({
                 "type": "object",
                 "properties": {
@@ -322,6 +356,31 @@ pub fn build_tool_definitions() -> Vec<Tool> {
                     "model_hint": {
                         "type": "string",
                         "description": "Optional per-job model override (e.g. 'claude-opus-5-5-high' or 'gemini-4-neon-high'). When omitted on agy, uses SPLITFLOW_AGY_MODEL_CHAIN with quota preflight and 429 fallback."
+                    },
+                    "wait_seconds": {
+                        "type": "integer",
+                        "default": 0,
+                        "minimum": 0,
+                        "maximum": 180,
+                        "description": "Optional inline wait duration in seconds (0..=180). When 0, returns job_id immediately; when > 0, waits up to wait_seconds with MCP progress heartbeats and returns JobSnapshot JSON."
+                    },
+                    "tail_lines": {
+                        "type": "integer",
+                        "default": 40,
+                        "minimum": 0,
+                        "maximum": 200,
+                        "description": "Maximum log tail lines included when wait_seconds > 0 (0..=200)."
+                    },
+                    "auto_run_cli_probe": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "When true (requires wait_seconds >= 1), automatically chains a Stage 4a CLI probe if the coder job finishes SUCCEEDED within the shared wait_seconds budget."
+                    },
+                    "cli_probe_scenarios": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "default": [],
+                        "description": "Optional named CLI probe scenarios forwarded to routes_or_scenarios when auto_run_cli_probe=true."
                     }
                 },
                 "required": ["repo", "issue_number", "spec_path", "allowed_paths", "instruction"]
@@ -339,8 +398,8 @@ pub fn build_tool_definitions() -> Vec<Tool> {
                         "type": "integer",
                         "default": 0,
                         "minimum": 0,
-                        "maximum": 30,
-                        "description": "Optional server-side long-poll duration in seconds (0..=30) before returning if the job is still QUEUED or RUNNING."
+                        "maximum": 180,
+                        "description": "Optional server-side long-poll duration in seconds (0..=180) with MCP progress heartbeats every 15s before returning if the job is still QUEUED or RUNNING."
                     },
                     "include_screenshots": {
                         "type": "boolean",
@@ -373,8 +432,45 @@ pub fn build_tool_definitions() -> Vec<Tool> {
     ]
 }
 
+/// Best-effort MCP `notifications/progress` reporter extracted from a tool call's
+/// `RequestContext<RoleServer>` (`DD-56-1`).
+#[derive(Clone)]
+struct ProgressReporter {
+    peer: Peer<RoleServer>,
+    token: Option<ProgressToken>,
+}
+
+impl ProgressReporter {
+    fn from_context(context: &RequestContext<RoleServer>) -> Self {
+        Self {
+            peer: context.peer.clone(),
+            token: context.meta.get_progress_token(),
+        }
+    }
+
+    fn has_token(&self) -> bool {
+        self.token.is_some()
+    }
+
+    async fn report(&self, progress: f64, total: Option<f64>, message: impl Into<String>) {
+        let Some(token) = self.token.clone() else {
+            return;
+        };
+        let mut param = ProgressNotificationParam::new(token, progress).with_message(message);
+        if let Some(total) = total {
+            param = param.with_total(total);
+        }
+        if let Err(err) = self.peer.notify_progress(param).await {
+            tracing::debug!(
+                error = %err,
+                "ignoring best-effort MCP notifications/progress delivery error"
+            );
+        }
+    }
+}
+
 /// RMCP `ServerHandler` implementation exposing the 8 core SplitFlow three-channel tools
-/// and (when enabled) the 9 built-in slim `gh_*` GitHub control-plane tools.
+/// and (when enabled) the 10 built-in slim `gh_*` GitHub control-plane tools.
 #[derive(Clone)]
 pub struct SplitFlowMcpHandler {
     state: Arc<GatewayState>,
@@ -401,12 +497,84 @@ impl SplitFlowMcpHandler {
         }
     }
 
+    /// Poll a job until it reaches a terminal state or `deadline` expires, sleeping in
+    /// `POLL_STEP_MILLIS` (100ms) steps for `<200ms` wakeup and emitting best-effort
+    /// MCP `notifications/progress` heartbeats every `PROGRESS_HEARTBEAT_INTERVAL_SECS` (15s).
+    async fn wait_for_job_snapshot_until(
+        &self,
+        job_id: &str,
+        tail_lines: usize,
+        deadline: Option<tokio::time::Instant>,
+        total_wait_seconds: Option<f64>,
+        progress: &ProgressReporter,
+        label: &str,
+    ) -> Result<JobSnapshot, SplitFlowError> {
+        let mut snapshot = self
+            .state
+            .adapters
+            .job_supervisor
+            .poll(job_id, tail_lines)
+            .await?;
+
+        if let Some(deadline) = deadline {
+            if !is_terminal_status(snapshot.status) {
+                let wait_started = tokio::time::Instant::now();
+                let heartbeat_interval = Duration::from_secs(PROGRESS_HEARTBEAT_INTERVAL_SECS);
+                let mut next_heartbeat = wait_started + heartbeat_interval;
+
+                while tokio::time::Instant::now() < deadline {
+                    let now = tokio::time::Instant::now();
+                    let remaining = deadline.saturating_duration_since(now);
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    let step = std::cmp::min(Duration::from_millis(POLL_STEP_MILLIS), remaining);
+                    tokio::time::sleep(step).await;
+
+                    snapshot = self
+                        .state
+                        .adapters
+                        .job_supervisor
+                        .poll(job_id, tail_lines)
+                        .await?;
+                    if is_terminal_status(snapshot.status) {
+                        break;
+                    }
+
+                    let after_poll = tokio::time::Instant::now();
+                    if after_poll >= next_heartbeat {
+                        let elapsed_secs = after_poll.duration_since(wait_started).as_secs_f64();
+                        progress
+                            .report(
+                                elapsed_secs,
+                                total_wait_seconds,
+                                format!(
+                                    "{label} {job_id} status={:?} ({:.0}s elapsed)",
+                                    snapshot.status, elapsed_secs
+                                ),
+                            )
+                            .await;
+                        next_heartbeat = after_poll + heartbeat_interval;
+                    }
+                }
+            }
+        }
+
+        if is_terminal_status(snapshot.status) {
+            self.state.untrack_active_job(job_id);
+        }
+
+        Ok(snapshot)
+    }
+
     async fn dispatch_tool(
         &self,
         name: &str,
         arguments: Option<JsonObject>,
+        context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
         let raw_args = Value::Object(arguments.unwrap_or_default());
+        let progress = ProgressReporter::from_context(&context);
 
         match name {
             "workspace_prepare" => {
@@ -477,6 +645,8 @@ impl SplitFlowMcpHandler {
                 let args: RunIntegrationProbeArgs = parse_args(raw_args)?;
                 require_nonempty(&args.repo, "repo")?;
                 require_issue_number(args.issue_number)?;
+                require_wait_seconds(args.wait_seconds)?;
+                require_tail_lines(args.tail_lines)?;
 
                 let runtime_kind: AppRuntimeKind = args.runtime_kind.into();
                 if let Err(err) =
@@ -506,11 +676,30 @@ impl SplitFlowMcpHandler {
                 match self.state.adapters.probe_verifier.dispatch_probe(spec).await {
                     Ok(job_id) => {
                         self.state.track_active_job(job_id.clone());
-                        ok_json(&json!({
-                            "job_id": job_id,
-                            "verifier": self.state.adapters.probe_verifier.verifier_name(),
-                            "status": "QUEUED"
-                        }))
+                        if args.wait_seconds == 0 {
+                            ok_json(&json!({
+                                "job_id": job_id,
+                                "verifier": self.state.adapters.probe_verifier.verifier_name(),
+                                "status": "QUEUED"
+                            }))
+                        } else {
+                            let deadline = tokio::time::Instant::now()
+                                + Duration::from_secs(args.wait_seconds);
+                            match self
+                                .wait_for_job_snapshot_until(
+                                    &job_id,
+                                    args.tail_lines,
+                                    Some(deadline),
+                                    Some(args.wait_seconds as f64),
+                                    &progress,
+                                    "probe",
+                                )
+                                .await
+                            {
+                                Ok(snapshot) => ok_json(&snapshot),
+                                Err(err) => Ok(domain_error_result(err)),
+                            }
+                        }
                     }
                     Err(err) => Ok(domain_error_result(err)),
                 }
@@ -563,6 +752,14 @@ impl SplitFlowMcpHandler {
                 let args: DispatchCoderJobArgs = parse_args(raw_args)?;
                 require_nonempty(&args.repo, "repo")?;
                 require_issue_number(args.issue_number)?;
+                require_wait_seconds(args.wait_seconds)?;
+                require_tail_lines(args.tail_lines)?;
+                if args.auto_run_cli_probe && args.wait_seconds == 0 {
+                    return Err(ErrorData::invalid_params(
+                        "parameter 'auto_run_cli_probe=true' requires 'wait_seconds' >= 1",
+                        None,
+                    ));
+                }
 
                 let engine_kind: CoderEngineKind = args.engine.into();
 
@@ -612,6 +809,7 @@ impl SplitFlowMcpHandler {
                     ))));
                 };
 
+                let worktree_for_probe = worktree.clone();
                 let spec = CoderTaskSpec {
                     worktree,
                     ..placeholder_spec
@@ -620,11 +818,134 @@ impl SplitFlowMcpHandler {
                 match adapter.dispatch_coding(spec).await {
                     Ok(job_id) => {
                         self.state.track_active_job(job_id.clone());
-                        ok_json(&json!({
-                            "job_id": job_id,
-                            "engine": engine_kind,
-                            "status": "QUEUED"
-                        }))
+                        if args.wait_seconds == 0 {
+                            return ok_json(&json!({
+                                "job_id": job_id,
+                                "engine": engine_kind,
+                                "status": "QUEUED"
+                            }));
+                        }
+
+                        let deadline =
+                            tokio::time::Instant::now() + Duration::from_secs(args.wait_seconds);
+                        let total_wait = Some(args.wait_seconds as f64);
+                        let mut coder_snapshot = match self
+                            .wait_for_job_snapshot_until(
+                                &job_id,
+                                args.tail_lines,
+                                Some(deadline),
+                                total_wait,
+                                &progress,
+                                "coder",
+                            )
+                            .await
+                        {
+                            Ok(snap) => snap,
+                            Err(err) => return Ok(domain_error_result(err)),
+                        };
+
+                        if args.auto_run_cli_probe {
+                            match coder_snapshot.status {
+                                JobStatus::Succeeded => {
+                                    let probe_spec = IntegrationProbeSpec {
+                                        worktree: worktree_for_probe,
+                                        runtime_kind: AppRuntimeKind::Cli,
+                                        start_command: None,
+                                        target_url_or_entry: None,
+                                        routes_or_scenarios: args.cli_probe_scenarios,
+                                        steps: Vec::new(),
+                                        capture_screenshots: false,
+                                        fail_on_console_error: true,
+                                        timeout_seconds: self.state.config.probe_timeout_seconds,
+                                    };
+                                    match self
+                                        .state
+                                        .adapters
+                                        .probe_verifier
+                                        .dispatch_probe(probe_spec)
+                                        .await
+                                    {
+                                        Ok(probe_job_id) => {
+                                            self.state.track_active_job(probe_job_id.clone());
+                                            coder_snapshot.metadata.insert(
+                                                "cli_probe_triggered".into(),
+                                                json!(true),
+                                            );
+                                            coder_snapshot.metadata.insert(
+                                                "cli_probe_job_id".into(),
+                                                json!(probe_job_id),
+                                            );
+                                            match self
+                                                .wait_for_job_snapshot_until(
+                                                    &probe_job_id,
+                                                    args.tail_lines,
+                                                    Some(deadline),
+                                                    total_wait,
+                                                    &progress,
+                                                    "cli_probe",
+                                                )
+                                                .await
+                                            {
+                                                Ok(probe_snapshot) => {
+                                                    match serde_json::to_value(&probe_snapshot) {
+                                                        Ok(val) => {
+                                                            coder_snapshot.metadata.insert(
+                                                                "cli_probe_snapshot".into(),
+                                                                val,
+                                                            );
+                                                        }
+                                                        Err(err) => {
+                                                            coder_snapshot.metadata.insert(
+                                                                "cli_probe_error".into(),
+                                                                json!(format!(
+                                                                    "failed to serialize cli_probe_snapshot: {err}"
+                                                                )),
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                                Err(err) => {
+                                                    coder_snapshot.metadata.insert(
+                                                        "cli_probe_error".into(),
+                                                        json!(err.to_string()),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        Err(err) => {
+                                            coder_snapshot.metadata.insert(
+                                                "cli_probe_triggered".into(),
+                                                json!(false),
+                                            );
+                                            coder_snapshot.metadata.insert(
+                                                "cli_probe_error".into(),
+                                                json!(err.to_string()),
+                                            );
+                                        }
+                                    }
+                                }
+                                JobStatus::Failed | JobStatus::Stopped | JobStatus::TimedOut => {
+                                    coder_snapshot
+                                        .metadata
+                                        .insert("cli_probe_triggered".into(), json!(false));
+                                    coder_snapshot.metadata.insert(
+                                        "cli_probe_skipped_reason".into(),
+                                        json!("coder_job_not_succeeded"),
+                                    );
+                                }
+                                JobStatus::Queued | JobStatus::Running => {
+                                    coder_snapshot
+                                        .metadata
+                                        .insert("cli_probe_triggered".into(), json!(false));
+                                    coder_snapshot.metadata.insert(
+                                        "cli_probe_skipped_reason".into(),
+                                        json!("wait_budget_exhausted"),
+                                    );
+                                }
+                            }
+                        }
+
+                        ok_json(&coder_snapshot)
                     }
                     Err(err) => Ok(domain_error_result(err)),
                 }
@@ -633,15 +954,7 @@ impl SplitFlowMcpHandler {
                 let args: PollJobArgs = parse_args(raw_args)?;
                 require_nonempty(&args.job_id, "job_id")?;
                 require_tail_lines(args.tail_lines)?;
-                if args.wait_seconds > MAX_POLL_WAIT_SECONDS {
-                    return Err(ErrorData::invalid_params(
-                        format!(
-                            "parameter 'wait_seconds' ({}) exceeds maximum {MAX_POLL_WAIT_SECONDS}",
-                            args.wait_seconds
-                        ),
-                        None,
-                    ));
-                }
+                require_wait_seconds(args.wait_seconds)?;
                 if !(1..=MAX_POLL_SCREENSHOTS_LIMIT).contains(&args.max_screenshots) {
                     return Err(ErrorData::invalid_params(
                         format!(
@@ -652,49 +965,29 @@ impl SplitFlowMcpHandler {
                     ));
                 }
 
+                let (deadline, total_wait) = if args.wait_seconds > 0 {
+                    (
+                        Some(tokio::time::Instant::now() + Duration::from_secs(args.wait_seconds)),
+                        Some(args.wait_seconds as f64),
+                    )
+                } else {
+                    (None, None)
+                };
+
                 let mut snapshot = match self
-                    .state
-                    .adapters
-                    .job_supervisor
-                    .poll(&args.job_id, args.tail_lines)
+                    .wait_for_job_snapshot_until(
+                        &args.job_id,
+                        args.tail_lines,
+                        deadline,
+                        total_wait,
+                        &progress,
+                        "poll_job",
+                    )
                     .await
                 {
                     Ok(snap) => snap,
                     Err(err) => return Ok(domain_error_result(err)),
                 };
-
-                if !is_terminal_status(snapshot.status) && args.wait_seconds > 0 {
-                    let deadline =
-                        tokio::time::Instant::now() + Duration::from_secs(args.wait_seconds);
-                    while tokio::time::Instant::now() < deadline {
-                        let remaining =
-                            deadline.saturating_duration_since(tokio::time::Instant::now());
-                        if remaining.is_zero() {
-                            break;
-                        }
-                        let step = std::cmp::min(Duration::from_millis(250), remaining);
-                        tokio::time::sleep(step).await;
-                        match self
-                            .state
-                            .adapters
-                            .job_supervisor
-                            .poll(&args.job_id, args.tail_lines)
-                            .await
-                        {
-                            Ok(next_snap) => {
-                                snapshot = next_snap;
-                                if is_terminal_status(snapshot.status) {
-                                    break;
-                                }
-                            }
-                            Err(err) => return Ok(domain_error_result(err)),
-                        }
-                    }
-                }
-
-                if is_terminal_status(snapshot.status) {
-                    self.state.untrack_active_job(&args.job_id);
-                }
 
                 if args.include_screenshots && is_terminal_status(snapshot.status) {
                     let image_blocks = load_terminal_screenshot_blocks(
@@ -742,7 +1035,21 @@ impl SplitFlowMcpHandler {
                         None,
                     ));
                 };
-                match gh.execute_gh_tool(tool_name, raw_args).await {
+                let gh_progress: Option<GhProgressCallback> = if progress.has_token() {
+                    let reporter = progress.clone();
+                    Some(Arc::new(move |prog: f64, total: Option<f64>, msg: String| {
+                        let reporter = reporter.clone();
+                        Box::pin(async move {
+                            reporter.report(prog, total, msg).await;
+                        }) as Pin<Box<dyn Future<Output = ()> + Send>>
+                    }))
+                } else {
+                    None
+                };
+                match gh
+                    .execute_gh_tool_with_progress(tool_name, raw_args, gh_progress)
+                    .await
+                {
                     Ok(val) => ok_json(&val),
                     Err(GitHubToolError::InvalidParams(msg)) => {
                         Err(ErrorData::invalid_params(msg, None))
@@ -817,10 +1124,10 @@ impl ServerHandler for SplitFlowMcpHandler {
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let result = self
-            .dispatch_tool(request.name.as_ref(), request.arguments)
+            .dispatch_tool(request.name.as_ref(), request.arguments, context)
             .await?;
         Ok(CallToolResponse::from(result))
     }
@@ -862,6 +1169,18 @@ fn require_tail_lines(tail_lines: usize) -> Result<(), ErrorData> {
     if tail_lines > 200 {
         return Err(ErrorData::invalid_params(
             format!("parameter 'tail_lines' ({tail_lines}) exceeds maximum 200"),
+            None,
+        ));
+    }
+    Ok(())
+}
+
+fn require_wait_seconds(wait_seconds: u64) -> Result<(), ErrorData> {
+    if wait_seconds > MAX_POLL_WAIT_SECONDS {
+        return Err(ErrorData::invalid_params(
+            format!(
+                "parameter 'wait_seconds' ({wait_seconds}) exceeds maximum {MAX_POLL_WAIT_SECONDS}"
+            ),
             None,
         ));
     }

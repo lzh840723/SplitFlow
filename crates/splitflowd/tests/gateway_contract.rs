@@ -1722,7 +1722,7 @@ async fn tc_34_02_default_config_exposes_8_core_tools_with_wait_seconds() {
         .expect("poll_job must expose wait_seconds property");
     assert_eq!(wait_prop["default"], json!(0));
     assert_eq!(wait_prop["minimum"], json!(0));
-    assert_eq!(wait_prop["maximum"], json!(30));
+    assert_eq!(wait_prop["maximum"], json!(180));
 
     server.shutdown().await.unwrap();
 }
@@ -1846,7 +1846,7 @@ async fn tc_34_03_poll_job_long_poll_wakes_early_and_bounds_timeout() {
         "expected 0.9s <= elapsed < 2.5s for wait_seconds=1, got {elapsed_b:?}"
     );
 
-    // (c) wait_seconds=31 -> JSON-RPC -32602 Invalid params
+    // (c) wait_seconds=181 -> JSON-RPC -32602 Invalid params
     let (_, resp_c) = server
         .mcp_rpc(
             "tok-lzh",
@@ -1859,7 +1859,7 @@ async fn tc_34_03_poll_job_long_poll_wakes_early_and_bounds_timeout() {
                     "name": "poll_job",
                     "arguments": {
                         "job_id": "job-still-running",
-                        "wait_seconds": 31
+                        "wait_seconds": 181
                     }
                 }
             }),
@@ -1961,7 +1961,8 @@ async fn tc_38_05_mcp_instructions_budget_tokens_and_tool_description_parity() {
     for token in [
         "Stage 4a",
         "Stage 4b",
-        "wait_seconds=25",
+        "wait_seconds=120",
+        "gh_pr_wait_review",
         "dplan",
         "dtask",
         "DAccept",
@@ -2410,7 +2411,8 @@ async fn tc_39_06_schema_parity_instructions_and_skill_md_stage4b_visual_contrac
         "Stage 4a",
         "Stage 4b",
         "include_screenshots",
-        "wait_seconds=25",
+        "wait_seconds=120",
+        "gh_pr_wait_review",
         "allowed_paths",
         "gh_*",
     ] {
@@ -2611,4 +2613,653 @@ async fn tc_48_06_dispatch_coder_job_model_hint_validation_forwarding_and_config
     drop(calls);
 
     server.shutdown().await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// TC-56-01: poll_job 180s Cap, <200ms Early Wakeup & Progress Token Handling
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn tc_56_01_poll_job_180s_cap_fast_wakeup_and_progress_token() {
+    for stateful in [false, true] {
+        let mut env = full_env_map();
+        env.insert(
+            "SPLITFLOW_MCP_STATEFUL_SESSIONS".into(),
+            if stateful { "true" } else { "false" }.into(),
+        );
+        let cfg = DaemonConfig::from_lookup(|k| env.get(k).cloned()).unwrap();
+        let server = TestServer::spawn(cfg, Arc::new(MockAuthGuard::default_users())).await;
+        let (session_id, _) = server.mcp_initialize("tok-lzh").await;
+
+        // 1. tools/list reports poll_job.inputSchema.properties.wait_seconds.maximum == 180
+        let (list_status, list_resp) = server
+            .mcp_rpc(
+                "tok-lzh",
+                &session_id,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 56010,
+                    "method": "tools/list",
+                    "params": {}
+                }),
+            )
+            .await;
+        assert_eq!(list_status, 200);
+        let poll_tool = list_resp["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "poll_job")
+            .expect("poll_job present");
+        assert_eq!(
+            poll_tool["inputSchema"]["properties"]["wait_seconds"]["maximum"],
+            json!(180)
+        );
+
+        // 2. wait_seconds: 181 returns JSON-RPC -32602
+        let (_, bad_resp) = server
+            .mcp_rpc(
+                "tok-lzh",
+                &session_id,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 56011,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "poll_job",
+                        "arguments": {
+                            "job_id": "job-fast-56",
+                            "wait_seconds": 181
+                        }
+                    }
+                }),
+            )
+            .await;
+        assert_eq!(bad_resp["error"]["code"], json!(-32602));
+
+        // 3. wait_seconds: 180 with _meta.progressToken wakes up in < 500ms on RUNNING -> SUCCEEDED
+        server
+            .supervisor
+            .set_status_sequence("job-fast-56", vec![JobStatus::Running, JobStatus::Succeeded]);
+        let start = std::time::Instant::now();
+        let (ok_status, ok_resp) = server
+            .mcp_rpc(
+                "tok-lzh",
+                &session_id,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 56012,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "poll_job",
+                        "arguments": {
+                            "job_id": "job-fast-56",
+                            "wait_seconds": 180
+                        },
+                        "_meta": {
+                            "progressToken": "progress-tc-56-01"
+                        }
+                    }
+                }),
+            )
+            .await;
+        let elapsed = start.elapsed();
+        assert_eq!(ok_status, 200);
+        assert!(ok_resp.get("error").is_none(), "unexpected error: {ok_resp}");
+        assert_ne!(ok_resp["result"]["isError"], json!(true));
+        let snap: Value =
+            serde_json::from_str(ok_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(snap["status"], json!("SUCCEEDED"));
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "expected fast wakeup < 500ms (stateful={stateful}), took {elapsed:?}"
+        );
+
+        server.shutdown().await.unwrap();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TC-56-02: dispatch_coder_job & run_integration_probe Inline wait_seconds
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn tc_56_02_dispatch_and_probe_inline_wait_seconds() {
+    let env = full_env_map();
+    let cfg = DaemonConfig::from_lookup(|k| env.get(k).cloned()).unwrap();
+    let server = TestServer::spawn(cfg, Arc::new(MockAuthGuard::default_users())).await;
+    let (session_id, _) = server.mcp_initialize("tok-lzh").await;
+
+    // 1. wait_seconds: 181 or tail_lines: 201 returns -32602 with 0 adapter calls (before worktree lookup)
+    let bad_calls = vec![
+        json!({
+            "name": "dispatch_coder_job",
+            "arguments": {
+                "repo": "SplitFlow",
+                "issue_number": 56,
+                "spec_path": "docs/design/issue-56/design.md",
+                "allowed_paths": ["crates/splitflowd"],
+                "instruction": "Implement",
+                "wait_seconds": 181
+            }
+        }),
+        json!({
+            "name": "dispatch_coder_job",
+            "arguments": {
+                "repo": "SplitFlow",
+                "issue_number": 56,
+                "spec_path": "docs/design/issue-56/design.md",
+                "allowed_paths": ["crates/splitflowd"],
+                "instruction": "Implement",
+                "tail_lines": 201
+            }
+        }),
+        json!({
+            "name": "run_integration_probe",
+            "arguments": {
+                "repo": "SplitFlow",
+                "issue_number": 56,
+                "runtime_kind": "cli",
+                "wait_seconds": 181
+            }
+        }),
+        json!({
+            "name": "run_integration_probe",
+            "arguments": {
+                "repo": "SplitFlow",
+                "issue_number": 56,
+                "runtime_kind": "cli",
+                "tail_lines": 201
+            }
+        }),
+    ];
+    for (idx, params) in bad_calls.into_iter().enumerate() {
+        let (_, resp) = server
+            .mcp_rpc(
+                "tok-lzh",
+                &session_id,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 56020 + idx,
+                    "method": "tools/call",
+                    "params": params
+                }),
+            )
+            .await;
+        assert_eq!(
+            resp["error"]["code"],
+            json!(-32602),
+            "bad call #{idx} must return -32602, got {resp}"
+        );
+    }
+    assert!(server.agy_coder.calls.lock().unwrap().is_empty());
+    assert!(server.probe_verifier.probe_calls.lock().unwrap().is_empty());
+
+    // Prepare worktree for issue #56
+    let (_, prep) = server
+        .mcp_rpc(
+            "tok-lzh",
+            &session_id,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 56025,
+                "method": "tools/call",
+                "params": {
+                    "name": "workspace_prepare",
+                    "arguments": {
+                        "repo": "SplitFlow",
+                        "issue_number": 56,
+                        "branch": "feat/56-mcp-progress-longpoll-compound-tools"
+                    }
+                }
+            }),
+        )
+        .await;
+    assert_ne!(prep["result"]["isError"], json!(true));
+
+    // 2. Legacy immediate JSON when wait_seconds is omitted or 0
+    // MockCoderEngine yields "job-running" first, then "job-done".
+    // MockVerifier yields "job-probe-1" first, then "job-probe-2".
+    server.supervisor.set_status("job-running", JobStatus::Succeeded);
+    let (_, legacy_coder) = server
+        .mcp_rpc(
+            "tok-lzh",
+            &session_id,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 56026,
+                "method": "tools/call",
+                "params": {
+                    "name": "dispatch_coder_job",
+                    "arguments": {
+                        "repo": "SplitFlow",
+                        "issue_number": 56,
+                        "spec_path": "docs/design/issue-56/design.md",
+                        "allowed_paths": ["crates/splitflowd"],
+                        "instruction": "Legacy immediate",
+                        "wait_seconds": 0
+                    }
+                }
+            }),
+        )
+        .await;
+    let legacy_coder_val: Value =
+        serde_json::from_str(legacy_coder["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap();
+    assert_eq!(
+        legacy_coder_val,
+        json!({
+            "job_id": "job-running",
+            "engine": "agy",
+            "status": "QUEUED"
+        })
+    );
+    // Poll job-running so it is evicted before shutdown check
+    let _ = server
+        .mcp_rpc(
+            "tok-lzh",
+            &session_id,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 56027,
+                "method": "tools/call",
+                "params": {
+                    "name": "poll_job",
+                    "arguments": { "job_id": "job-running" }
+                }
+            }),
+        )
+        .await;
+
+    server.supervisor.set_status("job-probe-1", JobStatus::Succeeded);
+    let (_, legacy_probe) = server
+        .mcp_rpc(
+            "tok-lzh",
+            &session_id,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 56028,
+                "method": "tools/call",
+                "params": {
+                    "name": "run_integration_probe",
+                    "arguments": {
+                        "repo": "SplitFlow",
+                        "issue_number": 56,
+                        "runtime_kind": "cli"
+                    }
+                }
+            }),
+        )
+        .await;
+    let legacy_probe_val: Value =
+        serde_json::from_str(legacy_probe["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap();
+    assert_eq!(
+        legacy_probe_val,
+        json!({
+            "job_id": "job-probe-1",
+            "verifier": "cdp_probe",
+            "status": "QUEUED"
+        })
+    );
+    let _ = server
+        .mcp_rpc(
+            "tok-lzh",
+            &session_id,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 56029,
+                "method": "tools/call",
+                "params": {
+                    "name": "poll_job",
+                    "arguments": { "job_id": "job-probe-1" }
+                }
+            }),
+        )
+        .await;
+
+    // 3. dispatch_coder_job(wait_seconds=5) transitions RUNNING -> SUCCEEDED and returns full JobSnapshot
+    server
+        .supervisor
+        .set_status_sequence("job-done", vec![JobStatus::Running, JobStatus::Succeeded]);
+    let (_, inline_coder) = server
+        .mcp_rpc(
+            "tok-lzh",
+            &session_id,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 56030,
+                "method": "tools/call",
+                "params": {
+                    "name": "dispatch_coder_job",
+                    "arguments": {
+                        "repo": "SplitFlow",
+                        "issue_number": 56,
+                        "spec_path": "docs/design/issue-56/design.md",
+                        "allowed_paths": ["crates/splitflowd"],
+                        "instruction": "Inline wait coder",
+                        "wait_seconds": 5,
+                        "tail_lines": 15
+                    }
+                }
+            }),
+        )
+        .await;
+    assert_ne!(inline_coder["result"]["isError"], json!(true));
+    let coder_snap: Value =
+        serde_json::from_str(inline_coder["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap();
+    assert_eq!(coder_snap["job_id"], json!("job-done"));
+    assert_eq!(coder_snap["status"], json!("SUCCEEDED"));
+    assert!(coder_snap.get("log_tail").is_some());
+
+    // 4. run_integration_probe(runtime_kind="cli", wait_seconds=5) transitions RUNNING -> SUCCEEDED
+    server
+        .supervisor
+        .set_status_sequence("job-probe-2", vec![JobStatus::Running, JobStatus::Succeeded]);
+    let (_, inline_probe) = server
+        .mcp_rpc(
+            "tok-lzh",
+            &session_id,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 56031,
+                "method": "tools/call",
+                "params": {
+                    "name": "run_integration_probe",
+                    "arguments": {
+                        "repo": "SplitFlow",
+                        "issue_number": 56,
+                        "runtime_kind": "cli",
+                        "wait_seconds": 5,
+                        "tail_lines": 12
+                    }
+                }
+            }),
+        )
+        .await;
+    assert_ne!(inline_probe["result"]["isError"], json!(true));
+    let probe_snap: Value =
+        serde_json::from_str(inline_probe["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap();
+    assert_eq!(probe_snap["job_id"], json!("job-probe-2"));
+    assert_eq!(probe_snap["status"], json!("SUCCEEDED"));
+
+    // Verify completed inline-wait jobs were evicted from active_jobs (shutdown issues 0 stop calls)
+    let supervisor = Arc::clone(&server.supervisor);
+    server.shutdown().await.unwrap();
+    assert!(
+        supervisor.stop_calls.lock().unwrap().is_empty(),
+        "inline-waited terminal jobs must be evicted from active_jobs: {:?}",
+        supervisor.stop_calls.lock().unwrap()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// TC-56-03: dispatch_coder_job(auto_run_cli_probe=true) Chaining & Isolation
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn tc_56_03_dispatch_coder_auto_run_cli_probe() {
+    // Subcase A: auto_run_cli_probe=true with wait_seconds=0 or omitted -> -32602, 0 adapter calls
+    {
+        let env = full_env_map();
+        let cfg = DaemonConfig::from_lookup(|k| env.get(k).cloned()).unwrap();
+        let server = TestServer::spawn(cfg, Arc::new(MockAuthGuard::default_users())).await;
+        let (session_id, _) = server.mcp_initialize("tok-lzh").await;
+
+        for (idx, args) in [
+            json!({
+                "repo": "SplitFlow",
+                "issue_number": 56,
+                "spec_path": "docs/design/issue-56/design.md",
+                "allowed_paths": ["crates/splitflowd"],
+                "instruction": "Test",
+                "auto_run_cli_probe": true
+            }),
+            json!({
+                "repo": "SplitFlow",
+                "issue_number": 56,
+                "spec_path": "docs/design/issue-56/design.md",
+                "allowed_paths": ["crates/splitflowd"],
+                "instruction": "Test",
+                "wait_seconds": 0,
+                "auto_run_cli_probe": true
+            }),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (_, resp) = server
+                .mcp_rpc(
+                    "tok-lzh",
+                    &session_id,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 56040 + idx,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "dispatch_coder_job",
+                            "arguments": args
+                        }
+                    }),
+                )
+                .await;
+            assert_eq!(resp["error"]["code"], json!(-32602));
+        }
+        assert!(server.agy_coder.calls.lock().unwrap().is_empty());
+        assert!(server.probe_verifier.probe_calls.lock().unwrap().is_empty());
+        server.shutdown().await.unwrap();
+    }
+
+    // Subcase B: Coder finishes SUCCEEDED -> chains Stage 4a CLI probe and returns metadata
+    {
+        let env = full_env_map();
+        let cfg = DaemonConfig::from_lookup(|k| env.get(k).cloned()).unwrap();
+        let server = TestServer::spawn(cfg, Arc::new(MockAuthGuard::default_users())).await;
+        let (session_id, _) = server.mcp_initialize("tok-lzh").await;
+
+        let _ = server
+            .mcp_rpc(
+                "tok-lzh",
+                &session_id,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 56045,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "workspace_prepare",
+                        "arguments": {
+                            "repo": "SplitFlow",
+                            "issue_number": 56,
+                            "branch": "feat/56"
+                        }
+                    }
+                }),
+            )
+            .await;
+
+        server
+            .supervisor
+            .set_status_sequence("job-running", vec![JobStatus::Running, JobStatus::Succeeded]);
+        server
+            .supervisor
+            .set_status_sequence("job-probe-1", vec![JobStatus::Running, JobStatus::Succeeded]);
+
+        let (_, resp) = server
+            .mcp_rpc(
+                "tok-lzh",
+                &session_id,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 56046,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "dispatch_coder_job",
+                        "arguments": {
+                            "repo": "SplitFlow",
+                            "issue_number": 56,
+                            "spec_path": "docs/design/issue-56/design.md",
+                            "allowed_paths": ["crates/splitflowd"],
+                            "instruction": "Implement and verify",
+                            "wait_seconds": 5,
+                            "auto_run_cli_probe": true,
+                            "cli_probe_scenarios": ["test", "clippy"]
+                        }
+                    }
+                }),
+            )
+            .await;
+        assert_ne!(resp["result"]["isError"], json!(true));
+        let snap: Value =
+            serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(snap["status"], json!("SUCCEEDED"));
+        assert_eq!(snap["metadata"]["cli_probe_triggered"], json!(true));
+        assert_eq!(snap["metadata"]["cli_probe_job_id"], json!("job-probe-1"));
+        assert_eq!(
+            snap["metadata"]["cli_probe_snapshot"]["status"],
+            json!("SUCCEEDED")
+        );
+
+        let probe_calls = server.probe_verifier.probe_calls.lock().unwrap();
+        assert_eq!(probe_calls.len(), 1);
+        assert_eq!(probe_calls[0].runtime_kind, AppRuntimeKind::Cli);
+        assert_eq!(probe_calls[0].routes_or_scenarios, vec!["test", "clippy"]);
+        assert!(!probe_calls[0].capture_screenshots);
+        drop(probe_calls);
+
+        server.shutdown().await.unwrap();
+    }
+
+    // Subcase C: Coder finishes FAILED -> probe NOT invoked, cli_probe_skipped_reason == "coder_job_not_succeeded"
+    {
+        let env = full_env_map();
+        let cfg = DaemonConfig::from_lookup(|k| env.get(k).cloned()).unwrap();
+        let server = TestServer::spawn(cfg, Arc::new(MockAuthGuard::default_users())).await;
+        let (session_id, _) = server.mcp_initialize("tok-lzh").await;
+
+        let _ = server
+            .mcp_rpc(
+                "tok-lzh",
+                &session_id,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 56047,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "workspace_prepare",
+                        "arguments": {
+                            "repo": "SplitFlow",
+                            "issue_number": 56,
+                            "branch": "feat/56"
+                        }
+                    }
+                }),
+            )
+            .await;
+
+        server
+            .supervisor
+            .set_status_sequence("job-running", vec![JobStatus::Running, JobStatus::Failed]);
+
+        let (_, resp) = server
+            .mcp_rpc(
+                "tok-lzh",
+                &session_id,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 56048,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "dispatch_coder_job",
+                        "arguments": {
+                            "repo": "SplitFlow",
+                            "issue_number": 56,
+                            "spec_path": "docs/design/issue-56/design.md",
+                            "allowed_paths": ["crates/splitflowd"],
+                            "instruction": "Fails",
+                            "wait_seconds": 5,
+                            "auto_run_cli_probe": true
+                        }
+                    }
+                }),
+            )
+            .await;
+        assert_ne!(resp["result"]["isError"], json!(true));
+        let snap: Value =
+            serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(snap["status"], json!("FAILED"));
+        assert_eq!(snap["metadata"]["cli_probe_triggered"], json!(false));
+        assert_eq!(
+            snap["metadata"]["cli_probe_skipped_reason"],
+            json!("coder_job_not_succeeded")
+        );
+        assert!(server.probe_verifier.probe_calls.lock().unwrap().is_empty());
+
+        server.shutdown().await.unwrap();
+    }
+
+    // Subcase D: Coder stays RUNNING past wait_seconds -> probe NOT invoked, cli_probe_skipped_reason == "wait_budget_exhausted"
+    {
+        let env = full_env_map();
+        let cfg = DaemonConfig::from_lookup(|k| env.get(k).cloned()).unwrap();
+        let server = TestServer::spawn(cfg, Arc::new(MockAuthGuard::default_users())).await;
+        let (session_id, _) = server.mcp_initialize("tok-lzh").await;
+
+        let _ = server
+            .mcp_rpc(
+                "tok-lzh",
+                &session_id,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 56049,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "workspace_prepare",
+                        "arguments": {
+                            "repo": "SplitFlow",
+                            "issue_number": 56,
+                            "branch": "feat/56"
+                        }
+                    }
+                }),
+            )
+            .await;
+
+        server.supervisor.set_status("job-running", JobStatus::Running);
+
+        let (_, resp) = server
+            .mcp_rpc(
+                "tok-lzh",
+                &session_id,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 56050,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "dispatch_coder_job",
+                        "arguments": {
+                            "repo": "SplitFlow",
+                            "issue_number": 56,
+                            "spec_path": "docs/design/issue-56/design.md",
+                            "allowed_paths": ["crates/splitflowd"],
+                            "instruction": "Still running",
+                            "wait_seconds": 1,
+                            "auto_run_cli_probe": true
+                        }
+                    }
+                }),
+            )
+            .await;
+        assert_ne!(resp["result"]["isError"], json!(true));
+        let snap: Value =
+            serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(snap["status"], json!("RUNNING"));
+        assert_eq!(snap["metadata"]["cli_probe_triggered"], json!(false));
+        assert_eq!(
+            snap["metadata"]["cli_probe_skipped_reason"],
+            json!("wait_budget_exhausted")
+        );
+        assert!(server.probe_verifier.probe_calls.lock().unwrap().is_empty());
+
+        server.shutdown().await.unwrap();
+    }
 }
