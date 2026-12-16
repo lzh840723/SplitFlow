@@ -6,6 +6,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine;
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
 use reqwest::{Client, Response};
 use serde_json::{json, Value};
@@ -166,12 +168,20 @@ impl FakeGhHarness {
         let base = fs::canonicalize(tmp.path()).expect("canonicalize tempdir");
         let gh_bin = base.join("fake-gh");
         let log_path = base.join("gh-invocations.log");
+        let state_dir = base.join("state");
+        fs::create_dir_all(&state_dir).expect("create fake-gh state dir");
+
+        let second_b64 = BASE64_STANDARD.encode("second file content\n");
+        let large1_b64 = BASE64_STANDARD.encode("A".repeat(700));
+        let large2_b64 = BASE64_STANDARD.encode("B".repeat(700));
+        let third_b64 = BASE64_STANDARD.encode("C".repeat(700));
 
         // Deterministic POSIX sh fake `gh` CLI recording every invocation and
         // returning canned GitHub REST / CLI JSON responses.
         let script = r#"#!/bin/sh
 set -eu
 LOG="__LOG__"
+STATE_DIR="__STATE_DIR__"
 
 STDIN_DATA=""
 HAS_INPUT=0
@@ -238,6 +248,26 @@ EOF
       GET:repos/lzh840723/SplitFlow/contents/hello.txt*)
         # base64("hello splitflow\n") = "aGVsbG8gc3BsaXRmbG93Cg=="
         printf '%s\n' '{"type":"file","path":"hello.txt","sha":"blob-sha-1","size":16,"content":"aGVsbG8g\nc3BsaXRmbG93Cg==\n"}'
+        exit 0
+        ;;
+      GET:repos/lzh840723/SplitFlow/contents/second.txt*)
+        printf '%s\n' '{"type":"file","path":"second.txt","sha":"blob-sha-2","size":20,"content":"__SECOND_B64__"}'
+        exit 0
+        ;;
+      GET:repos/lzh840723/SplitFlow/contents/missing.txt*)
+        echo "gh: Not Found (HTTP 404)" >&2
+        exit 1
+        ;;
+      GET:repos/lzh840723/SplitFlow/contents/large1.txt*)
+        printf '%s\n' '{"type":"file","path":"large1.txt","sha":"blob-sha-l1","size":700,"content":"__LARGE1_B64__"}'
+        exit 0
+        ;;
+      GET:repos/lzh840723/SplitFlow/contents/large2.txt*)
+        printf '%s\n' '{"type":"file","path":"large2.txt","sha":"blob-sha-l2","size":700,"content":"__LARGE2_B64__"}'
+        exit 0
+        ;;
+      GET:repos/lzh840723/SplitFlow/contents/third.txt*)
+        printf '%s\n' '{"type":"file","path":"third.txt","sha":"blob-sha-l3","size":700,"content":"__THIRD_B64__"}'
         exit 0
         ;;
       GET:repos/lzh840723/SplitFlow/contents)
@@ -312,6 +342,53 @@ EOF
         printf '{"merged":true,"sha":"merge-commit-sha-37","message":"Deleted fork Pull Request successfully merged"}\n'
         exit 0
         ;;
+      GET:repos/lzh840723/SplitFlow/pulls/38)
+        printf '{"number":38,"title":"feat: issue 56 review wait","state":"open","merged":false,"mergeable":true,"mergeable_state":"clean","head":{"ref":"feat/56","sha":"head-sha-38","repo":{"full_name":"lzh840723/SplitFlow"}},"base":{"ref":"main"},"additions":12,"deletions":2,"changed_files":2,"html_url":"https://github.com/lzh840723/SplitFlow/pull/38","body":"Refs #56"}\n'
+        exit 0
+        ;;
+      GET:repos/lzh840723/SplitFlow/pulls/38/reviews)
+        COUNT_FILE="$STATE_DIR/pr38_reviews_count"
+        COUNT=0
+        if [ -f "$COUNT_FILE" ]; then
+          COUNT="$(cat "$COUNT_FILE")"
+        fi
+        COUNT=$((COUNT + 1))
+        printf '%s' "$COUNT" > "$COUNT_FILE"
+        if [ "$COUNT" -lt 2 ]; then
+          printf '[[{"id":901,"user":{"login":"chatgpt-codex-connector[bot]"},"state":"COMMENTED","body":"Prior review","submitted_at":"2026-12-16T00:00:00Z"}]]\n'
+        else
+          printf '[[{"id":901,"user":{"login":"chatgpt-codex-connector[bot]"},"state":"COMMENTED","body":"Prior review","submitted_at":"2026-12-16T00:00:00Z"},{"id":902,"user":{"login":"chatgpt-codex-connector[bot]"},"state":"APPROVED","body":"LGTM on poll 2","submitted_at":"2026-12-16T00:01:00Z"}]]\n'
+        fi
+        exit 0
+        ;;
+      GET:repos/lzh840723/SplitFlow/pulls/38/comments)
+        printf '[[]]\n'
+        exit 0
+        ;;
+      GET:repos/lzh840723/SplitFlow/pulls/39)
+        printf '{"number":39,"title":"feat: timeout PR","state":"open","merged":false,"mergeable":true,"mergeable_state":"clean","head":{"ref":"feat/39","sha":"head-sha-39","repo":{"full_name":"lzh840723/SplitFlow"}},"base":{"ref":"main"},"additions":1,"deletions":0,"changed_files":1,"html_url":"https://github.com/lzh840723/SplitFlow/pull/39","body":"Timeout test"}\n'
+        exit 0
+        ;;
+      GET:repos/lzh840723/SplitFlow/pulls/39/reviews)
+        printf '[[]]\n'
+        exit 0
+        ;;
+      GET:repos/lzh840723/SplitFlow/pulls/39/comments)
+        printf '[[]]\n'
+        exit 0
+        ;;
+      GET:repos/lzh840723/SplitFlow/pulls/40)
+        printf '{"number":40,"title":"feat: closed PR","state":"closed","merged":true,"mergeable":false,"mergeable_state":"clean","head":{"ref":"feat/40","sha":"head-sha-40","repo":{"full_name":"lzh840723/SplitFlow"}},"base":{"ref":"main"},"additions":1,"deletions":0,"changed_files":1,"html_url":"https://github.com/lzh840723/SplitFlow/pull/40","body":"Closed PR test"}\n'
+        exit 0
+        ;;
+      GET:repos/lzh840723/SplitFlow/pulls/40/reviews)
+        printf '[[]]\n'
+        exit 0
+        ;;
+      GET:repos/lzh840723/SplitFlow/pulls/40/comments)
+        printf '[[]]\n'
+        exit 0
+        ;;
       DELETE:repos/lzh840723/SplitFlow/git/refs/heads/docs/34-dplan)
         exit 0
         ;;
@@ -322,7 +399,12 @@ esac
 echo "unexpected fake-gh invocation: $*" >&2
 exit 2
 "#
-        .replace("__LOG__", &log_path.display().to_string());
+        .replace("__LOG__", &log_path.display().to_string())
+        .replace("__STATE_DIR__", &state_dir.display().to_string())
+        .replace("__SECOND_B64__", &second_b64)
+        .replace("__LARGE1_B64__", &large1_b64)
+        .replace("__LARGE2_B64__", &large2_b64)
+        .replace("__THIRD_B64__", &third_b64);
 
         fs::write(&gh_bin, script).expect("write fake-gh");
         fs::set_permissions(&gh_bin, fs::Permissions::from_mode(0o755)).expect("chmod fake-gh");
@@ -558,7 +640,7 @@ fn unwrap_tool_ok_json(resp: &Value, tool_name: &str) -> Value {
 }
 
 // ---------------------------------------------------------------------------
-// TC-34-05: 17-Tool Registration (8 core + 9 gh_*) & Schema Parity
+// TC-34-05 / TC-56-06: 18-Tool Registration (8 core + 10 gh_*) & Schema Parity
 // ---------------------------------------------------------------------------
 #[tokio::test]
 async fn tc_34_05_17_tools_registration_and_schema_parity() {
@@ -569,7 +651,7 @@ async fn tc_34_05_17_tools_registration_and_schema_parity() {
     let expected_core = contract_json["tools"].as_array().unwrap();
     let expected_gh = contract_json["optionalGithubTools"].as_array().unwrap();
     assert_eq!(expected_core.len(), 8);
-    assert_eq!(expected_gh.len(), 9);
+    assert_eq!(expected_gh.len(), 10);
 
     let harness = FakeGhHarness::new();
     let server = GhTestServer::spawn(&harness.gh_bin).await;
@@ -589,7 +671,7 @@ async fn tc_34_05_17_tools_registration_and_schema_parity() {
     assert_eq!(status, 200);
 
     let actual_tools = resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(actual_tools.len(), 17);
+    assert_eq!(actual_tools.len(), 18);
 
     let actual_by_name: BTreeMap<&str, &Value> = actual_tools
         .iter()
@@ -638,6 +720,14 @@ async fn tc_34_05_17_tools_registration_and_schema_parity() {
             .map(String::as_str)
             .collect();
         assert_eq!(act_props, exp_props, "properties mismatch for '{name}'");
+        assert_eq!(
+            actual["description"], expected["description"],
+            "description mismatch for '{name}'"
+        );
+        assert_eq!(
+            actual["inputSchema"], expected["inputSchema"],
+            "inputSchema mismatch for '{name}'"
+        );
     }
 
     server.shutdown().await;
@@ -1138,6 +1228,244 @@ async fn tc_34_09_pr_read_flattens_paginated_slurped_reviews_and_comments() {
         }),
         "expected --paginate --slurp for pulls/36/comments, got: {logs:?}"
     );
+
+    server.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// TC-56-04: gh_repo_read Batch paths Mode, Budget Truncation & Error Isolation
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn tc_56_04_gh_repo_read_batch_paths_budget_and_isolation() {
+    let harness = FakeGhHarness::new();
+    let server = GhTestServer::spawn(&harness.gh_bin).await;
+    let session_id = server.mcp_initialize().await;
+
+    // 1. Validation failures return JSON-RPC -32602 with 0 gh invocations
+    let too_many_paths: Vec<String> = (1..=21).map(|i| format!("file-{i}.txt")).collect();
+    let bad_args = vec![
+        json!({ "repo": "SplitFlow", "path": "hello.txt", "paths": ["second.txt"] }),
+        json!({ "repo": "SplitFlow", "paths": [] }),
+        json!({ "repo": "SplitFlow", "paths": too_many_paths }),
+        json!({ "repo": "SplitFlow", "paths": ["hello.txt", "../secret"] }),
+    ];
+    for (idx, args) in bad_args.into_iter().enumerate() {
+        let resp = server
+            .call_tool(&session_id, 56040 + idx as u64, "gh_repo_read", args)
+            .await;
+        assert_eq!(
+            resp["error"]["code"],
+            json!(-32602),
+            "bad batch args #{idx} must return -32602, got {resp}"
+        );
+    }
+    assert!(
+        harness.read_log_lines().is_empty(),
+        "rejected batch inputs must trigger 0 gh calls, got: {:?}",
+        harness.read_log_lines()
+    );
+
+    // 2. Per-file error isolation in request order: ["hello.txt", "missing.txt", "second.txt"]
+    let batch_res = unwrap_tool_ok_json(
+        &server
+            .call_tool(
+                &session_id,
+                56045,
+                "gh_repo_read",
+                json!({
+                    "repo": "SplitFlow",
+                    "paths": ["hello.txt", "missing.txt", "second.txt"],
+                    "ref_name": "main"
+                }),
+            )
+            .await,
+        "gh_repo_read(batch)",
+    );
+    assert_eq!(batch_res["kind"], json!("batch"));
+    assert_eq!(batch_res["ref_name"], json!("main"));
+    assert_eq!(batch_res["truncated"], json!(false));
+    let files = batch_res["files"].as_array().unwrap();
+    assert_eq!(files.len(), 3);
+
+    assert_eq!(files[0]["path"], json!("hello.txt"));
+    assert_eq!(files[0]["ok"], json!(true));
+    assert_eq!(files[0]["content"], json!("hello splitflow\n"));
+
+    assert_eq!(files[1]["path"], json!("missing.txt"));
+    assert_eq!(files[1]["ok"], json!(false));
+    assert!(
+        !files[1]["error"].as_str().unwrap_or("").is_empty(),
+        "missing.txt must include non-empty error: {:?}",
+        files[1]
+    );
+
+    assert_eq!(files[2]["path"], json!("second.txt"));
+    assert_eq!(files[2]["ok"], json!(true));
+    assert_eq!(files[2]["content"], json!("second file content\n"));
+
+    // 3. Cumulative max_bytes budget truncation & omission without spawning gh once budget hits 0
+    let log_before_budget = harness.read_log_lines().len();
+    let budget_res = unwrap_tool_ok_json(
+        &server
+            .call_tool(
+                &session_id,
+                56046,
+                "gh_repo_read",
+                json!({
+                    "repo": "SplitFlow",
+                    "paths": ["large1.txt", "large2.txt", "third.txt"],
+                    "max_bytes": 1024
+                }),
+            )
+            .await,
+        "gh_repo_read(budget)",
+    );
+    assert_eq!(budget_res["kind"], json!("batch"));
+    assert_eq!(budget_res["max_bytes"], json!(1024));
+    assert_eq!(budget_res["total_bytes"], json!(1024));
+    assert_eq!(budget_res["truncated"], json!(true));
+
+    let bfiles = budget_res["files"].as_array().unwrap();
+    assert_eq!(bfiles.len(), 3);
+    assert_eq!(bfiles[0]["ok"], json!(true));
+    assert_eq!(bfiles[0]["truncated"], json!(false));
+    assert_eq!(bfiles[0]["content"].as_str().unwrap().len(), 700);
+
+    assert_eq!(bfiles[1]["ok"], json!(true));
+    assert_eq!(bfiles[1]["truncated"], json!(true));
+    assert_eq!(bfiles[1]["content"].as_str().unwrap().len(), 324);
+
+    assert_eq!(bfiles[2]["path"], json!("third.txt"));
+    assert_eq!(bfiles[2]["ok"], json!(true));
+    assert_eq!(bfiles[2]["truncated"], json!(true));
+    assert_eq!(bfiles[2]["omitted_due_to_budget"], json!(true));
+    assert_eq!(bfiles[2]["content"], json!(""));
+
+    let budget_logs = &harness.read_log_lines()[log_before_budget..];
+    assert!(
+        !budget_logs.iter().any(|l| l.contains("third.txt")),
+        "third.txt must not spawn gh once remaining_budget==0: {budget_logs:?}"
+    );
+
+    server.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// TC-56-05: gh_pr_wait_review Blocking Poll, Reviewer Filter & Timeout
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn tc_56_05_gh_pr_wait_review_polling_and_filtering() {
+    let harness = FakeGhHarness::new();
+    let server = GhTestServer::spawn(&harness.gh_bin).await;
+    let session_id = server.mcp_initialize().await;
+
+    // 1. Validation failures -> JSON-RPC -32602 with 0 gh invocations
+    for (idx, args) in [
+        json!({ "repo": "SplitFlow", "pull_number": 38, "wait_seconds": 181 }),
+        json!({ "repo": "SplitFlow", "pull_number": 38, "poll_interval_seconds": 0 }),
+        json!({ "repo": "SplitFlow", "pull_number": 38, "poll_interval_seconds": 61 }),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let resp = server
+            .call_tool(&session_id, 56050 + idx as u64, "gh_pr_wait_review", args)
+            .await;
+        assert_eq!(
+            resp["error"]["code"],
+            json!(-32602),
+            "invalid gh_pr_wait_review case #{idx} must return -32602, got {resp}"
+        );
+    }
+    assert!(
+        harness.read_log_lines().is_empty(),
+        "rejected gh_pr_wait_review calls must trigger 0 gh calls, got: {:?}",
+        harness.read_log_lines()
+    );
+
+    // 2. PR #38: poll 1 returns only id=901, poll 2 adds id=902 from chatgpt-codex-connector[bot]
+    let (status_match, match_rpc) = server
+        .mcp_rpc(
+            &session_id,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 56055,
+                "method": "tools/call",
+                "params": {
+                    "name": "gh_pr_wait_review",
+                    "arguments": {
+                        "repo": "SplitFlow",
+                        "pull_number": 38,
+                        "reviewer": "chatgpt-codex-connector",
+                        "since_review_id": 901,
+                        "wait_seconds": 5,
+                        "poll_interval_seconds": 1
+                    },
+                    "_meta": {
+                        "progressToken": "pr-wait-56-05"
+                    }
+                }
+            }),
+        )
+        .await;
+    assert_eq!(status_match, 200);
+    let match_res = unwrap_tool_ok_json(&match_rpc, "gh_pr_wait_review(match)");
+    assert_eq!(match_res["number"], json!(38));
+    assert_eq!(match_res["matched"], json!(true));
+    assert_eq!(match_res["timed_out"], json!(false));
+    assert_eq!(match_res["pr_closed"], json!(false));
+    assert_eq!(match_res["polls_executed"], json!(2));
+    assert_eq!(match_res["head_sha"], json!("head-sha-38"));
+    let matched_reviews = match_res["matched_reviews"].as_array().unwrap();
+    assert_eq!(matched_reviews.len(), 1);
+    assert_eq!(matched_reviews[0]["id"], json!(902));
+    assert_eq!(
+        matched_reviews[0]["user"],
+        json!("chatgpt-codex-connector[bot]")
+    );
+
+    // 3. PR #39: no matching review arrives within wait_seconds=1 -> timed_out=true
+    let timeout_res = unwrap_tool_ok_json(
+        &server
+            .call_tool(
+                &session_id,
+                56056,
+                "gh_pr_wait_review",
+                json!({
+                    "repo": "SplitFlow",
+                    "pull_number": 39,
+                    "wait_seconds": 1,
+                    "poll_interval_seconds": 1
+                }),
+            )
+            .await,
+        "gh_pr_wait_review(timeout)",
+    );
+    assert_eq!(timeout_res["matched"], json!(false));
+    assert_eq!(timeout_res["timed_out"], json!(true));
+    assert_eq!(timeout_res["pr_closed"], json!(false));
+
+    // 4. PR #40: already closed/merged -> exits immediately with pr_closed=true
+    let closed_res = unwrap_tool_ok_json(
+        &server
+            .call_tool(
+                &session_id,
+                56057,
+                "gh_pr_wait_review",
+                json!({
+                    "repo": "SplitFlow",
+                    "pull_number": 40,
+                    "wait_seconds": 5,
+                    "poll_interval_seconds": 1
+                }),
+            )
+            .await,
+        "gh_pr_wait_review(closed)",
+    );
+    assert_eq!(closed_res["matched"], json!(false));
+    assert_eq!(closed_res["timed_out"], json!(false));
+    assert_eq!(closed_res["pr_closed"], json!(true));
+    assert_eq!(closed_res["polls_executed"], json!(1));
 
     server.shutdown().await;
 }

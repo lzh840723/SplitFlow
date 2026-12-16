@@ -50,7 +50,7 @@
     {
       "name": "run_integration_probe",
       "channel": "local_verification",
-      "description": "Asynchronously run 0-Agy-token verification in the issue worktree: Stage 4a CLI test/build gates (runtime_kind='cli') or Stage 4b real application hosts (Electron + CDP, Headless Web, Backend) with optional interactive CDP action steps, collecting logs, error assertions, and screenshots. Returns job_id immediately.",
+      "description": "Asynchronously run 0-Agy-token verification in the issue worktree: Stage 4a CLI test/build gates (runtime_kind='cli') or Stage 4b real application hosts (Electron + CDP, Headless Web, Backend) with optional interactive CDP action steps, collecting logs, error assertions, and screenshots. Returns job_id immediately when wait_seconds=0, or waits up to wait_seconds (0..=180) and returns the JobSnapshot JSON directly.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -78,7 +78,21 @@
               "required": ["action"]
             }
           },
-          "capture_screenshots": { "type": "boolean", "default": true }
+          "capture_screenshots": { "type": "boolean", "default": true },
+          "wait_seconds": {
+            "type": "integer",
+            "default": 0,
+            "minimum": 0,
+            "maximum": 180,
+            "description": "Optional inline wait duration in seconds (0..=180). When 0, returns job_id immediately; when > 0, waits up to wait_seconds with MCP progress heartbeats and returns JobSnapshot JSON."
+          },
+          "tail_lines": {
+            "type": "integer",
+            "default": 40,
+            "minimum": 0,
+            "maximum": 200,
+            "description": "Maximum log tail lines included when wait_seconds > 0 (0..=200)."
+          }
         },
         "required": ["repo", "issue_number", "runtime_kind"]
       }
@@ -100,7 +114,7 @@
     {
       "name": "dispatch_coder_job",
       "channel": "focused_coding",
-      "description": "Asynchronously invoke the headless coding engine (default: Antigravity `agy -p`) inside the isolated issue worktree to author code and unit-test files only (full test suites and builds belong in run_integration_probe). Requires a frozen spec and explicit allowed_paths. Returns job_id immediately.",
+      "description": "Asynchronously invoke the headless coding engine (default: Antigravity `agy -p`) inside the isolated issue worktree to author code and unit-test files only (full test suites and builds belong in run_integration_probe). Requires a frozen spec and explicit allowed_paths. Returns job_id immediately when wait_seconds=0, or waits up to wait_seconds (0..=180) with optional Stage 4a CLI probe chaining (auto_run_cli_probe) and returns JobSnapshot JSON directly.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -118,6 +132,31 @@
           "model_hint": {
             "type": "string",
             "description": "Optional per-job model override (e.g. 'claude-opus-5-5-high' or 'gemini-4-neon-high'). When omitted on agy, uses SPLITFLOW_AGY_MODEL_CHAIN with quota preflight and 429 fallback."
+          },
+          "wait_seconds": {
+            "type": "integer",
+            "default": 0,
+            "minimum": 0,
+            "maximum": 180,
+            "description": "Optional inline wait duration in seconds (0..=180). When 0, returns job_id immediately; when > 0, waits up to wait_seconds with MCP progress heartbeats and returns JobSnapshot JSON."
+          },
+          "tail_lines": {
+            "type": "integer",
+            "default": 40,
+            "minimum": 0,
+            "maximum": 200,
+            "description": "Maximum log tail lines included when wait_seconds > 0 (0..=200)."
+          },
+          "auto_run_cli_probe": {
+            "type": "boolean",
+            "default": false,
+            "description": "When true (requires wait_seconds >= 1), automatically chains a Stage 4a CLI probe if the coder job finishes SUCCEEDED within the shared wait_seconds budget."
+          },
+          "cli_probe_scenarios": {
+            "type": "array",
+            "items": { "type": "string" },
+            "default": [],
+            "description": "Optional named CLI probe scenarios forwarded to routes_or_scenarios when auto_run_cli_probe=true."
           }
         },
         "required": ["repo", "issue_number", "spec_path", "allowed_paths", "instruction"]
@@ -136,8 +175,8 @@
             "type": "integer",
             "default": 0,
             "minimum": 0,
-            "maximum": 30,
-            "description": "Optional server-side long-poll duration in seconds (0..=30) before returning if the job is still QUEUED or RUNNING."
+            "maximum": 180,
+            "description": "Optional server-side long-poll duration in seconds (0..=180) with MCP progress heartbeats every 15s before returning if the job is still QUEUED or RUNNING."
           },
           "include_screenshots": {
             "type": "boolean",
@@ -239,13 +278,20 @@
     {
       "name": "gh_repo_read",
       "channel": "github_control_plane",
-      "description": "Read a repository text file (decoded UTF-8 inline) or list a directory at an optional git ref.",
+      "description": "Read a repository text file (decoded UTF-8 inline), list a directory, or batch-read up to 20 files via 'paths' at an optional git ref.",
       "inputSchema": {
         "type": "object",
         "properties": {
           "owner": { "type": "string" },
           "repo": { "type": "string" },
           "path": { "type": "string", "default": "" },
+          "paths": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 20,
+            "items": { "type": "string" },
+            "description": "Optional batch list of 1..=20 repository-relative file paths (mutually exclusive with non-empty 'path') sharing cumulative max_bytes budget."
+          },
           "ref_name": { "type": "string" },
           "max_bytes": { "type": "integer", "minimum": 1024, "maximum": 262144, "default": 131072 }
         },
@@ -331,6 +377,52 @@
           "commit_message": { "type": "string" },
           "expected_head_sha": { "type": "string" },
           "delete_branch": { "type": "boolean", "default": true }
+        },
+        "required": ["repo", "pull_number"]
+      }
+    },
+    {
+      "name": "gh_pr_wait_review",
+      "channel": "github_control_plane",
+      "description": "Block server-side up to wait_seconds (0..=180) polling a pull request for new reviews or inline review comments with optional reviewer and cursor filters, emitting MCP progress heartbeats between polls.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "owner": { "type": "string" },
+          "repo": { "type": "string" },
+          "pull_number": { "type": "integer", "minimum": 1 },
+          "reviewer": {
+            "type": "string",
+            "description": "Optional reviewer login filter (case-insensitive exact match, tolerating optional [bot] suffix)."
+          },
+          "since_review_id": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Match reviews with id > since_review_id."
+          },
+          "since_comment_id": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Match inline review comments with id > since_comment_id."
+          },
+          "since_timestamp": {
+            "type": "string",
+            "description": "Optional ISO-8601 UTC timestamp cursor used when since_review_id / since_comment_id is omitted."
+          },
+          "wait_seconds": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 180,
+            "default": 120,
+            "description": "Maximum server-side blocking wait duration in seconds (0..=180)."
+          },
+          "poll_interval_seconds": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 60,
+            "default": 15,
+            "description": "Polling interval in seconds between GitHub API checks (1..=60)."
+          }
         },
         "required": ["repo", "pull_number"]
       }

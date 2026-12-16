@@ -128,19 +128,19 @@ flowchart TB
 | **通道一：场地与门禁** | `workspace_prepare` | 同步 | 拉取远端分支，创建隔离 `git worktree`，按锁文件装依赖并执行前置门禁检查 |
 | **通道一：场地与门禁** | `workspace_inspect` | 同步（只读） | 查看本机 worktree 列表、当前 HEAD、`git diff --stat` 或读取指定本地日志文件尾部 |
 | **通道一：场地与门禁** | `workspace_cleanup` | 同步 | 验证代码已安全合入远端后，销毁对应临时 worktree 与分支，同步主干 |
-| **通道二：测试与构建门禁** | `run_integration_probe` | 异步 (`job_id`) | 0-Agy-Token 两段式验证：Stage 4a CLI 全量单测/构建门禁（`runtime_kind="cli"`，支持 `.splitflow/probe.json` 命名场景与 `package.json` 自动探测）→ Stage 4b 真实应用宿主（Electron CDP / Web / Backend）支持多步 CDP 交互剧本 `steps`（`wait_for`/`click`/`fill`/`press_key`/`assert_text`/`screenshot`）、冒烟断言、抓截图与全链路日志 |
+| **通道二：测试与构建门禁** | `run_integration_probe` | 异步 (`job_id`) / 可选内联首等 | 0-Agy-Token 两段式验证：Stage 4a CLI 全量单测/构建门禁（`runtime_kind="cli"`，支持 `.splitflow/probe.json` 命名场景与 `package.json` 自动探测）→ Stage 4b 真实应用宿主（Electron CDP / Web / Backend）支持多步 CDP 交互剧本 `steps`（`wait_for`/`click`/`fill`/`press_key`/`assert_text`/`screenshot`）、冒烟断言、抓截图与全链路日志；支持可选 `wait_seconds`（`0..=180`）与 `tail_lines`（`0..=200`）内联首等并直接返回 `JobSnapshot` |
 | **通道二：测试与画面** | `dispatch_local_gemini_gui` | 异步 (`job_id`) | （可选）通过 GUI 桥接驱动本机 `Gemini for macOS` 执行探索性画面交互测试并回收报告 |
-| **通道三：纯粹编码与控制** | `dispatch_coder_job` | 异步 (`job_id`) | 在指定隔离 worktree 中唤醒无头编码引擎（默认 `agy -p`）仅编写实现与单测源码（禁止全仓测试/打包），强制校验 `CoderTaskSpec::validate_contract()`；支持可选 `model_hint` 单次覆写，默认按 `SPLITFLOW_AGY_MODEL_CHAIN`（默认 `claude-opus-5-5-high,gemini-4-neon-high`）结合 `SPLITFLOW_AGY_USAGE_PREFLIGHT`（默认 `true`）执行 0-Token 额度预检与 429 / `RESOURCE_EXHAUSTED` 同 `job_id` 自动降级回退 |
-| **通道三：编码与控制** | `poll_job` | 同步 / 同回合长轮询 | 查询任意异步任务的运行状态、阶段进度、已修改文件清单、截图产物及尾部日志；推荐在同回合循环调用 `poll_job(wait_seconds=25, tail_lines=10)`（`wait_seconds` 支持 `0..=30`），并在 Stage 4b 终态开启 `include_screenshots=true`（`max_screenshots` 默认 `4`、上限 `10`）内联直传 MCP `ImageContent`（`image/png`）截图 |
+| **通道三：纯粹编码与控制** | `dispatch_coder_job` | 异步 (`job_id`) / 可选内联首等与链路触发 | 在指定隔离 worktree 中唤醒无头编码引擎（默认 `agy -p`）仅编写实现与单测源码（禁止全仓测试/打包），强制校验 `CoderTaskSpec::validate_contract()`；支持可选 `model_hint` 单次覆写，默认按 `SPLITFLOW_AGY_MODEL_CHAIN`（默认 `claude-opus-5-5-high,gemini-4-neon-high`）结合 `SPLITFLOW_AGY_USAGE_PREFLIGHT`（默认 `true`）执行 0-Token 额度预检与 429 / `RESOURCE_EXHAUSTED` 同 `job_id` 自动降级回退；支持可选 `wait_seconds`（`0..=180`）、`tail_lines`（`0..=200`）内联首等，以及 `auto_run_cli_probe=true` + `cli_probe_scenarios` 在编码成功终态后自动串联 Stage 4a CLI 探针 |
+| **通道三：编码与控制** | `poll_job` | 同步 / 同回合长轮询（进度心跳） | 查询任意异步任务的运行状态、阶段进度、已修改文件清单、截图产物及尾部日志；`wait_seconds` 支持 `0..=180`（内部 100ms 步进、`<200ms` 终态唤醒，每 15s 发送 SSE Keep-Alive 与 MCP `notifications/progress` 进度心跳），推荐同回合调用 `poll_job(wait_seconds=120, tail_lines=10)`，并在 Stage 4b 终态开启 `include_screenshots=true`（`max_screenshots` 默认 `4`、上限 `10`）内联直传 MCP `ImageContent`（`image/png`）截图 |
 | **通道三：编码与控制** | `stop_job` | 同步 | 向指定 `job_id` 的后台进程组发送 `SIGTERM`/`SIGKILL` 熔断中止，并清理残留测试子进程 |
 
 ### 5.1.1 可选单 MCP 模式：内置精简 GitHub 控制面（通道零 `gh_*`）
 
-在 `~/.splitflow/.env` 中开启 `SPLITFLOW_ENABLE_BUILTIN_GITHUB_TOOLS=true`（并确认本机 `gh auth status` 已登录、`SPLITFLOW_ALLOWED_GITHUB_OWNERS` / `SPLITFLOW_ALLOWED_GITHUB_USERS` 已配置白名单）后，`splitflowd` 会在 `tools/list` 中额外暴露 9 个精简 GitHub 工具（总计 17 个工具，完整 Schema 见 [`contracts/mcp-tools.schema.json`](contracts/mcp-tools.schema.json) 的 `optionalGithubTools`），并结合 MCP `InitializeResult.instructions` 自动引导手机端 Gemini 完成端到端闭环，无需再额外挂载独立的 GitHub MCP：
+在 `~/.splitflow/.env` 中开启 `SPLITFLOW_ENABLE_BUILTIN_GITHUB_TOOLS=true`（并确认本机 `gh auth status` 已登录、`SPLITFLOW_ALLOWED_GITHUB_OWNERS` / `SPLITFLOW_ALLOWED_GITHUB_USERS` 已配置白名单）后，`splitflowd` 会在 `tools/list` 中额外暴露 10 个精简 GitHub 工具（总计 18 个工具，完整 Schema 见 [`contracts/mcp-tools.schema.json`](contracts/mcp-tools.schema.json) 的 `optionalGithubTools`），并结合 MCP `InitializeResult.instructions` 自动引导手机端 Gemini 完成端到端闭环，无需再额外挂载独立的 GitHub MCP：
 
 - **Issue 管理**：`gh_issue_list`、`gh_issue_read`、`gh_issue_write`、`gh_issue_comment`
-- **仓库与原子推送**：`gh_repo_read`（直接内联解码 UTF-8 文本或列目录）、`gh_branch_push`（单次调用通过 Git Data API 原子建分支并提交多文件）
-- **PR 评审与合并**：`gh_pr_create`、`gh_pr_read`（一次聚合元数据 + Review + 截断保护 Diff）、`gh_pr_merge`（默认 Squash 并可选清理远端分支）
+- **仓库与原子推送**：`gh_repo_read`（直接内联解码 UTF-8 文本、列目录，或通过 `paths` 批量一次读取最多 20 个文件并共享 `max_bytes` 累积预算与单文件错误隔离）、`gh_branch_push`（单次调用通过 Git Data API 原子建分支并提交多文件）
+- **PR 评审与合并**：`gh_pr_create`、`gh_pr_read`（一次聚合元数据 + Review + 截断保护 Diff）、`gh_pr_wait_review`（服务端本地阻塞轮询 PR 新 Review / 行内评论，支持 `reviewer` 过滤（兼容 `[bot]` 后缀）、`since_review_id` / `since_comment_id` / `since_timestamp` 游标与 15s MCP 进度心跳，最长 `wait_seconds=180`）、`gh_pr_merge`（默认 Squash 并可选清理远端分支）
 
 ### 5.2 核心可插拔 Rust Traits (`splitflow-core::traits`)
 

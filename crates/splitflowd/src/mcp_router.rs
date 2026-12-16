@@ -1,5 +1,6 @@
 use std::future::{Future, IntoFuture};
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::{Request, State};
 use axum::http::header::{CONTENT_TYPE, ORIGIN};
@@ -123,6 +124,7 @@ pub fn build_router_with_oauth(
     http_config.cancellation_token = cancellation_token;
     http_config.legacy_session_mode = state.config.mcp_stateful_sessions;
     http_config.json_response = !state.config.mcp_stateful_sessions;
+    http_config.sse_keep_alive = Some(Duration::from_secs(15));
     http_config.allowed_hosts = build_allowed_hosts(&state.config);
     http_config.allowed_origins.clear();
 

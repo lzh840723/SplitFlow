@@ -35,8 +35,10 @@ pub use doctor::{
 };
 pub use github_tools::{
     build_github_tool_definitions, is_github_tool_name, validate_git_ref_or_branch,
-    validate_repo_name, validate_repo_relpath, GhCliControlPlane, GitHubControlPlaneAdapter,
-    GitHubToolError, GITHUB_TOOL_NAMES, GH_CLI_TIMEOUT_SECONDS,
+    validate_repo_name, validate_repo_relpath, GhCliControlPlane, GhProgressCallback,
+    GitHubControlPlaneAdapter, GitHubToolError, DEFAULT_PR_POLL_INTERVAL_SECONDS,
+    DEFAULT_PR_WAIT_SECONDS, GITHUB_TOOL_NAMES, GH_CLI_TIMEOUT_SECONDS, MAX_BATCH_REPO_READ_PATHS,
+    MAX_PR_POLL_INTERVAL_SECONDS, MAX_PR_WAIT_SECONDS,
 };
 pub use launchd::{render_launchd_plist, write_launchd_plist, xml_escape, LaunchdOptions};
 pub use livekit_tools::{
@@ -60,5 +62,6 @@ pub use tools::{
     RunIntegrationProbeArgs, SplitFlowMcpHandler, StopJobArgs, WireCoderEngine, WireRuntimeKind,
     WorkspaceCleanupArgs, WorkspaceInspectArgs, WorkspacePrepareArgs, DEFAULT_POLL_MAX_SCREENSHOTS,
     MAX_POLL_SCREENSHOTS_LIMIT, MAX_POLL_WAIT_SECONDS, MAX_SINGLE_SCREENSHOT_BYTES,
-    MAX_TOTAL_SCREENSHOT_BYTES, SPLITFLOW_MCP_INSTRUCTIONS,
+    MAX_TOTAL_SCREENSHOT_BYTES, POLL_STEP_MILLIS, PROGRESS_HEARTBEAT_INTERVAL_SECS,
+    SPLITFLOW_MCP_INSTRUCTIONS,
 };
