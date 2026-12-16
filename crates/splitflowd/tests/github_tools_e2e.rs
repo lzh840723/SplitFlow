@@ -3,7 +3,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -389,6 +389,53 @@ EOF
         printf '[[]]\n'
         exit 0
         ;;
+      GET:repos/lzh840723/SplitFlow/pulls/41)
+        COUNT_FILE="$STATE_DIR/pr41_pr_count"
+        COUNT=0
+        if [ -f "$COUNT_FILE" ]; then
+          COUNT="$(cat "$COUNT_FILE")"
+        fi
+        COUNT=$((COUNT + 1))
+        printf '%s' "$COUNT" > "$COUNT_FILE"
+        if [ "$COUNT" -lt 2 ]; then
+          printf '{"number":41,"title":"feat: slow subsequent poll PR","state":"open","merged":false,"mergeable":true,"mergeable_state":"clean","head":{"ref":"feat/41","sha":"head-sha-41","repo":{"full_name":"lzh840723/SplitFlow"}},"base":{"ref":"main"},"additions":1,"deletions":0,"changed_files":1,"html_url":"https://github.com/lzh840723/SplitFlow/pull/41","body":"Slow poll 2 test"}\n'
+          exit 0
+        else
+          exec sleep 5
+        fi
+        ;;
+      GET:repos/lzh840723/SplitFlow/pulls/41/reviews)
+        printf '[[{"id":941,"user":{"login":"other-reviewer"},"state":"COMMENTED","body":"Prior unmatched review","submitted_at":"2026-12-16T00:00:00Z"}]]\n'
+        exit 0
+        ;;
+      GET:repos/lzh840723/SplitFlow/pulls/41/comments)
+        printf '[[]]\n'
+        exit 0
+        ;;
+      GET:repos/lzh840723/SplitFlow/pulls/42)
+        COUNT_FILE="$STATE_DIR/pr42_pr_count"
+        COUNT=0
+        if [ -f "$COUNT_FILE" ]; then
+          COUNT="$(cat "$COUNT_FILE")"
+        fi
+        COUNT=$((COUNT + 1))
+        printf '%s' "$COUNT" > "$COUNT_FILE"
+        if [ "$COUNT" -lt 2 ]; then
+          printf '{"number":42,"title":"feat: error on subsequent poll PR","state":"open","merged":false,"mergeable":true,"mergeable_state":"clean","head":{"ref":"feat/42","sha":"head-sha-42","repo":{"full_name":"lzh840723/SplitFlow"}},"base":{"ref":"main"},"additions":1,"deletions":0,"changed_files":1,"html_url":"https://github.com/lzh840723/SplitFlow/pull/42","body":"Error on poll 2 test"}\n'
+          exit 0
+        else
+          echo "gh: Internal Server Error (HTTP 500)" >&2
+          exit 1
+        fi
+        ;;
+      GET:repos/lzh840723/SplitFlow/pulls/42/reviews)
+        printf '[[]]\n'
+        exit 0
+        ;;
+      GET:repos/lzh840723/SplitFlow/pulls/42/comments)
+        printf '[[]]\n'
+        exit 0
+        ;;
       DELETE:repos/lzh840723/SplitFlow/git/refs/heads/docs/34-dplan)
         exit 0
         ;;
@@ -437,6 +484,10 @@ struct GhTestServer {
 
 impl GhTestServer {
     async fn spawn(gh_bin: &Path) -> Self {
+        Self::spawn_with_gh_timeout(gh_bin, None).await
+    }
+
+    async fn spawn_with_gh_timeout(gh_bin: &Path, gh_timeout: Option<Duration>) -> Self {
         let env: BTreeMap<String, String> = BTreeMap::from([
             ("HOME".into(), "/Users/tester".into()),
             ("SPLITFLOW_HOST".into(), "127.0.0.1".into()),
@@ -462,8 +513,11 @@ impl GhTestServer {
         ]);
 
         let cfg = DaemonConfig::from_lookup(|k| env.get(k).cloned()).unwrap();
-        let gh_plane: Arc<dyn GitHubControlPlaneAdapter> =
-            Arc::new(GhCliControlPlane::new(&cfg));
+        let mut plane = GhCliControlPlane::new(&cfg);
+        if let Some(timeout) = gh_timeout {
+            plane = plane.with_timeout(timeout);
+        }
+        let gh_plane: Arc<dyn GitHubControlPlaneAdapter> = Arc::new(plane);
 
         let adapters = GatewayAdapters {
             auth_guard: Arc::new(StubAuthGuard),
@@ -1444,6 +1498,7 @@ async fn tc_56_05_gh_pr_wait_review_polling_and_filtering() {
     assert_eq!(timeout_res["matched"], json!(false));
     assert_eq!(timeout_res["timed_out"], json!(true));
     assert_eq!(timeout_res["pr_closed"], json!(false));
+    assert_eq!(timeout_res["polls_executed"], json!(1));
 
     // 4. PR #40: already closed/merged -> exits immediately with pr_closed=true
     let closed_res = unwrap_tool_ok_json(
@@ -1468,4 +1523,171 @@ async fn tc_56_05_gh_pr_wait_review_polling_and_filtering() {
     assert_eq!(closed_res["polls_executed"], json!(1));
 
     server.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Regression: gh_pr_wait_review Enforces Deadline Before Subsequent Polls (P2)
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn tc_56_07_gh_pr_wait_review_enforces_deadline_before_subsequent_poll() {
+    let harness = FakeGhHarness::new();
+    let server = GhTestServer::spawn(&harness.gh_bin).await;
+    let session_id = server.mcp_initialize().await;
+
+    let log_before = harness.read_log_lines().len();
+    let res = unwrap_tool_ok_json(
+        &server
+            .call_tool(
+                &session_id,
+                56070,
+                "gh_pr_wait_review",
+                json!({
+                    "repo": "SplitFlow",
+                    "pull_number": 39,
+                    "wait_seconds": 1,
+                    "poll_interval_seconds": 1
+                }),
+            )
+            .await,
+        "gh_pr_wait_review(deadline-before-poll2)",
+    );
+
+    assert_eq!(res["number"], json!(39));
+    assert_eq!(res["head_sha"], json!("head-sha-39"));
+    assert_eq!(res["matched"], json!(false));
+    assert_eq!(res["timed_out"], json!(true));
+    assert_eq!(res["pr_closed"], json!(false));
+    assert_eq!(res["polls_executed"], json!(1));
+
+    let added_logs = &harness.read_log_lines()[log_before..];
+    assert_eq!(
+        added_logs.len(),
+        3,
+        "must execute exactly 1 poll (3 gh API calls) and no extra poll after deadline, got: {added_logs:?}"
+    );
+
+    server.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Regression: gh_pr_wait_review Bounds Subsequent Polls by Remaining Budget (P2)
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn tc_56_08_gh_pr_wait_review_bounds_subsequent_poll_by_remaining_budget() {
+    let harness = FakeGhHarness::new();
+    let server = GhTestServer::spawn(&harness.gh_bin).await;
+    let session_id = server.mcp_initialize().await;
+
+    // 1. Poll #1 succeeds quickly with an unmatched review; poll #2 sleeps 5s.
+    //    With wait_seconds=2 and poll_interval_seconds=1, poll #2 must abort at
+    //    the 2s deadline and return last_fetched with timed_out=true.
+    let started = Instant::now();
+    let res = unwrap_tool_ok_json(
+        &server
+            .call_tool(
+                &session_id,
+                56080,
+                "gh_pr_wait_review",
+                json!({
+                    "repo": "SplitFlow",
+                    "pull_number": 41,
+                    "reviewer": "chatgpt-codex-connector",
+                    "wait_seconds": 2,
+                    "poll_interval_seconds": 1
+                }),
+            )
+            .await,
+        "gh_pr_wait_review(remaining-budget-bound)",
+    );
+    let elapsed = started.elapsed();
+
+    assert_eq!(res["number"], json!(41));
+    assert_eq!(res["head_sha"], json!("head-sha-41"));
+    assert_eq!(res["matched"], json!(false));
+    assert_eq!(res["timed_out"], json!(true));
+    assert_eq!(res["pr_closed"], json!(false));
+    assert_eq!(res["polls_executed"], json!(1));
+    let saved_reviews = res["reviews"].as_array().unwrap();
+    assert_eq!(saved_reviews.len(), 1);
+    assert_eq!(saved_reviews[0]["id"], json!(941));
+    assert!(
+        elapsed >= Duration::from_millis(1800) && elapsed < Duration::from_millis(3800),
+        "expected gh_pr_wait_review to return near 2s budget instead of blocking 5s+, elapsed={elapsed:?}"
+    );
+
+    let logs = harness.read_log_lines();
+    let pr41_view_calls = logs
+        .iter()
+        .filter(|l| l.contains("pulls/41 ") || l.ends_with("pulls/41\t"))
+        .count();
+    let pr41_reviews_calls = logs
+        .iter()
+        .filter(|l| l.contains("pulls/41/reviews"))
+        .count();
+    assert_eq!(
+        pr41_view_calls, 2,
+        "poll #2 should have attempted pulls/41 once before budget expiry: {logs:?}"
+    );
+    assert_eq!(
+        pr41_reviews_calls, 1,
+        "poll #2 must abort after pulls/41 budget expiry without calling pulls/41/reviews: {logs:?}"
+    );
+
+    // 2. Real gh non-zero exit error on subsequent poll still propagates (not masked as timed_out).
+    let err_resp = server
+        .call_tool(
+            &session_id,
+            56081,
+            "gh_pr_wait_review",
+            json!({
+                "repo": "SplitFlow",
+                "pull_number": 42,
+                "wait_seconds": 2,
+                "poll_interval_seconds": 1
+            }),
+        )
+        .await;
+    assert_eq!(
+        err_resp["result"]["isError"],
+        json!(true),
+        "real gh non-zero exit on poll #2 must propagate as tool error, got: {err_resp}"
+    );
+
+    server.shutdown().await;
+
+    // 3. When remaining >= self.timeout on a subsequent poll, self.timeout still propagates as an error.
+    let harness_timeout = FakeGhHarness::new();
+    let server_timeout =
+        GhTestServer::spawn_with_gh_timeout(&harness_timeout.gh_bin, Some(Duration::from_secs(1)))
+            .await;
+    let session_timeout = server_timeout.mcp_initialize().await;
+
+    let timeout_err_resp = server_timeout
+        .call_tool(
+            &session_timeout,
+            56082,
+            "gh_pr_wait_review",
+            json!({
+                "repo": "SplitFlow",
+                "pull_number": 41,
+                "reviewer": "chatgpt-codex-connector",
+                "wait_seconds": 5,
+                "poll_interval_seconds": 1
+            }),
+        )
+        .await;
+    assert_eq!(
+        timeout_err_resp["result"]["isError"],
+        json!(true),
+        "self.timeout expiration when remaining >= self.timeout must propagate as tool error, got: {timeout_err_resp}"
+    );
+    let err_text = timeout_err_resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        err_text.contains("timed out"),
+        "expected gh CLI timeout message, got: {err_text}"
+    );
+
+    server_timeout.shutdown().await;
 }

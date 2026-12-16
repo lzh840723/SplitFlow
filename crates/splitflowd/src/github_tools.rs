@@ -131,11 +131,32 @@ impl GhCliControlPlane {
         args: &[String],
         stdin_json: Option<&Value>,
     ) -> Result<GhCommandOutput, SplitFlowError> {
+        self.run_gh_raw_with_timeout(args, stdin_json, self.timeout)
+            .await
+    }
+
+    async fn run_gh_raw_with_timeout(
+        &self,
+        args: &[String],
+        stdin_json: Option<&Value>,
+        timeout: Duration,
+    ) -> Result<GhCommandOutput, SplitFlowError> {
+        self.run_gh_raw_inner(args, stdin_json, timeout)
+            .await
+            .map_err(GhExecError::into_splitflow_error)
+    }
+
+    async fn run_gh_raw_inner(
+        &self,
+        args: &[String],
+        stdin_json: Option<&Value>,
+        timeout: Duration,
+    ) -> Result<GhCommandOutput, GhExecError> {
         let stdin_bytes = match stdin_json {
             Some(val) => Some(serde_json::to_vec(val).map_err(|err| {
-                SplitFlowError::ContractViolation(format!(
+                GhExecError::Other(SplitFlowError::ContractViolation(format!(
                     "failed to serialize JSON stdin for gh CLI: {err}"
-                ))
+                )))
             })?),
             None => None,
         };
@@ -152,13 +173,12 @@ impl GhCliControlPlane {
             .kill_on_drop(true);
 
         let mut child = cmd.spawn().map_err(|err| {
-            SplitFlowError::ProcessSupervision(format!(
+            GhExecError::Other(SplitFlowError::ProcessSupervision(format!(
                 "failed to spawn gh CLI '{}': {err}",
                 self.gh_bin.display()
-            ))
+            )))
         })?;
 
-        let timeout = self.timeout;
         let output = tokio::time::timeout(timeout, async move {
             if let Some(bytes) = stdin_bytes {
                 if let Some(mut stdin) = child.stdin.take() {
@@ -170,14 +190,11 @@ impl GhCliControlPlane {
             child.wait_with_output().await
         })
         .await
-        .map_err(|_| {
-            SplitFlowError::ProcessSupervision(format!(
-                "gh CLI command timed out after {}s",
-                timeout.as_secs()
-            ))
-        })?
+        .map_err(|_| GhExecError::TimedOut(timeout))?
         .map_err(|err| {
-            SplitFlowError::ProcessSupervision(format!("failed waiting for gh CLI: {err}"))
+            GhExecError::Other(SplitFlowError::ProcessSupervision(format!(
+                "failed waiting for gh CLI: {err}"
+            )))
         })?;
 
         Ok(GhCommandOutput {
@@ -193,19 +210,54 @@ impl GhCliControlPlane {
         args: &[String],
         stdin_json: Option<&Value>,
     ) -> Result<Value, SplitFlowError> {
-        let out = self.run_gh_raw(args, stdin_json).await?;
-        if !out.success {
-            return Err(SplitFlowError::ProcessSupervision(format!(
-                "gh exited with code {:?}: {}",
-                out.exit_code,
-                summarize_gh_error(&out)
-            )));
+        self.run_gh_json_with_timeout(args, stdin_json, self.timeout)
+            .await
+    }
+
+    async fn run_gh_json_with_timeout(
+        &self,
+        args: &[String],
+        stdin_json: Option<&Value>,
+        timeout: Duration,
+    ) -> Result<Value, SplitFlowError> {
+        let out = self
+            .run_gh_raw_with_timeout(args, stdin_json, timeout)
+            .await?;
+        parse_gh_json_output(&out)
+    }
+
+    async fn run_gh_json_for_wait_poll(
+        &self,
+        args: &[String],
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<Option<Value>, GitHubToolError> {
+        let Some(deadline) = deadline else {
+            return self
+                .run_gh_json_with_timeout(args, None, self.timeout)
+                .await
+                .map(Some)
+                .map_err(GitHubToolError::Domain);
+        };
+
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Ok(None);
         }
-        serde_json::from_str(&out.stdout).map_err(|err| {
-            SplitFlowError::ProcessSupervision(format!(
-                "failed to parse JSON output from gh CLI: {err}"
-            ))
-        })
+
+        if remaining < self.timeout {
+            match self.run_gh_raw_inner(args, None, remaining).await {
+                Ok(out) => parse_gh_json_output(&out)
+                    .map(Some)
+                    .map_err(GitHubToolError::Domain),
+                Err(GhExecError::TimedOut(_)) => Ok(None),
+                Err(GhExecError::Other(err)) => Err(GitHubToolError::Domain(err)),
+            }
+        } else {
+            self.run_gh_json_with_timeout(args, None, self.timeout)
+                .await
+                .map(Some)
+                .map_err(GitHubToolError::Domain)
+        }
     }
 
     async fn handle_issue_list(&self, raw: Value) -> Result<Value, GitHubToolError> {
@@ -1210,6 +1262,22 @@ impl GhCliControlPlane {
         repo: &str,
         pull_number: u64,
     ) -> Result<(Vec<Value>, Vec<Value>), GitHubToolError> {
+        let Some(pair) = self
+            .fetch_pr_reviews_and_comments_with_deadline(owner, repo, pull_number, None)
+            .await?
+        else {
+            unreachable!("unbounded PR review fetch cannot expire a wait deadline")
+        };
+        Ok(pair)
+    }
+
+    async fn fetch_pr_reviews_and_comments_with_deadline(
+        &self,
+        owner: &str,
+        repo: &str,
+        pull_number: u64,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<Option<(Vec<Value>, Vec<Value>)>, GitHubToolError> {
         let reviews_args = vec![
             "api".to_owned(),
             format!("repos/{owner}/{repo}/pulls/{pull_number}/reviews"),
@@ -1218,10 +1286,12 @@ impl GhCliControlPlane {
             "--paginate".to_owned(),
             "--slurp".to_owned(),
         ];
-        let reviews_raw = self
-            .run_gh_json(&reviews_args, None)
-            .await
-            .map_err(GitHubToolError::Domain)?;
+        let Some(reviews_raw) = self
+            .run_gh_json_for_wait_poll(&reviews_args, deadline)
+            .await?
+        else {
+            return Ok(None);
+        };
         let reviews: Vec<Value> = flatten_paginated_json_array(reviews_raw)
             .into_iter()
             .map(|r| {
@@ -1243,10 +1313,12 @@ impl GhCliControlPlane {
             "--paginate".to_owned(),
             "--slurp".to_owned(),
         ];
-        let comments_raw = self
-            .run_gh_json(&comments_args, None)
-            .await
-            .map_err(GitHubToolError::Domain)?;
+        let Some(comments_raw) = self
+            .run_gh_json_for_wait_poll(&comments_args, deadline)
+            .await?
+        else {
+            return Ok(None);
+        };
         let review_comments: Vec<Value> = flatten_paginated_json_array(comments_raw)
             .into_iter()
             .map(|c| {
@@ -1261,7 +1333,7 @@ impl GhCliControlPlane {
             })
             .collect();
 
-        Ok((reviews, review_comments))
+        Ok(Some((reviews, review_comments)))
     }
 
     async fn handle_pr_wait_review(
@@ -1326,9 +1398,20 @@ impl GhCliControlPlane {
         let heartbeat_chunk = Duration::from_secs(PR_WAIT_HEARTBEAT_INTERVAL_SECS);
         let total_wait = Some(args.wait_seconds as f64);
         let mut polls_executed: u64 = 0;
+        let mut last_fetched: Option<PrWaitFetchedState> = None;
 
         loop {
-            polls_executed += 1;
+            let poll_deadline = if last_fetched.is_some() {
+                if tokio::time::Instant::now() >= deadline {
+                    return Ok(last_fetched
+                        .take()
+                        .expect("last_fetched checked above")
+                        .into_timed_out_response(args.pull_number, started));
+                }
+                Some(deadline)
+            } else {
+                None
+            };
 
             let pr_args = vec![
                 "api".to_owned(),
@@ -1336,14 +1419,32 @@ impl GhCliControlPlane {
                 "--method".to_owned(),
                 "GET".to_owned(),
             ];
-            let pr = self
-                .run_gh_json(&pr_args, None)
-                .await
-                .map_err(GitHubToolError::Domain)?;
+            let Some(pr) = self
+                .run_gh_json_for_wait_poll(&pr_args, poll_deadline)
+                .await?
+            else {
+                return Ok(last_fetched
+                    .take()
+                    .expect("budget expiry only occurs on subsequent polls")
+                    .into_timed_out_response(args.pull_number, started));
+            };
 
-            let (reviews, review_comments) = self
-                .fetch_pr_reviews_and_comments(&owner, &repo, args.pull_number)
-                .await?;
+            let Some((reviews, review_comments)) = self
+                .fetch_pr_reviews_and_comments_with_deadline(
+                    &owner,
+                    &repo,
+                    args.pull_number,
+                    poll_deadline,
+                )
+                .await?
+            else {
+                return Ok(last_fetched
+                    .take()
+                    .expect("budget expiry only occurs on subsequent polls")
+                    .into_timed_out_response(args.pull_number, started));
+            };
+
+            polls_executed += 1;
 
             let matched_reviews: Vec<Value> = reviews
                 .iter()
@@ -1406,29 +1507,29 @@ impl GhCliControlPlane {
                 && (args.wait_seconds == 0 || tokio::time::Instant::now() >= deadline);
 
             if is_matched || is_pr_closed || is_timed_out {
-                let elapsed_ms = started.elapsed().as_millis() as u64;
-                return Ok(json!({
-                    "number": pr.get("number").cloned().unwrap_or_else(|| json!(args.pull_number)),
-                    "state": pr.get("state").cloned().unwrap_or(Value::Null),
-                    "merged": pr.get("merged").cloned().unwrap_or_else(|| json!(false)),
-                    "mergeable": pr.get("mergeable").cloned().unwrap_or(Value::Null),
-                    "mergeable_state": pr.get("mergeable_state").cloned().unwrap_or(Value::Null),
-                    "head_sha": pr
-                        .get("head")
-                        .and_then(|h| h.get("sha"))
-                        .cloned()
-                        .unwrap_or(Value::Null),
-                    "matched": is_matched,
-                    "timed_out": is_timed_out,
-                    "pr_closed": is_pr_closed,
-                    "polls_executed": polls_executed,
-                    "elapsed_ms": elapsed_ms,
-                    "matched_reviews": matched_reviews,
-                    "matched_review_comments": matched_review_comments,
-                    "reviews": reviews,
-                    "review_comments": review_comments,
-                }));
+                return Ok(build_pr_wait_review_response(
+                    args.pull_number,
+                    &pr,
+                    reviews,
+                    review_comments,
+                    matched_reviews,
+                    matched_review_comments,
+                    is_matched,
+                    is_pr_closed,
+                    is_timed_out,
+                    polls_executed,
+                    started,
+                ));
             }
+
+            last_fetched = Some(PrWaitFetchedState {
+                pr,
+                reviews,
+                review_comments,
+                matched_reviews,
+                matched_review_comments,
+                polls_executed,
+            });
 
             let now = tokio::time::Instant::now();
             let remaining_total = deadline.saturating_duration_since(now);
@@ -1448,10 +1549,18 @@ impl GhCliControlPlane {
             }
 
             while !remaining_sleep.is_zero() {
-                let chunk = std::cmp::min(remaining_sleep, heartbeat_chunk);
+                let remaining_until_deadline =
+                    deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining_until_deadline.is_zero() {
+                    break;
+                }
+                let chunk = std::cmp::min(
+                    std::cmp::min(remaining_sleep, remaining_until_deadline),
+                    heartbeat_chunk,
+                );
                 tokio::time::sleep(chunk).await;
                 remaining_sleep = remaining_sleep.saturating_sub(chunk);
-                if !remaining_sleep.is_zero() {
+                if !remaining_sleep.is_zero() && tokio::time::Instant::now() < deadline {
                     if let Some(ref cb) = progress {
                         let elapsed_secs = started.elapsed().as_secs_f64();
                         cb(
@@ -1465,6 +1574,13 @@ impl GhCliControlPlane {
                         .await;
                     }
                 }
+            }
+
+            if tokio::time::Instant::now() >= deadline {
+                return Ok(last_fetched
+                    .take()
+                    .expect("last_fetched saved before sleeping")
+                    .into_timed_out_response(args.pull_number, started));
             }
         }
     }
@@ -1536,6 +1652,103 @@ fn is_timestamp_after(candidate: &str, cursor: &str) -> bool {
         (Ok(c_dt), Ok(cur_dt)) => c_dt > cur_dt,
         _ => candidate > cursor,
     }
+}
+
+struct PrWaitFetchedState {
+    pr: Value,
+    reviews: Vec<Value>,
+    review_comments: Vec<Value>,
+    matched_reviews: Vec<Value>,
+    matched_review_comments: Vec<Value>,
+    polls_executed: u64,
+}
+
+impl PrWaitFetchedState {
+    fn into_timed_out_response(self, pull_number: u64, started: tokio::time::Instant) -> Value {
+        build_pr_wait_review_response(
+            pull_number,
+            &self.pr,
+            self.reviews,
+            self.review_comments,
+            self.matched_reviews,
+            self.matched_review_comments,
+            false,
+            false,
+            true,
+            self.polls_executed,
+            started,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_pr_wait_review_response(
+    pull_number: u64,
+    pr: &Value,
+    reviews: Vec<Value>,
+    review_comments: Vec<Value>,
+    matched_reviews: Vec<Value>,
+    matched_review_comments: Vec<Value>,
+    is_matched: bool,
+    is_pr_closed: bool,
+    is_timed_out: bool,
+    polls_executed: u64,
+    started: tokio::time::Instant,
+) -> Value {
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    json!({
+        "number": pr.get("number").cloned().unwrap_or_else(|| json!(pull_number)),
+        "state": pr.get("state").cloned().unwrap_or(Value::Null),
+        "merged": pr.get("merged").cloned().unwrap_or_else(|| json!(false)),
+        "mergeable": pr.get("mergeable").cloned().unwrap_or(Value::Null),
+        "mergeable_state": pr.get("mergeable_state").cloned().unwrap_or(Value::Null),
+        "head_sha": pr
+            .get("head")
+            .and_then(|h| h.get("sha"))
+            .cloned()
+            .unwrap_or(Value::Null),
+        "matched": is_matched,
+        "timed_out": is_timed_out,
+        "pr_closed": is_pr_closed,
+        "polls_executed": polls_executed,
+        "elapsed_ms": elapsed_ms,
+        "matched_reviews": matched_reviews,
+        "matched_review_comments": matched_review_comments,
+        "reviews": reviews,
+        "review_comments": review_comments,
+    })
+}
+
+enum GhExecError {
+    TimedOut(Duration),
+    Other(SplitFlowError),
+}
+
+impl GhExecError {
+    fn into_splitflow_error(self) -> SplitFlowError {
+        match self {
+            Self::TimedOut(timeout) => SplitFlowError::ProcessSupervision(format!(
+                "gh CLI command timed out after {}s",
+                timeout.as_secs()
+            )),
+            Self::Other(err) => err,
+        }
+    }
+}
+
+fn parse_gh_json_output(out: &GhCommandOutput) -> Result<Value, SplitFlowError> {
+    if !out.success {
+        return Err(SplitFlowError::ProcessSupervision(format!(
+            "gh exited with code {:?}: {}",
+            out.exit_code,
+            summarize_gh_error(out)
+        )));
+    }
+    serde_json::from_str(&out.stdout).map_err(|err| {
+        SplitFlowError::ProcessSupervision(format!(
+            "failed to parse JSON output from gh CLI: {err}"
+        ))
+    })
 }
 
 struct GhCommandOutput {
