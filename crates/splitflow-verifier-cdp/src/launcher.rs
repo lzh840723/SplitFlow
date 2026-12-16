@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde_json::Value;
 use splitflow_core::{
-    AppRuntimeKind, IntegrationProbeSpec, ProbeActionKind, SplitFlowError, SplitFlowResult,
+    AppRuntimeKind, IntegrationProbeSpec, ProbeActionKind, ProbeActionStep, SplitFlowError,
+    SplitFlowResult,
 };
 use url::Url;
 
@@ -1135,6 +1136,7 @@ async fn run_web_probe(
             }
         }
     } else {
+        let mut last_route_url: Option<Url> = None;
         if !spec.routes_or_scenarios.is_empty() {
             let mut urls = Vec::with_capacity(spec.routes_or_scenarios.len());
             for route in &spec.routes_or_scenarios {
@@ -1147,6 +1149,7 @@ async fn run_web_probe(
                     }
                 }
             }
+            last_route_url = urls.last().cloned();
 
             for (idx, nav_url) in urls.iter().enumerate() {
                 if let Some((label, code)) =
@@ -1180,16 +1183,19 @@ async fn run_web_probe(
                     }
                 }
             }
-        } else {
-            // Load initial base_url on each instance whose first targeted step is not Navigate (`DD-39-2`).
+        }
+
+        if output.failure_reason.is_none() {
+            // Load initial target URL on every peer that has not yet navigated (`inst_idx > 0`,
+            // or `inst_idx == 0 && spec.routes_or_scenarios.is_empty()`) and is targeted by at
+            // least one step whose first targeted step is not Navigate (`DD-39-2`, `DD-59-4`).
+            let peer_initial_url = last_route_url.as_ref().unwrap_or(&base_url);
             for (inst_idx, inst) in sessions.iter().enumerate() {
-                let first_step_is_nav = spec
-                    .steps
-                    .iter()
-                    .find(|s| s.instance.unwrap_or(0) as usize == inst_idx)
-                    .map(|s| s.action == ProbeActionKind::Navigate)
-                    .unwrap_or(false);
-                if first_step_is_nav {
+                if !web_peer_needs_initial_load(
+                    inst_idx,
+                    !spec.routes_or_scenarios.is_empty(),
+                    &spec.steps,
+                ) {
                     continue;
                 }
                 if let Some((label, code)) =
@@ -1198,14 +1204,14 @@ async fn run_web_probe(
                 {
                     output.exit_code = code;
                     output.failure_reason = Some(format!(
-                        "{label} exited unexpectedly before '{base_url}' (exit_code={code:?})"
+                        "{label} exited unexpectedly before '{peer_initial_url}' (exit_code={code:?})"
                     ));
                     break;
                 }
                 if let Err(err) = inst
                     .session
                     .visit_and_capture(
-                        base_url.as_str(),
+                        peer_initial_url.as_str(),
                         false,
                         &layout.screenshots_dir,
                         0,
@@ -1241,6 +1247,23 @@ async fn run_web_probe(
 
     collect_cdp_sessions_telemetry(&sessions, &mut output);
     Ok(output)
+}
+
+/// Determine whether Web peer `inst_idx` needs an automatic initial page load before
+/// `execute_cdp_steps` runs (`DD-39-2`, `DD-59-4`).
+pub(crate) fn web_peer_needs_initial_load(
+    inst_idx: usize,
+    has_routes_or_scenarios: bool,
+    steps: &[ProbeActionStep],
+) -> bool {
+    if inst_idx == 0 && has_routes_or_scenarios {
+        return false;
+    }
+    steps
+        .iter()
+        .find(|s| s.instance.unwrap_or(0) as usize == inst_idx)
+        .map(|s| s.action != ProbeActionKind::Navigate)
+        .unwrap_or(false)
 }
 
 #[allow(clippy::too_many_arguments)]

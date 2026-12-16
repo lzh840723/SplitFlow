@@ -3894,7 +3894,7 @@ process.stdout.write(JSON.stringify(out));
                             "ok": state.assert_eval_ok,
                             "actual": state.assert_eval_observed
                         })
-                    } else if decl == cdp_client::JS_DRAG_ELEMENT {
+                    } else if decl == cdp_client::JS_LOCATE_DRAG_START {
                         let args = params.get("arguments").and_then(Value::as_array);
                         let dx = args
                             .and_then(|a| a.get(1))
@@ -3911,8 +3911,7 @@ process.stdout.write(JSON.stringify(out));
                             "startX": 100.0,
                             "startY": 200.0,
                             "endX": 100.0 + dx,
-                            "endY": 200.0 + dy,
-                            "steps": 5
+                            "endY": 200.0 + dy
                         })
                     } else if decl == cdp_client::JS_HOVER_ELEMENT
                         || decl == cdp_client::JS_DBLCLICK_ELEMENT
@@ -3955,19 +3954,20 @@ process.stdout.write(JSON.stringify(out));
 
     #[tokio::test]
     async fn tc59_03_new_step_primitives_js_helpers_and_cdp_execution() {
-        // 1) Execute JS_DBLCLICK_ELEMENT, JS_HOVER_ELEMENT, JS_DRAG_ELEMENT, JS_ASSERT_EVAL in Node.
+        // 1) Execute JS_DBLCLICK_ELEMENT, JS_HOVER_ELEMENT, JS_DRAG_ELEMENT, JS_LOCATE_DRAG_START, JS_ASSERT_EVAL in Node.
         let harness = format!(
             r#"
 (async () => {{
   const dblclickFn = ({dblclick_js});
   const hoverFn = ({hover_js});
   const dragFn = ({drag_js});
+  const locateDragFn = ({locate_drag_js});
   const assertEvalFn = ({assert_eval_js});
 
   globalThis.window = {{
     __READY__: true,
     __STATE__: 'loading',
-    getComputedStyle: () => ({{ display: 'block', visibility: 'visible', opacity: '1' }}),
+    getComputedStyle: (el) => el._style ?? ({{ display: 'block', visibility: 'visible', opacity: '1' }}),
   }};
 
   class FakeEvent {{
@@ -3984,11 +3984,12 @@ process.stdout.write(JSON.stringify(out));
     nodeType: 1,
     parentElement: null,
     disabled: false,
+    scrolled: false,
     events: [],
     getBoundingClientRect: () => ({{ left, top, width, height }}),
     getClientRects: () => [{{ left, top, width, height }}],
     matches: () => false,
-    scrollIntoView() {{}},
+    scrollIntoView() {{ this.scrolled = true; }},
     dispatchEvent(ev) {{
       this.events.push({{
         type: ev.type,
@@ -4000,13 +4001,22 @@ process.stdout.write(JSON.stringify(out));
     }},
   }});
 
-  const dragEl = mkEl(100, 200, 40, 20); // center = (120, 210)
-  const dblEl = mkEl(10, 20, 60, 40);    // center = (40, 40)
-  const hoverEl = mkEl(50, 50, 20, 20);  // center = (60, 60)
+  const dragEl = mkEl(100, 200, 40, 20);   // center = (120, 210)
+  const locateEl = mkEl(100, 200, 40, 20); // center = (120, 210)
+  const hiddenParent = {{ nodeType: 1, parentElement: null, _style: {{ display: 'none', visibility: 'visible', opacity: '1' }} }};
+  const hiddenChildEl = mkEl(10, 10, 20, 20);
+  hiddenChildEl.parentElement = hiddenParent;
+  const disabledEl = mkEl(10, 10, 20, 20);
+  disabledEl.disabled = true;
+  const dblEl = mkEl(10, 20, 60, 40);      // center = (40, 40)
+  const hoverEl = mkEl(50, 50, 20, 20);    // center = (60, 60)
   const evalEl = {{ dataset: {{ status: 'playing' }} }};
 
   const elements = {{
     '#drag': dragEl,
+    '#locate-drag': locateEl,
+    '#hidden-child': hiddenChildEl,
+    '#disabled-drag': disabledEl,
     '#dbl': dblEl,
     '#hover': hoverEl,
     '#deck': evalEl,
@@ -4016,6 +4026,10 @@ process.stdout.write(JSON.stringify(out));
   }};
 
   const dragRes = await dragFn('#drag', 50, -25, 5, 0);
+  const locateRes = locateDragFn('#locate-drag', 50, -25);
+  const locateNotFound = locateDragFn('#missing-drag', 10, 10);
+  const locateHidden = locateDragFn('#hidden-child', 10, 10);
+  const locateDisabled = locateDragFn('#disabled-drag', 10, 10);
   const dblRes = dblclickFn('#dbl');
   const hoverRes = hoverFn('#hover');
   const evalPass = await assertEvalFn(null, 'window.__READY__ === true');
@@ -4026,6 +4040,12 @@ process.stdout.write(JSON.stringify(out));
   process.stdout.write(JSON.stringify({{
     dragRes,
     dragEvents: dragEl.events,
+    locateRes,
+    locateScrolled: locateEl.scrolled,
+    locateEvents: locateEl.events,
+    locateNotFound,
+    locateHidden,
+    locateDisabled,
     dblRes,
     dblEvents: dblEl.events,
     hoverRes,
@@ -4040,6 +4060,7 @@ process.stdout.write(JSON.stringify(out));
             dblclick_js = cdp_client::JS_DBLCLICK_ELEMENT,
             hover_js = cdp_client::JS_HOVER_ELEMENT,
             drag_js = cdp_client::JS_DRAG_ELEMENT,
+            locate_drag_js = cdp_client::JS_LOCATE_DRAG_START,
             assert_eval_js = cdp_client::JS_ASSERT_EVAL,
         );
 
@@ -4049,6 +4070,30 @@ process.stdout.write(JSON.stringify(out));
             assert_eq!(out["dragRes"]["startY"].as_f64(), Some(210.0));
             assert_eq!(out["dragRes"]["endX"].as_f64(), Some(170.0));
             assert_eq!(out["dragRes"]["endY"].as_f64(), Some(185.0));
+
+            assert_eq!(out["locateRes"]["ok"], json!(true));
+            assert_eq!(out["locateRes"]["startX"].as_f64(), Some(120.0));
+            assert_eq!(out["locateRes"]["startY"].as_f64(), Some(210.0));
+            assert_eq!(out["locateRes"]["endX"].as_f64(), Some(170.0));
+            assert_eq!(out["locateRes"]["endY"].as_f64(), Some(185.0));
+            assert_eq!(out["locateScrolled"], json!(true));
+            assert_eq!(
+                out["locateEvents"].as_array().unwrap().len(),
+                0,
+                "JS_LOCATE_DRAG_START must NOT dispatch any DOM pointer/mouse events"
+            );
+            assert_eq!(
+                out["locateNotFound"],
+                json!({ "ok": false, "reason": "not_found" })
+            );
+            assert_eq!(
+                out["locateHidden"],
+                json!({ "ok": false, "reason": "not_visible" })
+            );
+            assert_eq!(
+                out["locateDisabled"],
+                json!({ "ok": false, "reason": "disabled" })
+            );
 
             let drag_events = out["dragEvents"].as_array().unwrap();
             let drag_types: Vec<&str> = drag_events
@@ -4195,19 +4240,42 @@ process.stdout.write(JSON.stringify(out));
         );
 
         let m_evs = mouse_evs.lock().unwrap().clone();
-        assert_eq!(m_evs[0]["type"], json!("mousePressed"));
         assert_eq!(
-            m_evs
-                .iter()
-                .filter(|e| e["type"] == json!("mouseMoved"))
-                .count(),
-            6 // 5 drag mouseMoved + 1 hover mouseMoved
+            m_evs.len(),
+            8,
+            "expected 1 mousePressed + 5 drag mouseMoved + 1 mouseReleased + 1 hover mouseMoved, got {m_evs:?}"
         );
-        assert!(m_evs.iter().any(|e| e["type"] == json!("mouseReleased")));
+        assert_eq!(m_evs[0]["type"], json!("mousePressed"));
+        assert_eq!(m_evs[0]["x"].as_f64(), Some(100.0));
+        assert_eq!(m_evs[0]["y"].as_f64(), Some(200.0));
+        for ev in &m_evs[1..=5] {
+            assert_eq!(ev["type"], json!("mouseMoved"));
+        }
+        assert_eq!(m_evs[5]["x"].as_f64(), Some(150.0));
+        assert_eq!(m_evs[5]["y"].as_f64(), Some(190.0));
+        assert_eq!(m_evs[6]["type"], json!("mouseReleased"));
+        assert_eq!(m_evs[6]["x"].as_f64(), Some(150.0));
+        assert_eq!(m_evs[6]["y"].as_f64(), Some(190.0));
+        assert_eq!(m_evs[7]["type"], json!("mouseMoved"));
 
+        let t1 = t1_calls.lock().unwrap().clone();
         assert!(
-            !t1_calls.lock().unwrap().is_empty(),
+            !t1.is_empty(),
             "expected calls on target #1 before switch_window"
+        );
+        assert!(
+            t1.iter().any(|c| {
+                c["functionDeclaration"].as_str() == Some(cdp_client::JS_LOCATE_DRAG_START)
+                    && c["arguments"][0]["value"] == json!("#platter")
+                    && c["arguments"][1]["value"] == json!(50.0)
+                    && c["arguments"][2]["value"] == json!(-10.0)
+            }),
+            "expected CdpSession::drag_element to call JS_LOCATE_DRAG_START, got {t1:?}"
+        );
+        assert!(
+            !t1.iter()
+                .any(|c| c["functionDeclaration"].as_str() == Some(cdp_client::JS_DRAG_ELEMENT)),
+            "CdpSession::drag_element must NOT invoke JS_DRAG_ELEMENT (would duplicate drag gesture)"
         );
         let t2 = t2_calls.lock().unwrap().clone();
         assert!(
@@ -4448,6 +4516,365 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
         assert!(!job_dir.join("profile-1").exists());
         assert!(!job_dir.join("tmp-0").exists());
         assert!(!job_dir.join("tmp-1").exists());
+        assert_worktree_git_clean(&fixture.linked_worktree);
+
+        // Subcase B: Unit-verify multi-peer Web initialization decision table (`web_peer_needs_initial_load`)
+        // and verify `JS_LOCATE_DRAG_START` is side-effect-free.
+        assert!(
+            cdp_client::JS_LOCATE_DRAG_START.contains("scrollIntoView")
+                && cdp_client::JS_LOCATE_DRAG_START.contains(":disabled")
+                && !cdp_client::JS_LOCATE_DRAG_START.contains("dispatchEvent"),
+            "JS_LOCATE_DRAG_START must mirror visibility/disabled/scroll checks without dispatching DOM events"
+        );
+
+        let steps_peer0_click_peer1_click = vec![
+            ProbeActionStep {
+                selector: Some("#host-btn".into()),
+                instance: Some(0),
+                ..make_step(ProbeActionKind::Click)
+            },
+            ProbeActionStep {
+                selector: Some("#guest-btn".into()),
+                instance: Some(1),
+                ..make_step(ProbeActionKind::Click)
+            },
+        ];
+        // When routes_or_scenarios is non-empty: peer 0 already navigated; peer 1 must auto-load last_route_url.
+        assert!(!launcher::web_peer_needs_initial_load(
+            0,
+            true,
+            &steps_peer0_click_peer1_click
+        ));
+        assert!(launcher::web_peer_needs_initial_load(
+            1,
+            true,
+            &steps_peer0_click_peer1_click
+        ));
+        // When routes_or_scenarios is empty: both targeted peers need initial base_url load.
+        assert!(launcher::web_peer_needs_initial_load(
+            0,
+            false,
+            &steps_peer0_click_peer1_click
+        ));
+        assert!(launcher::web_peer_needs_initial_load(
+            1,
+            false,
+            &steps_peer0_click_peer1_click
+        ));
+
+        let steps_peer1_starts_with_nav = vec![
+            ProbeActionStep {
+                selector: Some("#host-btn".into()),
+                instance: Some(0),
+                ..make_step(ProbeActionKind::Click)
+            },
+            ProbeActionStep {
+                route: Some("/guest".into()),
+                instance: Some(1),
+                ..make_step(ProbeActionKind::Navigate)
+            },
+            ProbeActionStep {
+                selector: Some("#guest-btn".into()),
+                instance: Some(1),
+                ..make_step(ProbeActionKind::Click)
+            },
+        ];
+        assert!(!launcher::web_peer_needs_initial_load(
+            1,
+            true,
+            &steps_peer1_starts_with_nav
+        ));
+        assert!(!launcher::web_peer_needs_initial_load(
+            1,
+            false,
+            &steps_peer1_starts_with_nav
+        ));
+
+        // Untargeted peer 1 must NOT be preloaded needlessly.
+        let steps_only_peer0 = vec![ProbeActionStep {
+            selector: Some("#host-btn".into()),
+            instance: Some(0),
+            ..make_step(ProbeActionKind::Click)
+        }];
+        assert!(!launcher::web_peer_needs_initial_load(
+            1,
+            true,
+            &steps_only_peer0
+        ));
+        assert!(!launcher::web_peer_needs_initial_load(
+            1,
+            false,
+            &steps_only_peer0
+        ));
+
+        // Subcase C: End-to-end multi-instance Web probe with non-empty `routes_or_scenarios`
+        // proves peer 1 automatically loads `last_route_url` before its first non-Navigate step.
+        let web_witness_dir = witness_tmp.path().join("web_witness");
+        fs::create_dir_all(&web_witness_dir).unwrap();
+        let mock_chromium = witness_tmp.path().join("mock_chromium.py");
+        fs::write(
+            &mock_chromium,
+            format!(
+                r#"#!/usr/bin/env python3
+import base64, hashlib, json, os, socket, struct, sys, threading
+
+port = None
+for arg in sys.argv[1:]:
+    if arg.startswith("--remote-debugging-port="):
+        port = int(arg.split("=", 1)[1])
+inst_idx = os.environ.get("SPLITFLOW_INSTANCE_INDEX", "0")
+witness_path = os.path.join({web_witness_dir:?}, f"web_inst_{{inst_idx}}.json")
+png_b64 = {png_b64:?}
+
+state = {{
+    "pid": os.getpid(),
+    "inst": inst_idx,
+    "navigated_urls": [],
+    "events": [],
+    "current_href": "about:blank",
+}}
+lock = threading.Lock()
+
+def flush_state():
+    with open(witness_path, "w") as f:
+        json.dump(state, f)
+
+flush_state()
+
+def recv_exact(conn, n):
+    buf = b""
+    while len(buf) < n:
+        chunk = conn.recv(n - len(buf))
+        if not chunk:
+            return None
+        buf += chunk
+    return buf
+
+def ws_send_text(conn, text):
+    payload = text.encode("utf-8")
+    n = len(payload)
+    if n < 126:
+        header = bytes([0x81, n])
+    elif n < 65536:
+        header = bytes([0x81, 126]) + struct.pack("!H", n)
+    else:
+        header = bytes([0x81, 127]) + struct.pack("!Q", n)
+    conn.sendall(header + payload)
+
+def ws_recv_frame(conn):
+    hdr = recv_exact(conn, 2)
+    if hdr is None:
+        return None
+    opcode = hdr[0] & 0x0F
+    masked = (hdr[1] & 0x80) != 0
+    length = hdr[1] & 0x7F
+    if length == 126:
+        ext = recv_exact(conn, 2)
+        if ext is None:
+            return None
+        length = struct.unpack("!H", ext)[0]
+    elif length == 127:
+        ext = recv_exact(conn, 8)
+        if ext is None:
+            return None
+        length = struct.unpack("!Q", ext)[0]
+    mask = recv_exact(conn, 4) if masked else b""
+    data = recv_exact(conn, length) if length > 0 else b""
+    if data is None:
+        return None
+    if masked:
+        data = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+    return opcode, data
+
+def handle_ws(conn):
+    while True:
+        frame = ws_recv_frame(conn)
+        if frame is None:
+            break
+        opcode, data = frame
+        if opcode == 8:
+            break
+        if opcode == 9:
+            conn.sendall(bytes([0x8A, len(data)]) + data)
+            continue
+        if opcode != 1:
+            continue
+        req = json.loads(data.decode("utf-8"))
+        req_id = req.get("id", 0)
+        method = req.get("method", "")
+        params = req.get("params", {{}})
+        if method in ("Runtime.enable", "Log.enable", "Page.enable", "Network.enable", "Runtime.releaseObject"):
+            ws_send_text(conn, json.dumps({{"id": req_id, "result": {{}}}}))
+        elif method == "Page.navigate":
+            url = params.get("url", "")
+            with lock:
+                state["current_href"] = url
+                state["navigated_urls"].append(url)
+                state["events"].append({{"method": "Page.navigate", "url": url}})
+                flush_state()
+            ws_send_text(conn, json.dumps({{"id": req_id, "result": {{"frameId": "F1", "loaderId": "L1"}}}}))
+            ws_send_text(conn, json.dumps({{"method": "Page.loadEventFired", "params": {{"timestamp": 1.0}}}}))
+        elif method == "Runtime.evaluate":
+            expr = params.get("expression", "")
+            ret_val = params.get("returnByValue", True)
+            if expr == "globalThis" and not ret_val:
+                ws_send_text(conn, json.dumps({{"id": req_id, "result": {{"result": {{"type": "object", "objectId": "obj-1"}}}}}}))
+            elif "window.location.href" in expr:
+                with lock:
+                    href = state["current_href"]
+                ws_send_text(conn, json.dumps({{"id": req_id, "result": {{"result": {{"value": href}}}}}}))
+            else:
+                ws_send_text(conn, json.dumps({{"id": req_id, "result": {{"result": {{"value": True}}}}}}))
+        elif method == "Runtime.callFunctionOn":
+            args = params.get("arguments", [])
+            sel = args[0].get("value") if args else None
+            with lock:
+                state["events"].append({{"method": "Runtime.callFunctionOn", "selector": sel, "href": state["current_href"]}})
+                flush_state()
+            ws_send_text(conn, json.dumps({{"id": req_id, "result": {{"result": {{"value": {{"ok": True}}}}}}}}))
+        elif method == "Page.captureScreenshot":
+            ws_send_text(conn, json.dumps({{"id": req_id, "result": {{"data": png_b64}}}}))
+        else:
+            ws_send_text(conn, json.dumps({{"id": req_id, "result": {{}}}}))
+
+def handle_client(conn):
+    try:
+        raw = b""
+        while b"\r\n\r\n" not in raw:
+            chunk = conn.recv(4096)
+            if not chunk:
+                return
+            raw += chunk
+        header_text = raw.split(b"\r\n\r\n", 1)[0].decode("latin1")
+        lines = header_text.split("\r\n")
+        path = lines[0].split(" ")[1]
+        headers = {{}}
+        for line in lines[1:]:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                headers[k.strip().lower()] = v.strip()
+        if path == "/json/version":
+            body = json.dumps({{"Browser": "HeadlessChrome/131.0.0.0", "Protocol-Version": "1.3"}}).encode()
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + str(len(body)).encode() + b"\r\nConnection: close\r\n\r\n" + body)
+        elif path == "/json/list":
+            body = json.dumps([{{"id": "1", "type": "page", "title": "Mock", "url": "about:blank", "webSocketDebuggerUrl": f"ws://127.0.0.1:{{port}}/devtools/page/1"}}]).encode()
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + str(len(body)).encode() + b"\r\nConnection: close\r\n\r\n" + body)
+        elif path == "/devtools/page/1" and "sec-websocket-key" in headers:
+            key = headers["sec-websocket-key"]
+            accept = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+            conn.sendall(f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {{accept}}\r\n\r\n".encode())
+            handle_ws(conn)
+        else:
+            conn.sendall(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    finally:
+        conn.close()
+
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", port))
+srv.listen(16)
+while True:
+    c, _ = srv.accept()
+    threading.Thread(target=handle_client, args=(c,), daemon=True).start()
+"#,
+                web_witness_dir = web_witness_dir.to_string_lossy(),
+                png_b64 = png_b64,
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&mock_chromium, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        // Start a tiny local HTTP server so run_web_probe has a valid loopback target URL.
+        let app_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let app_port = app_listener.local_addr().unwrap().port();
+        let app_router = Router::new().fallback(get(|| async { "<html><body>ok</body></html>" }));
+        let _app_srv = tokio::spawn(async move {
+            let _ = axum::serve(app_listener, app_router).await;
+        });
+
+        let web_state_tmp = TempDir::new().unwrap();
+        let mut web_cfg =
+            CdpVerifierConfig::with_state_dir(web_state_tmp.path().to_path_buf()).expect("config");
+        web_cfg.post_load_settle = Duration::from_millis(20);
+        web_cfg.kill_grace_period = Duration::from_millis(100);
+        web_cfg.readiness_timeout = Duration::from_secs(5);
+        web_cfg.chromium_bin = Some(mock_chromium.clone());
+        let web_verifier = CdpProbeVerifier::new(web_cfg);
+
+        let web_job = web_verifier
+            .dispatch_probe(IntegrationProbeSpec {
+                worktree: fixture.worktree_context(),
+                runtime_kind: AppRuntimeKind::Web,
+                start_command: None,
+                target_url_or_entry: Some(format!("http://127.0.0.1:{app_port}/")),
+                routes_or_scenarios: vec!["/lobby".into(), "/room?id=42".into()],
+                steps: vec![
+                    ProbeActionStep {
+                        selector: Some("#host-ready".into()),
+                        instance: Some(0),
+                        ..make_step(ProbeActionKind::Click)
+                    },
+                    ProbeActionStep {
+                        selector: Some("#guest-ready".into()),
+                        instance: Some(1),
+                        ..make_step(ProbeActionKind::Click)
+                    },
+                ],
+                headless: Some(true),
+                instances: Some(2),
+                capture_screenshots: false,
+                fail_on_console_error: true,
+                timeout_seconds: 15,
+            })
+            .await
+            .unwrap();
+        let web_snap = wait_for_terminal(&web_verifier, &web_job, Duration::from_secs(10)).await;
+        assert_eq!(
+            web_snap.status,
+            JobStatus::Succeeded,
+            "metadata={:?} log={:?}",
+            web_snap.metadata,
+            web_snap.log_tail
+        );
+
+        let web_w0: Value = serde_json::from_str(
+            &fs::read_to_string(web_witness_dir.join("web_inst_0.json")).unwrap(),
+        )
+        .unwrap();
+        let web_w1: Value = serde_json::from_str(
+            &fs::read_to_string(web_witness_dir.join("web_inst_1.json")).unwrap(),
+        )
+        .unwrap();
+
+        let expected_lobby = format!("http://127.0.0.1:{app_port}/lobby");
+        let expected_room = format!("http://127.0.0.1:{app_port}/room?id=42");
+        assert_eq!(
+            web_w0["navigated_urls"],
+            json!([expected_lobby, expected_room]),
+            "peer 0 must traverse routes_or_scenarios"
+        );
+        assert_eq!(
+            web_w1["navigated_urls"],
+            json!([expected_room]),
+            "peer 1 must auto-load last_route_url instead of staying at about:blank"
+        );
+        let peer1_events = web_w1["events"].as_array().unwrap();
+        assert_eq!(peer1_events[0]["method"], json!("Page.navigate"));
+        assert_eq!(peer1_events[0]["url"], json!(expected_room));
+        assert_eq!(peer1_events[1]["method"], json!("Runtime.callFunctionOn"));
+        assert_eq!(peer1_events[1]["selector"], json!("#guest-ready"));
+        assert_eq!(
+            peer1_events[1]["href"],
+            json!(expected_room),
+            "peer 1 click must execute on last_route_url, not about:blank"
+        );
+
+        assert_process_dead(web_w0["pid"].as_i64().unwrap() as i32);
+        assert_process_dead(web_w1["pid"].as_i64().unwrap() as i32);
         assert_worktree_git_clean(&fixture.linked_worktree);
     }
 

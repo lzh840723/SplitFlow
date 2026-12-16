@@ -335,6 +335,38 @@ pub(crate) const JS_DRAG_ELEMENT: &str = r#"async function(selector, dx, dy, ste
   return { ok: true, startX: startX, startY: startY, endX: endX, endY: endY, steps: steps };
 }"#;
 
+pub(crate) const JS_LOCATE_DRAG_START: &str = r#"function(selector, dx, dy) {
+  const el = document.querySelector(selector);
+  if (!el) return { ok: false, reason: 'not_found' };
+  const style = window.getComputedStyle(el);
+  const rect = el.getBoundingClientRect();
+  let visible = style.display !== 'none'
+    && style.visibility !== 'hidden'
+    && parseFloat(style.opacity) > 0
+    && (rect.width > 0 || rect.height > 0 || el.getClientRects().length > 0);
+  if (visible) {
+    for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
+      const curStyle = window.getComputedStyle(cur);
+      if (!(curStyle.display !== 'none' && parseFloat(curStyle.opacity) > 0)) {
+        visible = false;
+        break;
+      }
+    }
+  }
+  if (!visible) return { ok: false, reason: 'not_visible' };
+  const isDisabled = Boolean(el.disabled) || (typeof el.matches === 'function' && el.matches(':disabled'));
+  if (isDisabled) return { ok: false, reason: 'disabled' };
+  if (typeof el.scrollIntoView === 'function') {
+    el.scrollIntoView({ block: 'center', inline: 'center' });
+  }
+  const r = el.getBoundingClientRect();
+  const startX = (r.left ?? 0) + (r.width ?? 0) / 2;
+  const startY = (r.top ?? 0) + (r.height ?? 0) / 2;
+  const endX = startX + Number(dx || 0);
+  const endY = startY + Number(dy || 0);
+  return { ok: true, startX: startX, startY: startY, endX: endX, endY: endY };
+}"#;
+
 pub(crate) const JS_ASSERT_EVAL: &str = r#"function(selector, expr) {
   let el = null;
   if (selector !== null && selector !== undefined) {
@@ -1045,9 +1077,10 @@ impl CdpSession {
         Ok(())
     }
 
-    /// Poll every 50ms until `selector` is visible and enabled, execute interpolated DOM
-    /// pointer/mouse drag (`JS_DRAG_ELEMENT`) and trusted CDP `Input.dispatchMouseEvent`
-    /// (`mousePressed` -> `steps_count` interpolated `mouseMoved` -> `mouseReleased`) (`DD-59-3`).
+    /// Poll every 50ms until `selector` is visible and enabled via side-effect-free
+    /// `JS_LOCATE_DRAG_START`, then execute a single trusted drag gesture via CDP
+    /// `Input.dispatchMouseEvent` (`mousePressed` -> `steps_count` paced interpolated
+    /// `mouseMoved` -> `mouseReleased`) (`DD-59-3`).
     pub async fn drag_element(
         &self,
         selector: &str,
@@ -1064,14 +1097,8 @@ impl CdpSession {
             let call_timeout = remaining.max(ACTION_POLL_INTERVAL).min(timeout);
             let res = self
                 .call_global_function(
-                    JS_DRAG_ELEMENT,
-                    vec![
-                        json!(selector),
-                        json!(dx),
-                        json!(dy),
-                        json!(steps),
-                        json!(duration_ms),
-                    ],
+                    JS_LOCATE_DRAG_START,
+                    vec![json!(selector), json!(dx), json!(dy)],
                     call_timeout,
                 )
                 .await?;
@@ -1118,7 +1145,11 @@ impl CdpSession {
         )
         .await?;
 
+        let step_delay = duration_ms / u64::from(steps);
         for i in 1..=steps {
+            if step_delay > 0 {
+                tokio::time::sleep(Duration::from_millis(step_delay)).await;
+            }
             let ratio = f64::from(i) / f64::from(steps);
             let x = if i == steps { end_x } else { start_x + dx * ratio };
             let y = if i == steps { end_y } else { start_y + dy * ratio };
