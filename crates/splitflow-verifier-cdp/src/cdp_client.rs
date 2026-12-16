@@ -18,8 +18,10 @@ use tracing::warn;
 use url::Url;
 use uuid::Uuid;
 
+use crate::config::verify_loopback_url;
+
 const MAX_CDP_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
-const PNG_MAGIC_HEADER: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+pub(crate) const PNG_MAGIC_HEADER: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 const SAME_DOC_FALLBACK_WAIT: Duration = Duration::from_millis(500);
 const ACTION_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const PRESS_KEY_SETTLE: Duration = Duration::from_millis(50);
@@ -174,6 +176,226 @@ pub(crate) const JS_ASSERT_TEXT: &str = r#"function(selector, expected) {
     : (el.innerText ?? el.textContent ?? '');
   const actual = String(raw);
   return { found: true, matched: actual.includes(expected), actual: actual };
+}"#;
+
+pub(crate) const JS_DBLCLICK_ELEMENT: &str = r#"function(selector) {
+  const el = document.querySelector(selector);
+  if (!el) return { ok: false, reason: 'not_found' };
+  const style = window.getComputedStyle(el);
+  const rect = el.getBoundingClientRect();
+  let visible = style.display !== 'none'
+    && style.visibility !== 'hidden'
+    && parseFloat(style.opacity) > 0
+    && (rect.width > 0 || rect.height > 0 || el.getClientRects().length > 0);
+  if (visible) {
+    for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
+      const curStyle = window.getComputedStyle(cur);
+      if (!(curStyle.display !== 'none' && parseFloat(curStyle.opacity) > 0)) {
+        visible = false;
+        break;
+      }
+    }
+  }
+  if (!visible) return { ok: false, reason: 'not_visible' };
+  const isDisabled = Boolean(el.disabled) || (typeof el.matches === 'function' && el.matches(':disabled'));
+  if (isDisabled) return { ok: false, reason: 'disabled' };
+  if (typeof el.scrollIntoView === 'function') {
+    el.scrollIntoView({ block: 'center', inline: 'center' });
+  }
+  const r = el.getBoundingClientRect();
+  const cx = (r.left ?? 0) + (r.width ?? 0) / 2;
+  const cy = (r.top ?? 0) + (r.height ?? 0) / 2;
+  const mkPtr = (type, detail, buttons) => {
+    const init = { bubbles: true, cancelable: true, composed: true, clientX: cx, clientY: cy, button: 0, buttons, detail, pointerId: 1, pointerType: 'mouse', isPrimary: true };
+    if (typeof PointerEvent === 'function') return new PointerEvent(type, init);
+    if (typeof MouseEvent === 'function') return new MouseEvent(type, init);
+    return Object.assign(new Event(type, { bubbles: true, cancelable: true, composed: true }), init);
+  };
+  const mkMouse = (type, detail, buttons) => {
+    const init = { bubbles: true, cancelable: true, composed: true, clientX: cx, clientY: cy, button: 0, buttons, detail };
+    if (typeof MouseEvent === 'function') return new MouseEvent(type, init);
+    return Object.assign(new Event(type, { bubbles: true, cancelable: true, composed: true }), init);
+  };
+  el.dispatchEvent(mkPtr('pointerdown', 1, 1));
+  el.dispatchEvent(mkMouse('mousedown', 1, 1));
+  el.dispatchEvent(mkPtr('pointerup', 1, 0));
+  el.dispatchEvent(mkMouse('mouseup', 1, 0));
+  el.dispatchEvent(mkMouse('click', 1, 0));
+  el.dispatchEvent(mkPtr('pointerdown', 2, 1));
+  el.dispatchEvent(mkMouse('mousedown', 2, 1));
+  el.dispatchEvent(mkPtr('pointerup', 2, 0));
+  el.dispatchEvent(mkMouse('mouseup', 2, 0));
+  el.dispatchEvent(mkMouse('click', 2, 0));
+  el.dispatchEvent(mkMouse('dblclick', 2, 0));
+  return { ok: true, cx: cx, cy: cy };
+}"#;
+
+pub(crate) const JS_HOVER_ELEMENT: &str = r#"function(selector) {
+  const el = document.querySelector(selector);
+  if (!el) return { ok: false, reason: 'not_found' };
+  const style = window.getComputedStyle(el);
+  const rect = el.getBoundingClientRect();
+  let visible = style.display !== 'none'
+    && style.visibility !== 'hidden'
+    && parseFloat(style.opacity) > 0
+    && (rect.width > 0 || rect.height > 0 || el.getClientRects().length > 0);
+  if (visible) {
+    for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
+      const curStyle = window.getComputedStyle(cur);
+      if (!(curStyle.display !== 'none' && parseFloat(curStyle.opacity) > 0)) {
+        visible = false;
+        break;
+      }
+    }
+  }
+  if (!visible) return { ok: false, reason: 'not_visible' };
+  if (typeof el.scrollIntoView === 'function') {
+    el.scrollIntoView({ block: 'center', inline: 'center' });
+  }
+  const r = el.getBoundingClientRect();
+  const cx = (r.left ?? 0) + (r.width ?? 0) / 2;
+  const cy = (r.top ?? 0) + (r.height ?? 0) / 2;
+  const mkPtr = (type, bubbles) => {
+    const init = { bubbles, cancelable: true, composed: true, clientX: cx, clientY: cy, pointerId: 1, pointerType: 'mouse', isPrimary: true };
+    if (typeof PointerEvent === 'function') return new PointerEvent(type, init);
+    if (typeof MouseEvent === 'function') return new MouseEvent(type, init);
+    return Object.assign(new Event(type, { bubbles, cancelable: true, composed: true }), init);
+  };
+  const mkMouse = (type, bubbles) => {
+    const init = { bubbles, cancelable: true, composed: true, clientX: cx, clientY: cy };
+    if (typeof MouseEvent === 'function') return new MouseEvent(type, init);
+    return Object.assign(new Event(type, { bubbles, cancelable: true, composed: true }), init);
+  };
+  el.dispatchEvent(mkPtr('pointerover', true));
+  el.dispatchEvent(mkPtr('pointerenter', false));
+  el.dispatchEvent(mkMouse('mouseover', true));
+  el.dispatchEvent(mkMouse('mouseenter', false));
+  el.dispatchEvent(mkPtr('pointermove', true));
+  el.dispatchEvent(mkMouse('mousemove', true));
+  return { ok: true, cx: cx, cy: cy };
+}"#;
+
+pub(crate) const JS_DRAG_ELEMENT: &str = r#"async function(selector, dx, dy, stepsCount, durationMs) {
+  const el = document.querySelector(selector);
+  if (!el) return { ok: false, reason: 'not_found' };
+  const style = window.getComputedStyle(el);
+  const rect = el.getBoundingClientRect();
+  let visible = style.display !== 'none'
+    && style.visibility !== 'hidden'
+    && parseFloat(style.opacity) > 0
+    && (rect.width > 0 || rect.height > 0 || el.getClientRects().length > 0);
+  if (visible) {
+    for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
+      const curStyle = window.getComputedStyle(cur);
+      if (!(curStyle.display !== 'none' && parseFloat(curStyle.opacity) > 0)) {
+        visible = false;
+        break;
+      }
+    }
+  }
+  if (!visible) return { ok: false, reason: 'not_visible' };
+  const isDisabled = Boolean(el.disabled) || (typeof el.matches === 'function' && el.matches(':disabled'));
+  if (isDisabled) return { ok: false, reason: 'disabled' };
+  if (typeof el.scrollIntoView === 'function') {
+    el.scrollIntoView({ block: 'center', inline: 'center' });
+  }
+  const r = el.getBoundingClientRect();
+  const startX = (r.left ?? 0) + (r.width ?? 0) / 2;
+  const startY = (r.top ?? 0) + (r.height ?? 0) / 2;
+  const steps = Math.max(1, Math.floor(Number(stepsCount) || 12));
+  const totalMs = Math.max(0, Number(durationMs) || 0);
+  const stepDelay = totalMs > 0 ? Math.floor(totalMs / steps) : 0;
+  const endX = startX + Number(dx || 0);
+  const endY = startY + Number(dy || 0);
+  const mkPtr = (type, x, y, button, buttons) => {
+    const init = { bubbles: true, cancelable: true, composed: true, clientX: x, clientY: y, button, buttons, pointerId: 1, pointerType: 'mouse', isPrimary: true };
+    if (typeof PointerEvent === 'function') return new PointerEvent(type, init);
+    if (typeof MouseEvent === 'function') return new MouseEvent(type, init);
+    return Object.assign(new Event(type, { bubbles: true, cancelable: true, composed: true }), init);
+  };
+  const mkMouse = (type, x, y, button, buttons) => {
+    const init = { bubbles: true, cancelable: true, composed: true, clientX: x, clientY: y, button, buttons };
+    if (typeof MouseEvent === 'function') return new MouseEvent(type, init);
+    return Object.assign(new Event(type, { bubbles: true, cancelable: true, composed: true }), init);
+  };
+  el.dispatchEvent(mkPtr('pointerdown', startX, startY, 0, 1));
+  el.dispatchEvent(mkMouse('mousedown', startX, startY, 0, 1));
+  for (let i = 1; i <= steps; i++) {
+    if (stepDelay > 0) {
+      await new Promise((resolve) => setTimeout(resolve, stepDelay));
+    }
+    const ratio = i / steps;
+    const x = i === steps ? endX : startX + Number(dx || 0) * ratio;
+    const y = i === steps ? endY : startY + Number(dy || 0) * ratio;
+    el.dispatchEvent(mkPtr('pointermove', x, y, 0, 1));
+    el.dispatchEvent(mkMouse('mousemove', x, y, 0, 1));
+  }
+  el.dispatchEvent(mkPtr('pointerup', endX, endY, 0, 0));
+  el.dispatchEvent(mkMouse('mouseup', endX, endY, 0, 0));
+  return { ok: true, startX: startX, startY: startY, endX: endX, endY: endY, steps: steps };
+}"#;
+
+pub(crate) const JS_ASSERT_EVAL: &str = r#"function(selector, expr) {
+  let el = null;
+  if (selector !== null && selector !== undefined) {
+    el = document.querySelector(selector);
+    if (!el) return { ok: false, actual: 'selector_not_found' };
+  }
+  let fn;
+  try {
+    fn = new Function('el', 'window', 'return (' + expr + ');');
+  } catch (_) {
+    try {
+      fn = new Function('el', 'window', expr);
+    } catch (syntaxErr) {
+      return { ok: false, actual: 'syntax_error: ' + (syntaxErr && syntaxErr.message ? syntaxErr.message : String(syntaxErr)) };
+    }
+  }
+  const normalize = (raw) => {
+    if (raw && typeof raw === 'object' && 'ok' in raw) {
+      const passed = Boolean(raw.ok);
+      let actual = '';
+      if ('actual' in raw) {
+        actual = typeof raw.actual === 'string' ? raw.actual : JSON.stringify(raw.actual);
+      } else {
+        try { actual = JSON.stringify(raw); } catch (_) { actual = String(raw); }
+      }
+      if (actual === undefined) actual = 'undefined';
+      return { ok: passed, actual: actual };
+    }
+    let actual = '';
+    try { actual = typeof raw === 'string' ? raw : JSON.stringify(raw); } catch (_) { actual = String(raw); }
+    if (actual === undefined) actual = 'undefined';
+    return { ok: Boolean(raw), actual: actual };
+  };
+  try {
+    const raw = fn(el, typeof window !== 'undefined' ? window : globalThis);
+    if (raw && typeof raw.then === 'function') {
+      return raw.then(normalize, (err) => ({
+        ok: false,
+        actual: 'error: ' + (err && err.message ? err.message : String(err)),
+      }));
+    }
+    return normalize(raw);
+  } catch (err) {
+    return { ok: false, actual: 'error: ' + (err && err.message ? err.message : String(err)) };
+  }
+}"#;
+
+pub(crate) const JS_PRESS_KEY: &str = r#"function(key) {
+  const target = document.activeElement || document.body || document.documentElement;
+  if (!target || typeof target.dispatchEvent !== 'function') return { ok: false, reason: 'no_target' };
+  const init = { key: key, bubbles: true, cancelable: true, composed: true };
+  const mkKey = (type) => {
+    if (typeof KeyboardEvent === 'function') return new KeyboardEvent(type, init);
+    return Object.assign(new Event(type, { bubbles: true, cancelable: true, composed: true }), init);
+  };
+  target.dispatchEvent(mkKey('keydown'));
+  if (key === 'Enter' || key.length === 1) {
+    target.dispatchEvent(mkKey('keypress'));
+  }
+  target.dispatchEvent(mkKey('keyup'));
+  return { ok: true };
 }"#;
 
 /// Accumulated CDP telemetry collected asynchronously by [`CdpSession`] (`DD-3`, `DD-39-2`).
@@ -725,7 +947,333 @@ impl CdpSession {
         }
     }
 
-    /// Navigate to a pre-validated URL, handling both cross-document (`loaderId` present ->
+    /// Poll every 50ms until `selector` is visible and enabled, scroll into view, and dispatch
+    /// a double-click pointer/mouse sequence (`DD-59-3`).
+    pub async fn dblclick_element(
+        &self,
+        selector: &str,
+        timeout: Duration,
+        post_load_settle: Duration,
+    ) -> SplitFlowResult<()> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let call_timeout = remaining.max(ACTION_POLL_INTERVAL).min(timeout);
+            let res = self
+                .call_global_function(JS_DBLCLICK_ELEMENT, vec![json!(selector)], call_timeout)
+                .await?;
+            if res.get("ok").and_then(Value::as_bool) == Some(true) {
+                if !post_load_settle.is_zero() {
+                    tokio::time::sleep(post_load_settle).await;
+                }
+                return Ok(());
+            }
+            let last_reason = res
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            if Instant::now() >= deadline {
+                return Err(SplitFlowError::Verifier(format!(
+                    "dblclick failed on '{selector}' within {}ms (last_reason={last_reason})",
+                    timeout.as_millis()
+                )));
+            }
+            let sleep_dur =
+                ACTION_POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now()));
+            if !sleep_dur.is_zero() {
+                tokio::time::sleep(sleep_dur).await;
+            }
+        }
+    }
+
+    /// Poll every 50ms until `selector` is visible, dispatch hover pointer/mouse events + CDP
+    /// `Input.dispatchMouseEvent` (`mouseMoved`), then wait `duration_ms` (`DD-59-3`).
+    pub async fn hover_element(
+        &self,
+        selector: &str,
+        duration_ms: u64,
+        timeout: Duration,
+    ) -> SplitFlowResult<()> {
+        let deadline = Instant::now() + timeout;
+        let (cx, cy) = loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let call_timeout = remaining.max(ACTION_POLL_INTERVAL).min(timeout);
+            let res = self
+                .call_global_function(JS_HOVER_ELEMENT, vec![json!(selector)], call_timeout)
+                .await?;
+            if res.get("ok").and_then(Value::as_bool) == Some(true) {
+                let cx = res.get("cx").and_then(Value::as_f64).unwrap_or(0.0);
+                let cy = res.get("cy").and_then(Value::as_f64).unwrap_or(0.0);
+                break (cx, cy);
+            }
+            let last_reason = res
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            if Instant::now() >= deadline {
+                return Err(SplitFlowError::Verifier(format!(
+                    "hover failed on '{selector}' within {}ms (last_reason={last_reason})",
+                    timeout.as_millis()
+                )));
+            }
+            let sleep_dur =
+                ACTION_POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now()));
+            if !sleep_dur.is_zero() {
+                tokio::time::sleep(sleep_dur).await;
+            }
+        };
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let cmd_timeout = remaining.max(ACTION_POLL_INTERVAL).min(timeout);
+        let _ = self
+            .send_command(
+                "Input.dispatchMouseEvent",
+                json!({
+                    "type": "mouseMoved",
+                    "x": cx,
+                    "y": cy,
+                    "button": "none",
+                    "buttons": 0
+                }),
+                cmd_timeout,
+            )
+            .await?;
+
+        if duration_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(duration_ms).min(timeout)).await;
+        }
+        Ok(())
+    }
+
+    /// Poll every 50ms until `selector` is visible and enabled, execute interpolated DOM
+    /// pointer/mouse drag (`JS_DRAG_ELEMENT`) and trusted CDP `Input.dispatchMouseEvent`
+    /// (`mousePressed` -> `steps_count` interpolated `mouseMoved` -> `mouseReleased`) (`DD-59-3`).
+    pub async fn drag_element(
+        &self,
+        selector: &str,
+        dx: f64,
+        dy: f64,
+        steps_count: u32,
+        duration_ms: u64,
+        timeout: Duration,
+    ) -> SplitFlowResult<()> {
+        let steps = steps_count.max(1);
+        let deadline = Instant::now() + timeout;
+        let (start_x, start_y, end_x, end_y) = loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let call_timeout = remaining.max(ACTION_POLL_INTERVAL).min(timeout);
+            let res = self
+                .call_global_function(
+                    JS_DRAG_ELEMENT,
+                    vec![
+                        json!(selector),
+                        json!(dx),
+                        json!(dy),
+                        json!(steps),
+                        json!(duration_ms),
+                    ],
+                    call_timeout,
+                )
+                .await?;
+            if res.get("ok").and_then(Value::as_bool) == Some(true) {
+                let sx = res.get("startX").and_then(Value::as_f64).unwrap_or(0.0);
+                let sy = res.get("startY").and_then(Value::as_f64).unwrap_or(0.0);
+                let ex = res.get("endX").and_then(Value::as_f64).unwrap_or(sx + dx);
+                let ey = res.get("endY").and_then(Value::as_f64).unwrap_or(sy + dy);
+                break (sx, sy, ex, ey);
+            }
+            let last_reason = res
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            if Instant::now() >= deadline {
+                return Err(SplitFlowError::Verifier(format!(
+                    "drag failed on '{selector}' within {}ms (last_reason={last_reason})",
+                    timeout.as_millis()
+                )));
+            }
+            let sleep_dur =
+                ACTION_POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now()));
+            if !sleep_dur.is_zero() {
+                tokio::time::sleep(sleep_dur).await;
+            }
+        };
+
+        let cmd_timeout = deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_secs(2))
+            .min(timeout.max(Duration::from_secs(2)));
+
+        self.send_command(
+            "Input.dispatchMouseEvent",
+            json!({
+                "type": "mousePressed",
+                "x": start_x,
+                "y": start_y,
+                "button": "left",
+                "buttons": 1,
+                "clickCount": 1
+            }),
+            cmd_timeout,
+        )
+        .await?;
+
+        for i in 1..=steps {
+            let ratio = f64::from(i) / f64::from(steps);
+            let x = if i == steps { end_x } else { start_x + dx * ratio };
+            let y = if i == steps { end_y } else { start_y + dy * ratio };
+            self.send_command(
+                "Input.dispatchMouseEvent",
+                json!({
+                    "type": "mouseMoved",
+                    "x": x,
+                    "y": y,
+                    "button": "left",
+                    "buttons": 1
+                }),
+                cmd_timeout,
+            )
+            .await?;
+        }
+
+        self.send_command(
+            "Input.dispatchMouseEvent",
+            json!({
+                "type": "mouseReleased",
+                "x": end_x,
+                "y": end_y,
+                "button": "left",
+                "buttons": 0,
+                "clickCount": 1
+            }),
+            cmd_timeout,
+        )
+        .await?;
+
+        Ok(())
+    }
+
+    /// Poll every 50ms until `JS_ASSERT_EVAL(selector, expression)` evaluates truthy or returns
+    /// `{ ok: true }` (`DD-59-3`).
+    pub async fn assert_eval(
+        &self,
+        selector: Option<&str>,
+        expression: &str,
+        timeout: Duration,
+    ) -> SplitFlowResult<()> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let call_timeout = remaining.max(ACTION_POLL_INTERVAL).min(timeout);
+            let sel_arg = match selector {
+                Some(s) => json!(s),
+                None => Value::Null,
+            };
+            let res = self
+                .call_global_function(JS_ASSERT_EVAL, vec![sel_arg, json!(expression)], call_timeout)
+                .await?;
+            if res.get("ok").and_then(Value::as_bool) == Some(true) {
+                return Ok(());
+            }
+            let observed = res
+                .get("actual")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| res.to_string());
+
+            if Instant::now() >= deadline {
+                let trunc_expr: String = expression.chars().take(120).collect();
+                let trunc_obs: String = observed.chars().take(200).collect();
+                return Err(SplitFlowError::Verifier(format!(
+                    "assert_eval timed out after {}ms: expr='{trunc_expr}', observed='{trunc_obs}'",
+                    timeout.as_millis()
+                )));
+            }
+            let sleep_dur =
+                ACTION_POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now()));
+            if !sleep_dur.is_zero() {
+                tokio::time::sleep(sleep_dur).await;
+            }
+        }
+    }
+
+    /// Poll `/json/list` on `cdp_port` for a `"type": "page"` target whose `title` or `url`
+    /// contains `target_query`, reconnect this session's WebSocket to that target, enable CDP
+    /// domains, preserve prior telemetry, and return the matched target's URL (`DD-59-3`).
+    pub async fn switch_window(
+        &mut self,
+        http_client: &reqwest::Client,
+        cdp_port: u16,
+        target_query: &str,
+        timeout: Duration,
+    ) -> SplitFlowResult<String> {
+        let list_url = Url::parse(&format!("http://127.0.0.1:{cdp_port}/json/list"))
+            .expect("loopback /json/list URL is valid");
+        let deadline = Instant::now() + timeout;
+
+        let (matched_ws, matched_url) = loop {
+            if let Ok(resp) = http_client.get(list_url.clone()).send().await {
+                if resp.status().is_success() {
+                    if let Ok(targets) = resp.json::<Vec<Value>>().await {
+                        if let Some((ws_str, page_url)) = targets.iter().find_map(|t| {
+                            let is_page = t
+                                .get("type")
+                                .and_then(Value::as_str)
+                                .map(|ty| ty == "page")
+                                .unwrap_or(false);
+                            if !is_page {
+                                return None;
+                            }
+                            let title = t.get("title").and_then(Value::as_str).unwrap_or("");
+                            let url = t.get("url").and_then(Value::as_str).unwrap_or("");
+                            if title.contains(target_query) || url.contains(target_query) {
+                                t.get("webSocketDebuggerUrl")
+                                    .and_then(Value::as_str)
+                                    .map(|ws| (ws.to_string(), url.to_string()))
+                            } else {
+                                None
+                            }
+                        }) {
+                            let ws_url = Url::parse(&ws_str).map_err(|err| {
+                                SplitFlowError::Verifier(format!(
+                                    "switch_window invalid webSocketDebuggerUrl '{ws_str}': {err}"
+                                ))
+                            })?;
+                            verify_loopback_url(&ws_url, &["ws"])?;
+                            if ws_url.port_or_known_default() != Some(cdp_port) {
+                                return Err(SplitFlowError::Verifier(format!(
+                                    "switch_window webSocketDebuggerUrl '{ws_url}' port does not match expected CDP port {cdp_port}"
+                                )));
+                            }
+                            break (ws_url, page_url);
+                        }
+                    }
+                }
+            }
+
+            if Instant::now() >= deadline {
+                return Err(SplitFlowError::Verifier(format!(
+                    "switch_window('{target_query}') timed out after {}ms waiting for matching CDP page target on 127.0.0.1:{cdp_port}",
+                    timeout.as_millis()
+                )));
+            }
+            let sleep_dur =
+                ACTION_POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now()));
+            if !sleep_dur.is_zero() {
+                tokio::time::sleep(sleep_dur).await;
+            }
+        };
+
+        let remaining = deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_secs(2));
+        let new_session = Self::connect(&matched_ws, remaining).await?;
+        new_session.enable_domains(remaining).await?;
+        let prior = self.telemetry_snapshot();
+        new_session.merge_telemetry(&prior);
+        *self = new_session;
+        Ok(matched_url)
+    }
     /// `Page.loadEventFired`) and same-document (`loaderId` omitted/empty ->
     /// `Page.navigatedWithinDocument`) transitions, then optionally capture a PNG screenshot (`DD-3`).
     pub async fn visit_and_capture(
@@ -810,6 +1358,19 @@ impl CdpSession {
         suffix: Option<&str>,
         timeout: Duration,
     ) -> SplitFlowResult<String> {
+        let filename = format_screenshot_filename(step_index, 0, 1, suffix);
+        self.capture_screenshot_named(screenshot_dir, &filename, timeout)
+            .await
+    }
+
+    /// Capture a PNG screenshot via `Page.captureScreenshot` and persist atomically (`0o600`)
+    /// under `<screenshot_dir>/<filename>` (`DD-3`, `DD-59-4`).
+    pub async fn capture_screenshot_named(
+        &self,
+        screenshot_dir: &Path,
+        filename: &str,
+        timeout: Duration,
+    ) -> SplitFlowResult<String> {
         let resp = self
             .send_command("Page.captureScreenshot", json!({ "format": "png" }), timeout)
             .await?;
@@ -828,47 +1389,7 @@ impl CdpSession {
                 SplitFlowError::Verifier(format!("failed to decode screenshot base64: {err}"))
             })?;
 
-        if bytes.len() < PNG_MAGIC_HEADER.len() || &bytes[..8] != PNG_MAGIC_HEADER {
-            return Err(SplitFlowError::Verifier(
-                "Page.captureScreenshot payload failed PNG magic header validation".into(),
-            ));
-        }
-
-        let filename = match suffix.filter(|s| !s.is_empty()) {
-            Some(sfx) => format!("step-{step_index:02}-{sfx}.png"),
-            None => format!("step-{step_index:02}.png"),
-        };
-        let target_path = screenshot_dir.join(&filename);
-        let tmp_path = screenshot_dir.join(format!(".{filename}.tmp.{}", Uuid::new_v4().simple()));
-
-        let write_result = (|| -> SplitFlowResult<()> {
-            let mut opts = OpenOptions::new();
-            opts.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
-            let mut file = opts.open(&tmp_path)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
-            }
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-            drop(file);
-            fs::rename(&tmp_path, &target_path)?;
-            Ok(())
-        })();
-
-        if write_result.is_err() {
-            let _ = fs::remove_file(&tmp_path);
-        }
-        write_result?;
-
-        let canonical = fs::canonicalize(&target_path)?;
-        Ok(canonical.to_string_lossy().to_string())
+        persist_png_atomic(screenshot_dir, filename, &bytes)
     }
 
     /// Snapshot accumulated CDP telemetry (`uncaught_exceptions`, `console_errors`, HTTP errors).
@@ -879,11 +1400,99 @@ impl CdpSession {
             .unwrap_or_default()
     }
 
+    /// Prepend prior telemetry into this session (used when reconnecting during `switch_window`).
+    pub fn merge_telemetry(&self, prior: &CdpTelemetry) {
+        if let Ok(mut guard) = self.telemetry.lock() {
+            let mut merged_exc = prior.uncaught_exceptions.clone();
+            merged_exc.extend(guard.uncaught_exceptions.drain(..));
+            guard.uncaught_exceptions = merged_exc;
+
+            let mut merged_con = prior.console_errors.clone();
+            merged_con.extend(guard.console_errors.drain(..));
+            guard.console_errors = merged_con;
+
+            let mut merged_http = prior.document_http_errors.clone();
+            merged_http.extend(guard.document_http_errors.drain(..));
+            guard.document_http_errors = merged_http;
+
+            let mut merged_nav = prior.navigated_urls.clone();
+            merged_nav.extend(guard.navigated_urls.drain(..));
+            guard.navigated_urls = merged_nav;
+        }
+    }
+
     pub fn push_uncaught_exception(&self, message: String) {
         if let Ok(mut guard) = self.telemetry.lock() {
             guard.uncaught_exceptions.push(message);
         }
     }
+}
+
+/// Format screenshot filename according to single-instance (`step-XX[-label].png`) vs
+/// multi-instance (`step-XX-inst{N}[-label].png`) conventions (`DD-39-2`, `DD-59-4`).
+pub(crate) fn format_screenshot_filename(
+    index: usize,
+    instance_idx: u8,
+    effective_instances: u8,
+    suffix: Option<&str>,
+) -> String {
+    let suffix = suffix.filter(|s| !s.is_empty());
+    if effective_instances <= 1 {
+        match suffix {
+            Some(sfx) => format!("step-{index:02}-{sfx}.png"),
+            None => format!("step-{index:02}.png"),
+        }
+    } else {
+        match suffix {
+            Some(sfx) => format!("step-{index:02}-inst{instance_idx}-{sfx}.png"),
+            None => format!("step-{index:02}-inst{instance_idx}.png"),
+        }
+    }
+}
+
+/// Validate 8-byte PNG magic header and atomically persist (`0o600`, `tmp + sync_all + rename`).
+pub(crate) fn persist_png_atomic(
+    screenshot_dir: &Path,
+    filename: &str,
+    bytes: &[u8],
+) -> SplitFlowResult<String> {
+    if bytes.len() < PNG_MAGIC_HEADER.len() || &bytes[..8] != PNG_MAGIC_HEADER {
+        return Err(SplitFlowError::Verifier(
+            "screenshot payload failed PNG magic header validation".into(),
+        ));
+    }
+
+    let target_path = screenshot_dir.join(filename);
+    let tmp_path = screenshot_dir.join(format!(".{filename}.tmp.{}", Uuid::new_v4().simple()));
+
+    let write_result = (|| -> SplitFlowResult<()> {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp_path, &target_path)?;
+        Ok(())
+    })();
+
+    if write_result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_result?;
+
+    let canonical = fs::canonicalize(&target_path)?;
+    Ok(canonical.to_string_lossy().to_string())
 }
 
 impl Drop for CdpSession {

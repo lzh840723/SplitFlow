@@ -22,7 +22,10 @@ description: >-
    - 凡是建/删 `git worktree`、装锁文件依赖、查本地分支状态、拉尾部日志，一律调用通道一（`workspace_*`），禁止派发 AI 子任务。
 3. **结合测试、全量构建/单测与画面确认 0-Agy-Token 两段式隔离（Stage 4a → Stage 4b）**
    - **Stage 4a（0-Agy-Token CLI 全量单测与构建门禁）**：先调用 `run_integration_probe(runtime_kind="cli", routes_or_scenarios=[...])` 在 Mac 本机以 0 Agy Token 执行全仓单测与构建（复用 `.splitflow/probe.json` 命名场景如 `"test"` / `"verify"` 或自动探测 `package.json` 脚本），通过后再进入真机宿主探测。
-   - **Stage 4b（0-Agy-Token 真机宿主探针与多模态视觉裁决）**：调用 `run_integration_probe(runtime_kind="electron"|"web"|"backend_service", ..., steps=[...], capture_screenshots=true)`（Electron/Web UI 变更支持编排多步交互动作序列 `steps`：`navigate` / `wait_for` / `click` / `fill` / `press_key` / `assert_visible` / `assert_text` / `sleep_ms` / `screenshot`；探索性 UI 交互可选 `dispatch_local_gemini_gui`），并通过 `poll_job(job_id, wait_seconds=25, include_screenshots=true)` 在终态直接接收内联 MCP `ImageContent`（`image/png`）像素截图，由你在云端审阅真实画面、日志与异常摘要。
+   - **Stage 4b（0-Agy-Token 真机宿主探针与多模态视觉裁决）**：调用 `run_integration_probe(runtime_kind="tauri"|"electron"|"web"|"backend_service", ..., headless=false, instances=1..=2, steps=[...], capture_screenshots=true)`：
+     - **Runtime Parity 与反欺骗红线**：`runtime_kind="tauri"`（Tauri 2 回环 QA Driver）与 `"electron"`（Electron + CDP）默认 `headless=false` 拉起真实可见硬件 GPU 桌面窗口（受 macOS 锁屏预检门禁保护，锁屏态拒绝静默降级），严格禁止用普通 Chrome/浏览器冒充桌面宿主；`runtime_kind="web"` 默认 `headless=true`（按需可设 `headless=false` 可见窗）。
+     - **丰富交互原语与双实例对联**：支持编排多步交互动作序列 `steps`（`navigate` / `wait_for` / `click` / `dblclick` / `hover` / `drag` / `fill` / `press_key` / `assert_visible` / `assert_text` / `assert_eval` / `switch_window` / `sleep_ms` / `screenshot`），并可通过 `instances=1..=2` 与 `step.instance`（`0` / `1`）拉起双隔离对联实例；探索性 UI 交互可选 `dispatch_local_gemini_gui`。
+     - 通过 `poll_job(job_id, wait_seconds=25, include_screenshots=true)` 在终态直接接收内联 MCP `ImageContent`（`image/png`）像素截图，由你在云端审阅真实画面、日志与异常摘要。
    - 仅当 Stage 4a 或 Stage 4b 抓出确凿的代码缺陷时，才由你先阅读日志尾部定位到**具体文件、符号与修复逻辑**，再以最小范围 `allowed_paths` 点射唤醒一次 `dispatch_coder_job` 做热修。
 4. **同回合连续服务端长轮询（严禁 `invoke_subagent` 定时唤醒断帧）**
    - `dispatch_coder_job`、`run_integration_probe`、`dispatch_local_gemini_gui` 均为异步接口，拿到 `job_id` 后必须在**当前同一用户回合（same turn）内连续循环调用 `poll_job(job_id, wait_seconds=25, tail_lines=10)`**（最多 20–24 次 ≈ 8–10 分钟，期间状态变终态立即返回），直至进入终态。
@@ -41,7 +44,7 @@ description: >-
 | :--- | :--- | :--- | :--- |
 | **通道零：精简 GitHub 控制面** | **SplitFlow Mac MCP (`gh_*`)** | `gh_issue_list` / `gh_issue_read` / `gh_issue_write` / `gh_issue_comment` / `gh_repo_read` / `gh_branch_push` / `gh_pr_create` / `gh_pr_read` / `gh_pr_merge` | `list_issues` / `issue_read` / `issue_write` / `add_issue_comment` / `get_file_contents` / `create_branch`+`push_files` / `create_pull_request` / `pull_request_read` / `merge_pull_request` |
 | **本机通道一（0-Token 场地）** | **SplitFlow Mac MCP** | `workspace_prepare` / `workspace_inspect` / `workspace_cleanup` | — |
-| **本机通道二（0-Agy 测试/构建门禁）** | **SplitFlow Mac MCP** | `run_integration_probe`（Stage 4a `cli` 全量测试/构建门禁 + Stage 4b 真机宿主探针，锁屏可用） / `dispatch_local_gemini_gui`（需本机未锁屏桌面） | — |
+| **本机通道二（0-Agy 测试/构建门禁）** | **SplitFlow Mac MCP** | `run_integration_probe`（Stage 4a `cli` 全量测试/构建门禁 + Stage 4b 真机宿主探针：`tauri`/`electron` 默认 `headless=false` 可见真机窗、`web` 默认无头、支持 `instances=1..=2` 与连续手势/动态断言） / `dispatch_local_gemini_gui`（需本机未锁屏桌面） | — |
 | **本机通道三（纯粹无头编码）** | **SplitFlow Mac MCP** | `dispatch_coder_job` / `poll_job(wait_seconds=25, tail_lines=10)` / `stop_job` | — |
 
 ---
@@ -80,7 +83,7 @@ description: >-
 2. **Stage 4a — 0-Agy-Token CLI 全量单测与构建门禁**：
    - 调用 `run_integration_probe(repo, issue_number, runtime_kind="cli", routes_or_scenarios=["test"], capture_screenshots=false)`（或对应仓库 `.splitflow/probe.json` 命名场景 / `package.json` 自动探测的 `verify:release`/`verify`/`test`），在同回合循环 `poll_job(job_id, wait_seconds=25, tail_lines=10)` 直至全仓测试与构建产出通过（gitignored 构建产物如 `out/`、`dist/`、`*.tsbuildinfo` 保留供 Stage 4b 复用）。
 3. **Stage 4b — 0-Agy-Token 真机宿主交互探针与画面确认**：
-   - **默认走轨道 A**：调用 `run_integration_probe(repo, issue_number, runtime_kind="electron"|"web"|"backend_service", routes_or_scenarios, steps=[...], capture_screenshots=true)`，按真实项目形态（Electron 必须走真实宿主 + CDP，Web 走无头浏览器，后端走真实服务进程）验证运行时行为；凡涉及 Electron/Web UI 交互变更，必须编排结构化 CDP `steps`（如 `wait_for` → `fill` → `click` → `press_key` → `assert_text` → `screenshot`）执行真实页面交互。
+   - **默认走轨道 A**：调用 `run_integration_probe(repo, issue_number, runtime_kind="tauri"|"electron"|"web"|"backend_service", routes_or_scenarios, headless=false, instances=1..=2, steps=[...], capture_screenshots=true)`，严格遵循 Runtime Parity 反欺骗规则（Tauri 2 走 `runtime_kind="tauri"` 真实原生回环驱动与窗口校验、Electron 走真实宿主 + CDP、Web 走浏览器、后端走真实服务进程；桌面端默认 `headless=false` 可见硬件 GPU 窗口并强制校验未锁屏）；凡涉及 Tauri/Electron/Web UI 交互变更，必须编排结构化 `steps`（如 `switch_window` → `wait_for` → `hover` / `drag` / `dblclick` / `fill` / `click` / `press_key` → `assert_text` / `assert_eval` → `screenshot`，双端联调使用 `instances=2` 与 `instance: 0|1`）执行真实页面交互。
    - **探索性交互走轨道 B（仅当用户指定或需复杂动态视觉探索，且本机桌面未锁屏时）**：调用 `dispatch_local_gemini_gui` 交由本机 `Gemini for macOS` 按剧本交互并回收报告。
 4. **云端多模态视觉与日志裁决（进入 `dclose` 前必检）**：在同回合通过 `poll_job(job_id, wait_seconds=25, tail_lines=10)` 轮询，并对 UI 探针使用 `poll_job(job_id, wait_seconds=25, include_screenshots=true)` 在终态直取内联 MCP `ImageContent`（`image/png`）真机像素截图，严格核查：
    - `uncaught_exceptions` 必须为空；

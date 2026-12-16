@@ -50,28 +50,35 @@
     {
       "name": "run_integration_probe",
       "channel": "local_verification",
-      "description": "Asynchronously run 0-Agy-token verification in the issue worktree: Stage 4a CLI test/build gates (runtime_kind='cli') or Stage 4b real application hosts (Electron + CDP, Headless Web, Backend) with optional interactive CDP action steps, collecting logs, error assertions, and screenshots. Returns job_id immediately when wait_seconds=0, or waits up to wait_seconds (0..=180) and returns the JobSnapshot JSON directly.",
+      "description": "Asynchronously run 0-Agy-token verification in the issue worktree: Stage 4a CLI test/build gates (runtime_kind='cli') or Stage 4b real application hosts (Tauri 2 loopback driver, Electron + CDP, Web, Backend) with optional visible foreground mode (headless=false), dual-instance peers (instances=1..=2), and interactive action steps, collecting logs, error assertions, and screenshots. Returns job_id immediately when wait_seconds=0, or waits up to wait_seconds (0..=180) and returns the JobSnapshot JSON directly.",
       "inputSchema": {
         "type": "object",
         "properties": {
           "repo": { "type": "string" },
           "issue_number": { "type": "integer", "minimum": 1 },
-          "runtime_kind": { "type": "string", "enum": ["electron", "web", "backend_service", "cli"] },
+          "runtime_kind": { "type": "string", "enum": ["tauri", "electron", "web", "backend_service", "cli"] },
           "routes_or_scenarios": { "type": "array", "items": { "type": "string" } },
+          "headless": { "type": "boolean", "description": "Optional foreground visibility override. Defaults to false (visible hardware-GPU desktop window) for tauri/electron and true for web." },
+          "instances": { "type": "integer", "minimum": 1, "maximum": 2, "default": 1, "description": "Number of isolated peer instances to launch (1..=2; supported on tauri/electron/web)." },
           "steps": {
             "type": "array",
             "maxItems": 64,
-            "description": "Optional sequential interactive CDP action steps (electron/web runtimes only).",
+            "description": "Optional sequential interactive action steps (tauri/electron/web runtimes only).",
             "items": {
               "type": "object",
               "properties": {
                 "action": {
                   "type": "string",
-                  "enum": ["navigate", "wait_for", "click", "fill", "press_key", "assert_visible", "assert_text", "sleep_ms", "screenshot"]
+                  "enum": ["navigate", "wait_for", "click", "dblclick", "hover", "drag", "fill", "press_key", "assert_visible", "assert_text", "assert_eval", "switch_window", "sleep_ms", "screenshot"]
                 },
                 "route": { "type": "string", "description": "Loopback route or URL for action='navigate'." },
-                "selector": { "type": "string", "description": "CSS selector for wait_for/click/fill/press_key/assert_visible/assert_text." },
-                "value": { "type": "string", "description": "Input text for fill, key name for press_key, or expected substring for assert_text." },
+                "selector": { "type": "string", "description": "CSS selector for wait_for/click/dblclick/hover/drag/fill/press_key/assert_visible/assert_text/assert_eval." },
+                "value": { "type": "string", "description": "Input text for fill, key name for press_key, expected substring for assert_text, JS predicate expression for assert_eval, or target window label/title for switch_window." },
+                "dx": { "type": "number", "minimum": -10000, "maximum": 10000, "description": "Horizontal drag delta in pixels for action='drag' (-10000..=10000)." },
+                "dy": { "type": "number", "minimum": -10000, "maximum": 10000, "description": "Vertical drag delta in pixels for action='drag' (-10000..=10000)." },
+                "steps_count": { "type": "integer", "minimum": 1, "maximum": 120, "description": "Optional interpolation frames for action='drag' (1..=120, default 12)." },
+                "duration_ms": { "type": "integer", "minimum": 0, "maximum": 10000, "description": "Optional gesture duration in ms for action='hover' (default 300) or action='drag' (default 240)." },
+                "instance": { "type": "integer", "minimum": 0, "maximum": 1, "description": "Optional 0-based target instance index when instances=2 (default 0)." },
                 "timeout_ms": { "type": "integer", "minimum": 1, "maximum": 60000, "description": "Optional per-step timeout in ms (default 5000; sleep_ms max 30000)." },
                 "label": { "type": "string", "description": "Optional [A-Za-z0-9_-]{1,32} suffix for action='screenshot'." }
               },

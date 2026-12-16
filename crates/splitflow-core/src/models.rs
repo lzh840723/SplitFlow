@@ -22,6 +22,7 @@ pub enum JobStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum AppRuntimeKind {
+    Tauri,
     Electron,
     Web,
     BackendService,
@@ -113,23 +114,29 @@ impl CoderTaskSpec {
     }
 }
 
-/// Supported interactive CDP action step types for Track A `IntegrationProbeSpec` (`DD-39-1`).
+/// Supported interactive CDP / Tauri action step types for Track A `IntegrationProbeSpec` (`DD-39-1`, `DD-59-3`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ProbeActionKind {
     Navigate,
     WaitFor,
     Click,
+    #[serde(rename = "dblclick")]
+    DblClick,
+    Hover,
+    Drag,
     Fill,
     PressKey,
     AssertVisible,
     AssertText,
+    AssertEval,
+    SwitchWindow,
     SleepMs,
     Screenshot,
 }
 
-/// Flat JSON-schema-friendly interactive CDP action step (`DD-39-1`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+/// Flat JSON-schema-friendly interactive CDP / Tauri action step (`DD-39-1`, `DD-59-3`, `DD-59-4`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ProbeActionStep {
     pub action: ProbeActionKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -139,12 +146,40 @@ pub struct ProbeActionStep {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dx: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dy: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steps_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
 }
 
-/// Specification for Track A: 0-Agy-token deterministic CDP / process integration probe.
+impl ProbeActionStep {
+    pub fn new(action: ProbeActionKind) -> Self {
+        Self {
+            action,
+            route: None,
+            selector: None,
+            value: None,
+            dx: None,
+            dy: None,
+            steps_count: None,
+            duration_ms: None,
+            instance: None,
+            timeout_ms: None,
+            label: None,
+        }
+    }
+}
+
+/// Specification for Track A: 0-Agy-token deterministic CDP / Tauri / process integration probe.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct IntegrationProbeSpec {
     pub worktree: WorktreeContext,
@@ -155,6 +190,10 @@ pub struct IntegrationProbeSpec {
     pub routes_or_scenarios: Vec<String>,
     #[serde(default)]
     pub steps: Vec<ProbeActionStep>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headless: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instances: Option<u8>,
     pub capture_screenshots: bool,
     pub fail_on_console_error: bool,
     pub timeout_seconds: u64,
@@ -292,5 +331,118 @@ mod tests {
         let mut overlap_parent = valid_spec();
         overlap_parent.allowed_paths = vec!["docs".into()];
         assert!(overlap_parent.validate_contract().is_err());
+    }
+
+    #[test]
+    fn serializes_and_deserializes_tauri_runtime_kind() {
+        let json = serde_json::to_string(&AppRuntimeKind::Tauri).unwrap();
+        assert_eq!(json, "\"tauri\"");
+
+        let parsed: AppRuntimeKind = serde_json::from_str("\"tauri\"").unwrap();
+        assert_eq!(parsed, AppRuntimeKind::Tauri);
+    }
+
+    #[test]
+    fn serializes_and_deserializes_extended_probe_action_kinds() {
+        let cases = [
+            (ProbeActionKind::DblClick, "\"dblclick\""),
+            (ProbeActionKind::Hover, "\"hover\""),
+            (ProbeActionKind::Drag, "\"drag\""),
+            (ProbeActionKind::AssertEval, "\"assert_eval\""),
+            (ProbeActionKind::SwitchWindow, "\"switch_window\""),
+        ];
+
+        for (kind, expected_json) in cases {
+            let serialized = serde_json::to_string(&kind).unwrap();
+            assert_eq!(serialized, expected_json);
+
+            let deserialized: ProbeActionKind = serde_json::from_str(expected_json).unwrap();
+            assert_eq!(deserialized, kind);
+        }
+    }
+
+    #[test]
+    fn probe_action_step_new_and_drag_fields_round_trip() {
+        let minimal = ProbeActionStep::new(ProbeActionKind::DblClick);
+        let minimal_json = serde_json::to_value(&minimal).unwrap();
+        assert_eq!(minimal_json, serde_json::json!({ "action": "dblclick" }));
+        let minimal_roundtrip: ProbeActionStep = serde_json::from_value(minimal_json).unwrap();
+        assert_eq!(minimal_roundtrip, minimal);
+
+        let mut drag = ProbeActionStep::new(ProbeActionKind::Drag);
+        drag.selector = Some("#platter".into());
+        drag.dx = Some(120.5);
+        drag.dy = Some(-15.25);
+        drag.steps_count = Some(6);
+        drag.duration_ms = Some(60);
+        drag.instance = Some(1);
+        drag.label = Some("scratch".into());
+
+        let drag_value = serde_json::to_value(&drag).unwrap();
+        assert_eq!(
+            drag_value,
+            serde_json::json!({
+                "action": "drag",
+                "selector": "#platter",
+                "dx": 120.5,
+                "dy": -15.25,
+                "steps_count": 6,
+                "duration_ms": 60,
+                "instance": 1,
+                "label": "scratch"
+            })
+        );
+
+        let drag_roundtrip: ProbeActionStep = serde_json::from_value(drag_value).unwrap();
+        assert_eq!(drag_roundtrip, drag);
+    }
+
+    #[test]
+    fn integration_probe_spec_backward_compatible_without_headless_and_instances() {
+        let legacy_json = serde_json::json!({
+            "worktree": fixture_worktree(),
+            "runtime_kind": "web",
+            "start_command": null,
+            "target_url_or_entry": "http://127.0.0.1:3000",
+            "routes_or_scenarios": ["/"],
+            "steps": [
+                {
+                    "action": "click",
+                    "selector": "#submit"
+                }
+            ],
+            "capture_screenshots": true,
+            "fail_on_console_error": true,
+            "timeout_seconds": 60
+        });
+
+        let parsed: IntegrationProbeSpec = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(parsed.runtime_kind, AppRuntimeKind::Web);
+        assert_eq!(parsed.headless, None);
+        assert_eq!(parsed.instances, None);
+        assert_eq!(parsed.steps.len(), 1);
+        assert_eq!(parsed.steps[0].action, ProbeActionKind::Click);
+        assert_eq!(parsed.steps[0].dx, None);
+        assert_eq!(parsed.steps[0].instance, None);
+
+        let reserialized = serde_json::to_value(&parsed).unwrap();
+        assert!(reserialized.get("headless").is_none());
+        assert!(reserialized.get("instances").is_none());
+
+        let tauri_json = serde_json::json!({
+            "worktree": fixture_worktree(),
+            "runtime_kind": "tauri",
+            "start_command": ["cargo", "run", "--manifest-path", "src-tauri/Cargo.toml"],
+            "target_url_or_entry": null,
+            "headless": false,
+            "instances": 2,
+            "capture_screenshots": true,
+            "fail_on_console_error": true,
+            "timeout_seconds": 120
+        });
+        let tauri_spec: IntegrationProbeSpec = serde_json::from_value(tauri_json).unwrap();
+        assert_eq!(tauri_spec.runtime_kind, AppRuntimeKind::Tauri);
+        assert_eq!(tauri_spec.headless, Some(false));
+        assert_eq!(tauri_spec.instances, Some(2));
     }
 }

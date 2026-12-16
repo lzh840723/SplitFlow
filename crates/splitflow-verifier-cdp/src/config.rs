@@ -1,6 +1,8 @@
+use std::fmt;
 use std::fs;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use splitflow_core::{
@@ -18,14 +20,22 @@ pub const DEFAULT_POST_LOAD_SETTLE_MS: u64 = 200;
 pub const DEFAULT_KILL_GRACE_PERIOD_SECS: u64 = 2;
 
 pub const MAX_PROBE_STEPS: usize = 64;
+pub const MAX_PROBE_INSTANCES: u8 = 2;
 pub const DEFAULT_STEP_TIMEOUT_MS: u64 = 5_000;
 pub const MAX_STEP_TIMEOUT_MS: u64 = 60_000;
 pub const MAX_SLEEP_MS: u64 = 30_000;
 pub const MAX_SELECTOR_CHARS: usize = 1024;
 pub const MAX_STEP_VALUE_BYTES: usize = 16_384;
 pub const MAX_STEP_LABEL_CHARS: usize = 32;
+pub const DEFAULT_HOVER_DURATION_MS: u64 = 300;
+pub const DEFAULT_DRAG_STEPS_COUNT: u32 = 12;
+pub const MAX_DRAG_STEPS_COUNT: u32 = 120;
+pub const DEFAULT_DRAG_DURATION_MS: u64 = 240;
+pub const MAX_GESTURE_DURATION_MS: u64 = 10_000;
+pub const MAX_DRAG_DELTA: f64 = 10_000.0;
+pub const MAX_WINDOW_LABEL_CHARS: usize = 256;
 
-const DISALLOWED_ELECTRON_BROWSER_BINS: &[&str] = &[
+const DISALLOWED_DESKTOP_BROWSER_BINS: &[&str] = &[
     "chrome",
     "google-chrome",
     "google chrome",
@@ -35,8 +45,11 @@ const DISALLOWED_ELECTRON_BROWSER_BINS: &[&str] = &[
     "firefox",
 ];
 
-/// Runtime configuration for Track A `CdpProbeVerifier` (`DD-1`).
-#[derive(Debug, Clone)]
+/// Injectable desktop screen-lock checker (`Ok(true)` means screen is locked) (`DD-59-2`).
+pub type DesktopLockChecker = Arc<dyn Fn() -> SplitFlowResult<bool> + Send + Sync>;
+
+/// Runtime configuration for Track A `CdpProbeVerifier` (`DD-1`, `DD-59-2`).
+#[derive(Clone)]
 pub struct CdpVerifierConfig {
     pub state_dir: PathBuf,
     pub canonical_state_dir: PathBuf,
@@ -46,6 +59,23 @@ pub struct CdpVerifierConfig {
     pub kill_grace_period: Duration,
     pub electron_bin: Option<PathBuf>,
     pub chromium_bin: Option<PathBuf>,
+    pub desktop_lock_checker: Option<DesktopLockChecker>,
+}
+
+impl fmt::Debug for CdpVerifierConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CdpVerifierConfig")
+            .field("state_dir", &self.state_dir)
+            .field("canonical_state_dir", &self.canonical_state_dir)
+            .field("default_timeout", &self.default_timeout)
+            .field("readiness_timeout", &self.readiness_timeout)
+            .field("post_load_settle", &self.post_load_settle)
+            .field("kill_grace_period", &self.kill_grace_period)
+            .field("electron_bin", &self.electron_bin)
+            .field("chromium_bin", &self.chromium_bin)
+            .field("desktop_lock_checker", &self.desktop_lock_checker.is_some())
+            .finish()
+    }
 }
 
 impl CdpVerifierConfig {
@@ -89,6 +119,10 @@ impl CdpVerifierConfig {
         cfg.default_timeout = Duration::from_secs(default_timeout_secs);
         cfg.electron_bin = electron_bin;
         cfg.chromium_bin = chromium_bin;
+        #[cfg(target_os = "macos")]
+        {
+            cfg.desktop_lock_checker = Some(Arc::new(default_macos_desktop_lock_checker));
+        }
         Ok(cfg)
     }
 
@@ -104,7 +138,36 @@ impl CdpVerifierConfig {
             kill_grace_period: Duration::from_secs(DEFAULT_KILL_GRACE_PERIOD_SECS),
             electron_bin: None,
             chromium_bin: None,
+            desktop_lock_checker: None,
         })
+    }
+
+    /// Builder method to inject a custom desktop screen-lock checker (`DD-59-2`).
+    pub fn with_desktop_lock_checker<F>(mut self, checker: F) -> Self
+    where
+        F: Fn() -> SplitFlowResult<bool> + Send + Sync + 'static,
+    {
+        self.desktop_lock_checker = Some(Arc::new(checker));
+        self
+    }
+
+    /// Fail-fast macOS screen-lock preflight before spawning visible GUI windows (`DD-59-2`).
+    pub fn check_desktop_locked_for_visible_probe(
+        &self,
+        effective_headless: bool,
+    ) -> SplitFlowResult<()> {
+        if effective_headless {
+            return Ok(());
+        }
+        if let Some(checker) = &self.desktop_lock_checker {
+            if checker()? {
+                return Err(SplitFlowError::Verifier(
+                    "macOS desktop session is locked; unlock desktop for visible GUI probe (headless=false) or pass headless=true"
+                        .into(),
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Resolve a Chromium/Chrome executable path from explicit override or common system paths.
@@ -333,9 +396,65 @@ pub async fn validate_isolated_worktree(worktree_path: &Path) -> SplitFlowResult
     Ok(canonical)
 }
 
-/// Validate an explicit `start_command` for `AppRuntimeKind::Electron`, rejecting known plain
-/// browsers upfront (`DD-2`, `TC-03`).
-pub fn validate_electron_start_command(cmd: &[String]) -> SplitFlowResult<()> {
+/// Resolve effective `headless` mode from `runtime_kind` and optional caller override (`DD-59-2`).
+pub fn resolve_effective_headless(runtime_kind: AppRuntimeKind, requested: Option<bool>) -> bool {
+    match runtime_kind {
+        AppRuntimeKind::Tauri | AppRuntimeKind::Electron => requested.unwrap_or(false),
+        AppRuntimeKind::Web => requested.unwrap_or(true),
+        AppRuntimeKind::BackendService | AppRuntimeKind::Cli => true,
+    }
+}
+
+/// Resolve and validate `instances` (`None -> 1`, `Some(1..=2) -> n`, else `ContractViolation`) (`DD-59-4`).
+pub fn resolve_effective_instances(requested: Option<u8>) -> SplitFlowResult<u8> {
+    match requested {
+        None => Ok(1),
+        Some(n) if (1..=MAX_PROBE_INSTANCES).contains(&n) => Ok(n),
+        Some(other) => Err(SplitFlowError::ContractViolation(format!(
+            "instances must be in 1..={MAX_PROBE_INSTANCES}, got {other}"
+        ))),
+    }
+}
+
+/// Parse `/usr/sbin/ioreg -n Root -d1 -a` XML plist output for macOS screen-lock flags (`DD-59-2`).
+pub fn parse_ioreg_screen_locked(plist_xml: &str) -> bool {
+    for key in ["CGSSessionScreenIsLocked", "IOConsoleLocked"] {
+        let needle = format!("<key>{key}</key>");
+        let mut rest = plist_xml;
+        while let Some(pos) = rest.find(&needle) {
+            let after = &rest[pos + needle.len()..];
+            let trimmed = after.trim_start();
+            if trimmed.starts_with("<true/>") || trimmed.starts_with("<true />") {
+                return true;
+            }
+            rest = after;
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "macos")]
+fn default_macos_desktop_lock_checker() -> SplitFlowResult<bool> {
+    let output = match std::process::Command::new("/usr/sbin/ioreg")
+        .args(["-n", "Root", "-d1", "-a"])
+        .output()
+    {
+        Ok(out) => out,
+        Err(_) => return Ok(false),
+    };
+    if !output.status.success() {
+        return Ok(false);
+    }
+    let xml = String::from_utf8_lossy(&output.stdout);
+    Ok(parse_ioreg_screen_locked(&xml))
+}
+
+/// Validate an explicit `start_command` for desktop runtimes (`Tauri` / `Electron`), rejecting
+/// plain browser binaries upfront (`DD-2`, `DD-59-1`, `TC-03`, `TC-59-01`).
+pub fn validate_desktop_start_command(
+    cmd: &[String],
+    runtime_kind: AppRuntimeKind,
+) -> SplitFlowResult<()> {
     if cmd.is_empty() || cmd[0].trim().is_empty() {
         return Err(SplitFlowError::ContractViolation(
             "start_command must not be empty or have a blank program name".into(),
@@ -350,14 +469,19 @@ pub fn validate_electron_start_command(cmd: &[String]) -> SplitFlowResult<()> {
         .to_ascii_lowercase();
     let normalized = basename.strip_suffix(".exe").unwrap_or(&basename);
 
-    if DISALLOWED_ELECTRON_BROWSER_BINS.contains(&normalized) {
+    if DISALLOWED_DESKTOP_BROWSER_BINS.contains(&normalized) {
         return Err(SplitFlowError::ContractViolation(format!(
-            "plain browser binary '{}' is forbidden for AppRuntimeKind::Electron",
+            "plain browser binary '{}' is forbidden for AppRuntimeKind::{runtime_kind:?}",
             program
         )));
     }
 
     Ok(())
+}
+
+/// Backward-compatible wrapper validating an explicit `start_command` for `AppRuntimeKind::Electron`.
+pub fn validate_electron_start_command(cmd: &[String]) -> SplitFlowResult<()> {
+    validate_desktop_start_command(cmd, AppRuntimeKind::Electron)
 }
 
 /// Validate a single route/URL entry for `Electron`, `Web`, or `BackendService` using WHATWG
@@ -456,6 +580,18 @@ pub fn validate_target_url_or_entry(
             })?;
             verify_loopback_url(&parsed, &["http", "https"])
         }
+        AppRuntimeKind::Tauri => {
+            if target.contains("://") {
+                let parsed = Url::parse(target).map_err(|err| {
+                    SplitFlowError::ContractViolation(format!(
+                        "invalid Tauri target_url_or_entry '{target}': {err}"
+                    ))
+                })?;
+                verify_loopback_url(&parsed, &["http", "https"])
+            } else {
+                validate_relative_worktree_entry(target, canonical_worktree)
+            }
+        }
         AppRuntimeKind::Electron => {
             if target.contains("://") {
                 let parsed = Url::parse(target).map_err(|err| {
@@ -513,11 +649,33 @@ pub fn validate_relative_worktree_entry(
     Ok(())
 }
 
-/// Synchronous fail-closed validation of interactive CDP `steps` (`DD-39-1`).
+/// Synchronous fail-closed validation of interactive `steps` (`DD-39-1`, `DD-59-3`).
 pub fn validate_probe_steps(
     runtime_kind: AppRuntimeKind,
     steps: &[ProbeActionStep],
 ) -> SplitFlowResult<()> {
+    validate_probe_steps_with_instances(runtime_kind, steps, None)
+}
+
+/// Synchronous fail-closed validation of `instances` and interactive `steps` (`DD-59-3`, `DD-59-4`).
+pub fn validate_probe_steps_with_instances(
+    runtime_kind: AppRuntimeKind,
+    steps: &[ProbeActionStep],
+    instances: Option<u8>,
+) -> SplitFlowResult<()> {
+    let effective_instances = resolve_effective_instances(instances)?;
+    let interactive_runtime = matches!(
+        runtime_kind,
+        AppRuntimeKind::Tauri | AppRuntimeKind::Electron | AppRuntimeKind::Web
+    );
+
+    if effective_instances > 1 && !interactive_runtime {
+        return Err(SplitFlowError::ContractViolation(
+            "multi-instance probes (instances > 1) are only supported for 'tauri', 'electron', and 'web' runtimes"
+                .into(),
+        ));
+    }
+
     if steps.len() > MAX_PROBE_STEPS {
         return Err(SplitFlowError::ContractViolation(format!(
             "steps length {} exceeds maximum {MAX_PROBE_STEPS}",
@@ -525,14 +683,21 @@ pub fn validate_probe_steps(
         )));
     }
 
-    if !steps.is_empty() && !matches!(runtime_kind, AppRuntimeKind::Electron | AppRuntimeKind::Web)
-    {
+    if !steps.is_empty() && !interactive_runtime {
         return Err(SplitFlowError::ContractViolation(
-            "interactive CDP 'steps' are only supported for 'electron' and 'web' runtimes".into(),
+            "interactive 'steps' are only supported for 'tauri', 'electron', and 'web' runtimes"
+                .into(),
         ));
     }
 
     for (idx, step) in steps.iter().enumerate() {
+        let step_instance = step.instance.unwrap_or(0);
+        if step_instance >= effective_instances {
+            return Err(SplitFlowError::ContractViolation(format!(
+                "step #{idx} instance ({step_instance}) is out of range for instances={effective_instances}"
+            )));
+        }
+
         if let Some(lbl) = &step.label {
             let len = lbl.chars().count();
             if len == 0
@@ -573,8 +738,52 @@ pub fn validate_probe_steps(
                     ))
                 })?;
             }
-            ProbeActionKind::WaitFor | ProbeActionKind::Click | ProbeActionKind::AssertVisible => {
+            ProbeActionKind::WaitFor
+            | ProbeActionKind::Click
+            | ProbeActionKind::DblClick
+            | ProbeActionKind::AssertVisible => {
                 validate_step_selector(idx, step.selector.as_deref(), step.action)?;
+            }
+            ProbeActionKind::Hover => {
+                validate_step_selector(idx, step.selector.as_deref(), step.action)?;
+                if let Some(dur) = step.duration_ms {
+                    if dur > MAX_GESTURE_DURATION_MS {
+                        return Err(SplitFlowError::ContractViolation(format!(
+                            "step #{idx} (hover) duration_ms ({dur}) must be <= {MAX_GESTURE_DURATION_MS}"
+                        )));
+                    }
+                }
+            }
+            ProbeActionKind::Drag => {
+                validate_step_selector(idx, step.selector.as_deref(), step.action)?;
+                if step.dx.is_none() && step.dy.is_none() {
+                    return Err(SplitFlowError::ContractViolation(format!(
+                        "step #{idx} (drag) requires at least one of 'dx' or 'dy'"
+                    )));
+                }
+                for (axis, maybe_val) in [("dx", step.dx), ("dy", step.dy)] {
+                    if let Some(v) = maybe_val {
+                        if !v.is_finite() || !(-MAX_DRAG_DELTA..=MAX_DRAG_DELTA).contains(&v) {
+                            return Err(SplitFlowError::ContractViolation(format!(
+                                "step #{idx} (drag) {axis} ({v}) must be finite and within -{MAX_DRAG_DELTA}..={MAX_DRAG_DELTA}"
+                            )));
+                        }
+                    }
+                }
+                if let Some(sc) = step.steps_count {
+                    if !(1..=MAX_DRAG_STEPS_COUNT).contains(&sc) {
+                        return Err(SplitFlowError::ContractViolation(format!(
+                            "step #{idx} (drag) steps_count ({sc}) must be in 1..={MAX_DRAG_STEPS_COUNT}"
+                        )));
+                    }
+                }
+                if let Some(dur) = step.duration_ms {
+                    if dur > MAX_GESTURE_DURATION_MS {
+                        return Err(SplitFlowError::ContractViolation(format!(
+                            "step #{idx} (drag) duration_ms ({dur}) must be <= {MAX_GESTURE_DURATION_MS}"
+                        )));
+                    }
+                }
             }
             ProbeActionKind::Fill => {
                 validate_step_selector(idx, step.selector.as_deref(), step.action)?;
@@ -599,6 +808,41 @@ pub fn validate_probe_steps(
                 if value.is_empty() || value.len() > MAX_STEP_VALUE_BYTES || value.contains('\0') {
                     return Err(SplitFlowError::ContractViolation(format!(
                         "step #{idx} (assert_text) value must be 1..={MAX_STEP_VALUE_BYTES} bytes and contain no NUL bytes"
+                    )));
+                }
+            }
+            ProbeActionKind::AssertEval => {
+                let expr = step.value.as_deref().ok_or_else(|| {
+                    SplitFlowError::ContractViolation(format!(
+                        "step #{idx} (assert_eval) requires non-empty 'value' JS expression"
+                    ))
+                })?;
+                if expr.trim().is_empty()
+                    || expr.len() > MAX_STEP_VALUE_BYTES
+                    || expr.contains('\0')
+                {
+                    return Err(SplitFlowError::ContractViolation(format!(
+                        "step #{idx} (assert_eval) value must be 1..={MAX_STEP_VALUE_BYTES} non-blank bytes without NUL bytes"
+                    )));
+                }
+                if let Some(sel) = step.selector.as_deref() {
+                    validate_step_selector(idx, Some(sel), step.action)?;
+                }
+            }
+            ProbeActionKind::SwitchWindow => {
+                let target = step.value.as_deref().ok_or_else(|| {
+                    SplitFlowError::ContractViolation(format!(
+                        "step #{idx} (switch_window) requires non-empty 'value' window label or title"
+                    ))
+                })?;
+                let char_len = target.chars().count();
+                if target.trim().is_empty()
+                    || char_len == 0
+                    || char_len > MAX_WINDOW_LABEL_CHARS
+                    || target.chars().any(char::is_control)
+                {
+                    return Err(SplitFlowError::ContractViolation(format!(
+                        "step #{idx} (switch_window) value must be 1..={MAX_WINDOW_LABEL_CHARS} non-blank, non-control chars"
                     )));
                 }
             }
@@ -661,12 +905,12 @@ fn validate_step_selector(
     Ok(())
 }
 
-/// Synchronous pre-dispatch validation of `IntegrationProbeSpec` (Gates 1 & 3 of `DD-1`).
+/// Synchronous pre-dispatch validation of `IntegrationProbeSpec` (Gates 1 & 3 of `DD-1`, `DD-59-1..4`).
 pub fn validate_target_and_routes(
     spec: &IntegrationProbeSpec,
     canonical_worktree: &Path,
 ) -> SplitFlowResult<()> {
-    validate_probe_steps(spec.runtime_kind, &spec.steps)?;
+    validate_probe_steps_with_instances(spec.runtime_kind, &spec.steps, spec.instances)?;
 
     if !(MIN_TIMEOUT_SECS..=MAX_TIMEOUT_SECS).contains(&spec.timeout_seconds) {
         return Err(SplitFlowError::ContractViolation(format!(
@@ -681,13 +925,19 @@ pub fn validate_target_and_routes(
                 "start_command must not be empty or have a blank program name".into(),
             ));
         }
-        if spec.runtime_kind == AppRuntimeKind::Electron {
-            validate_electron_start_command(cmd)?;
+        if matches!(
+            spec.runtime_kind,
+            AppRuntimeKind::Tauri | AppRuntimeKind::Electron
+        ) {
+            validate_desktop_start_command(cmd, spec.runtime_kind)?;
         }
     }
 
     match spec.runtime_kind {
-        AppRuntimeKind::Electron | AppRuntimeKind::Web | AppRuntimeKind::BackendService => {
+        AppRuntimeKind::Tauri
+        | AppRuntimeKind::Electron
+        | AppRuntimeKind::Web
+        | AppRuntimeKind::BackendService => {
             if let Some(target) = &spec.target_url_or_entry {
                 validate_target_url_or_entry(spec.runtime_kind, target, canonical_worktree)?;
             }

@@ -3,6 +3,7 @@ use std::ffi::{OsStr, OsString};
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use splitflow_core::{
@@ -13,18 +14,23 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use crate::config::{ValidatedWorkspaceConfig, WorkspaceConfig};
 use crate::paths::{
     resolve_allowlisted_repo_path, resolve_issue_worktree_path, validate_and_resolve_log_path,
-    verify_safe_worktree_file,
+    validate_repo_name, verify_safe_worktree_file, ResolvedRepo,
 };
 use crate::runner::{CommandOutput, CommandRunner, TokioCommandRunner};
 
 const MAX_LOG_TAIL_LINES: usize = 200;
 const MAX_LOG_TAIL_BYTES: u64 = 1024 * 1024;
 
+/// Optional hook invoked inside the blocking filesystem probe task before
+/// resolving allowlisted repository paths (for deterministic timeout testing).
+pub type FsProbeHook = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// Deterministic 0-Token Git worktree manager implementing [`WorkspaceManagerAdapter`].
 pub struct GitWorkspaceManager {
     config: ValidatedWorkspaceConfig,
     runner: Arc<dyn CommandRunner>,
     repo_locks: Mutex<BTreeMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
+    fs_probe_hook: Option<FsProbeHook>,
 }
 
 impl GitWorkspaceManager {
@@ -51,12 +57,58 @@ impl GitWorkspaceManager {
             config,
             runner,
             repo_locks: Mutex::new(BTreeMap::new()),
+            fs_probe_hook: None,
         }
+    }
+
+    /// Override the fail-fast filesystem probe timeout on this manager's validated configuration.
+    pub fn with_fs_probe_timeout(mut self, timeout: Duration) -> Self {
+        self.config = self.config.with_fs_probe_timeout(timeout);
+        self
+    }
+
+    /// Attach a hook executed inside the blocking filesystem probe task before
+    /// resolving allowlisted repository paths (for deterministic timeout testing).
+    pub fn with_fs_probe_hook(mut self, hook: FsProbeHook) -> Self {
+        self.fs_probe_hook = Some(hook);
+        self
     }
 
     /// Access the validated workspace configuration.
     pub fn config(&self) -> &ValidatedWorkspaceConfig {
         &self.config
+    }
+
+    /// Resolve `repo_name` inside a bounded `spawn_blocking` task so a macOS TCC
+    /// modal blocking allowlisted repo roots fails fast (`DD-59-5`).
+    async fn resolve_allowlisted_repo_with_timeout(
+        &self,
+        repo_name: &str,
+    ) -> SplitFlowResult<ResolvedRepo> {
+        validate_repo_name(repo_name)?;
+
+        let config = self.config.clone();
+        let repo_name_owned = repo_name.to_string();
+        let probe_timeout = self.config.fs_probe_timeout();
+        let probe_hook = self.fs_probe_hook.clone();
+
+        let handle = tokio::task::spawn_blocking(move || {
+            if let Some(hook) = probe_hook {
+                hook(&repo_name_owned);
+            }
+            resolve_allowlisted_repo_path(&config, &repo_name_owned)
+        });
+
+        match tokio::time::timeout(probe_timeout, handle).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(join_err)) => Err(SplitFlowError::Worktree(format!(
+                "filesystem probe task failed for '{repo_name}': {join_err}"
+            ))),
+            Err(_) => Err(SplitFlowError::Worktree(format!(
+                "filesystem access to allowlisted repo roots timed out after {:?} for '{repo_name}' (likely macOS TCC prompt waiting on screen or Full Disk Access needed for splitflowd)",
+                self.config.fs_probe_timeout()
+            ))),
+        }
     }
 
     fn repo_mutex(&self, canonical_repo: &Path) -> Arc<tokio::sync::Mutex<()>> {
@@ -564,7 +616,7 @@ impl WorkspaceManagerAdapter for GitWorkspaceManager {
         branch_name: &str,
         install_deps: bool,
     ) -> SplitFlowResult<WorktreeContext> {
-        let resolved = resolve_allowlisted_repo_path(&self.config, repo_name)?;
+        let resolved = self.resolve_allowlisted_repo_with_timeout(repo_name).await?;
         let repo_lock = self.repo_mutex(&resolved.canonical_repo);
         let _repo_guard = repo_lock.lock().await;
 
@@ -825,7 +877,7 @@ impl WorkspaceManagerAdapter for GitWorkspaceManager {
         log_relpath: Option<&str>,
         tail_lines: usize,
     ) -> SplitFlowResult<WorkspaceInspection> {
-        let resolved = resolve_allowlisted_repo_path(&self.config, repo_name)?;
+        let resolved = self.resolve_allowlisted_repo_with_timeout(repo_name).await?;
         self.verify_primary_git_repo(&resolved.canonical_repo)
             .await?;
 
@@ -922,7 +974,7 @@ impl WorkspaceManagerAdapter for GitWorkspaceManager {
         issue_number: u64,
         sync_main: bool,
     ) -> SplitFlowResult<serde_json::Value> {
-        let resolved = resolve_allowlisted_repo_path(&self.config, repo_name)?;
+        let resolved = self.resolve_allowlisted_repo_with_timeout(repo_name).await?;
         let repo_lock = self.repo_mutex(&resolved.canonical_repo);
         let _repo_guard = repo_lock.lock().await;
 
