@@ -1,0 +1,72 @@
+{
+  "issue": 59,
+  "title": "feat(verifier,mcp): 支持 Tauri 2 可见真机窗口探针、连续拖拽/动态时序断言、多窗切换与双实例对联验证",
+  "baseline_commit": "3946e2baf3ae4346a83ed445dd1a879a78b8156b",
+  "requirements": [
+    {
+      "ac": "AC-1",
+      "summary": "AppRuntimeKind::Tauri native loopback QA driver verifier, anti-spoofing gate, and PNG screenshot capture",
+      "design_ids": ["DD-59-1"],
+      "test_ids": ["TC-59-01", "TC-59-07"],
+      "files": [
+        "crates/splitflow-core/src/models.rs",
+        "crates/splitflow-verifier-cdp/src/tauri_driver.rs",
+        "crates/splitflow-verifier-cdp/src/launcher.rs",
+        "crates/splitflow-verifier-cdp/src/config.rs",
+        "crates/splitflow-verifier-cdp/src/lib.rs"
+      ]
+    },
+    {
+      "ac": "AC-2",
+      "summary": "Visible foreground window execution (headless: Option<bool>), hardware GPU preservation, and macOS screen-lock fail-fast preflight",
+      "design_ids": ["DD-59-2"],
+      "test_ids": ["TC-59-02", "TC-59-07"],
+      "files": [
+        "crates/splitflow-core/src/models.rs",
+        "crates/splitflow-verifier-cdp/src/config.rs",
+        "crates/splitflow-verifier-cdp/src/launcher.rs",
+        "crates/splitflow-verifier-cdp/src/verifier.rs"
+      ]
+    },
+    {
+      "ac": "AC-3",
+      "summary": "Rich interactive gestures (drag, dblclick, hover), dynamic/temporal assertions (assert_eval), and multi-window switching (switch_window)",
+      "design_ids": ["DD-59-3"],
+      "test_ids": ["TC-59-01", "TC-59-03", "TC-59-05"],
+      "files": [
+        "crates/splitflow-core/src/models.rs",
+        "crates/splitflow-verifier-cdp/src/cdp_client.rs",
+        "crates/splitflow-verifier-cdp/src/tauri_driver.rs",
+        "crates/splitflow-verifier-cdp/src/config.rs",
+        "crates/splitflow-verifier-cdp/src/launcher.rs"
+      ]
+    },
+    {
+      "ac": "AC-4",
+      "summary": "Multi-instance isolated peer orchestration (instances: 1..=2 and per-step instance routing)",
+      "design_ids": ["DD-59-4"],
+      "test_ids": ["TC-59-04", "TC-59-05", "TC-59-07"],
+      "files": [
+        "crates/splitflow-core/src/models.rs",
+        "crates/splitflow-verifier-cdp/src/supervisor.rs",
+        "crates/splitflow-verifier-cdp/src/launcher.rs",
+        "crates/splitflow-verifier-cdp/src/verifier.rs"
+      ]
+    },
+    {
+      "ac": "AC-5",
+      "summary": "Non-blocking workspace filesystem TCC timeout diagnostic and 1:1 MCP schema/instructions/SKILL.md/README sync",
+      "design_ids": ["DD-59-5"],
+      "test_ids": ["TC-59-06", "TC-59-07"],
+      "files": [
+        "crates/splitflow-workspace/src/config.rs",
+        "crates/splitflow-workspace/src/manager.rs",
+        "crates/splitflowd/src/tools.rs",
+        "crates/splitflowd/tests/gateway_contract.rs",
+        "contracts/mcp-tools.schema.json",
+        "skills/splitflow-orchestrator/SKILL.md",
+        "README.md"
+      ]
+    }
+  ]
+}
