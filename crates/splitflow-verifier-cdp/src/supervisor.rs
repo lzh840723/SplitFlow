@@ -19,7 +19,7 @@ pub const MAX_LOG_TAIL_LINES: usize = 200;
 const MAX_TAIL_READ_WINDOW_BYTES: u64 = 1024 * 1024;
 const STOP_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Per-job isolated directory layout inside `<SPLITFLOW_STATE_DIR>/<job_id>/` (`DD-1`).
+/// Per-job isolated directory layout inside `<SPLITFLOW_STATE_DIR>/<job_id>/` (`DD-1`, `DD-59-4`).
 #[derive(Debug, Clone)]
 pub struct ProbeJobLayout {
     pub job_dir: PathBuf,
@@ -27,6 +27,56 @@ pub struct ProbeJobLayout {
     pub screenshots_dir: PathBuf,
     pub profile_dir: PathBuf,
     pub tmp_dir: PathBuf,
+}
+
+impl ProbeJobLayout {
+    /// Return the isolated profile directory for instance `idx` (`0..instances`).
+    /// Uses `profile/` when `instances <= 1` and `profile-{idx}/` when `instances > 1` (`DD-59-4`).
+    pub fn instance_profile_dir(&self, idx: u8, instances: u8) -> SplitFlowResult<PathBuf> {
+        if instances <= 1 {
+            return Ok(self.profile_dir.clone());
+        }
+        let dir = self.job_dir.join(format!("profile-{idx}"));
+        if !dir.exists() {
+            create_dir_0700(&dir)?;
+        } else {
+            ensure_not_symlink(&dir)?;
+        }
+        Ok(dir)
+    }
+
+    /// Return the isolated temporary directory for instance `idx` (`0..instances`).
+    /// Uses `tmp/` when `instances <= 1` and `tmp-{idx}/` when `instances > 1` (`DD-59-4`).
+    pub fn instance_tmp_dir(&self, idx: u8, instances: u8) -> SplitFlowResult<PathBuf> {
+        if instances <= 1 {
+            return Ok(self.tmp_dir.clone());
+        }
+        let dir = self.job_dir.join(format!("tmp-{idx}"));
+        if !dir.exists() {
+            create_dir_0700(&dir)?;
+        } else {
+            ensure_not_symlink(&dir)?;
+        }
+        Ok(dir)
+    }
+
+    /// Remove all scratch directories (`profile`, `tmp`, `profile-*`, `tmp-*`) under `job_dir`.
+    pub fn cleanup_scratch(&self) {
+        for dir in [&self.profile_dir, &self.tmp_dir] {
+            if dir.exists() {
+                let _ = fs::remove_dir_all(dir);
+            }
+        }
+        if let Ok(entries) = fs::read_dir(&self.job_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let s = name.to_string_lossy();
+                if s.starts_with("profile-") || s.starts_with("tmp-") {
+                    let _ = fs::remove_dir_all(entry.path());
+                }
+            }
+        }
+    }
 }
 
 struct ActiveProbeEntry {

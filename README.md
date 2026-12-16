@@ -33,8 +33,8 @@
    围绕 `聊思路 → 开 Issue → 冻结设计与独立审查 (dplan) → 隔离施工 (dtask) → 真机结合测试与画面确认 (DAccept) → 验收合并清场 (dclose)` 运转。编码前必须先冻结修改边界与独立验收判据（Independent Oracle），杜绝编码 Agent 在仓库里盲目 `grep` 猜需求。
 3. **确定性脚手架优先于 AI 盲探（Deterministic Harness First）**
    创建 `git worktree`、安装锁文件依赖、拉起本地前后端/Electron 宿主、采集 CDP 控制台异常与截图，本质都是确定性工程动作，应由 **0 Token 的原生 Rust 逻辑**完成，只把“架构决策、视觉判断、代码生成”留给 AI。
-4. **隔离优先与 Fail-Closed 真机门禁**
-   一切自动化编码与结合测试均在主工作区同级的独立 `git worktree`（如 `../<repo>-wt-<issue>`）中运行，绝不污染主干工作区。桌面应用（如 Electron）必须拉起真实宿主与 `preload` IPC 桥接（禁止仅用普通浏览器托管前端糊弄），严格断言 `0 未捕获异常` + `0 console.error` 后才允许合并。
+4. **隔离优先与 Fail-Closed 真机门禁（Runtime Parity 反欺骗）**
+   一切自动化编码与结合测试均在主工作区同级的独立 `git worktree`（如 `../<repo>-wt-<issue>`）中运行，绝不污染主干工作区。桌面应用（`runtime_kind="tauri"` Tauri 2 回环 QA Driver / `runtime_kind="electron"` Electron + CDP）默认以 `headless=false` 启动真实可见硬件 GPU 桌面窗口并校验原生桥接与反欺骗门禁（禁止用普通浏览器冒充桌面宿主，锁屏态 Fail-Closed 拦截），严格断言 `0 未捕获异常` + `0 console.error` 后才允许合并。
 5. **系统级异步监管与进程树熔断（Unix Process-Group Kill-Switch）**
    远程 Streamable HTTP MCP 请求的网关超时通常在数十秒级，而一次完整的本地构建或无头编码往往耗时数分钟。所有长耗时任务采用 **`dispatch`（秒回 `job_id`）+ `poll`（状态轮询）+ `stop`（基于 Unix `pgid` 进程组连根清理子进程树）**，杜绝僵尸端口与失控烧额度。
 
@@ -96,7 +96,7 @@ flowchart TB
 | **1. 聊思路 & 开单** | 需求探索 | **100% 主导**：语音沟通想法，调 `GitHub MCP` 查重并创建带明确 AC 与 Scope 的 Issue | 待命（按需只读查看本地未提交草稿） | **休眠** | **0%** |
 | **2. 设计与审查** | `dplan` | **主导独立审查**：扮演只读 `design-reviewer`，核准后直接远端提纯文档 PR 并合入主干 | 按需读取本地代码基线、运行本地文档/追踪一致性检查器 | **休眠** | **0%** |
 | **3. 开始制造** | `dtask` | **异步派单与同回合监工**：下发冻结后的设计文档路径，同回合循环 `poll_job(wait_seconds=25, tail_lines=10)` 直至终态 | 自动切出隔离 `git worktree`、校验开工门禁，准备干净场地 | **纯粹编译器主力出场**：仅在限定 `allowed_paths` 内编写实现源码与单元测试源码（不跑全仓测试套件或生产打包），写完即提交并推分支 | **100% 花在写代码刀刃上** |
-| **4. 0-Agy 两段式验证** | `DAccept` (Stage 4a → 4b) | **多模态视觉与日志裁决**：审阅 Stage 4a 全量测试/构建日志，并通过 `poll_job(job_id, wait_seconds=25, include_screenshots=true)` 直收 Stage 4b 真机内联 `ImageContent` 像素截图与错误栈；若需改代码，提炼成**精确到文件/符号的窄范围热修指令** | **100% 扛下测试与构建重活**：**Stage 4a** 以 `run_integration_probe(runtime_kind="cli")` 0-Agy-Token 跑通全仓单测与构建；**Stage 4b** 启动真实 Electron/Web/Backend 宿主执行 CDP 交互剧本 `steps`（`wait_for`/`click`/`fill`/`press_key`/`assert_text`/`screenshot`）或本机 `Gemini.app` 做真机验证与截图采集 | **休眠**（仅在抓出真实代码缺陷时被点射唤醒做最小热修，不参与全量跑测与排查） | **极低（仅热修）** |
+| **4. 0-Agy 两段式验证** | `DAccept` (Stage 4a → 4b) | **多模态视觉与日志裁决**：审阅 Stage 4a 全量测试/构建日志，并通过 `poll_job(job_id, wait_seconds=25, include_screenshots=true)` 直收 Stage 4b 真机内联 `ImageContent` 像素截图与错误栈；若需改代码，提炼成**精确到文件/符号的窄范围热修指令** | **100% 扛下测试与构建重活**：**Stage 4a** 以 `run_integration_probe(runtime_kind="cli")` 0-Agy-Token 跑通全仓单测与构建；**Stage 4b** 启动真实 Tauri 2 (`runtime_kind="tauri"`)/Electron/Web/Backend 宿主（桌面默认 `headless=false` 可见真机窗，支持 `instances=1..=2` 双实例对联）执行交互剧本 `steps`（`wait_for`/`click`/`dblclick`/`hover`/`drag`/`fill`/`press_key`/`assert_text`/`assert_eval`/`switch_window`/`screenshot`）或本机 `Gemini.app` 做真机验证与截图采集 | **休眠**（仅在抓出真实代码缺陷时被点射唤醒做最小热修，不参与全量跑测与排查） | **极低（仅热修）** |
 | **5. 合并收尾** | `DAccept` (Step 4) / `dclose` | **单据闭环**：调 `GitHub MCP` 核查行内 Review、Squash Merge PR、回填验收记录并关闭 Issue | 执行确定性清场：强制移除临时 worktree 与分支，主工作区 `git pull --ff-only` | **休眠** | **0%** |
 
 ---
@@ -105,9 +105,9 @@ flowchart TB
 
 为了在不消耗 Antigravity 额度的前提下完成本地结合测试（IT）与画面确认，架构提供两条互补的本地验证轨道：
 
-### 轨道 A（默认主干，支持锁屏运行）：原生 CDP 交互探针 + 云端 `ImageContent` 多模态验收
-- **原理**：结合测试中 90% 的操作（分配空闲端口起后端、拉起 Electron `--remote-debugging-port` 或无头浏览器、执行结构化 CDP 交互动作序列 `steps`：`navigate` / `wait_for` / `click` / `fill` / `press_key` / `assert_visible` / `assert_text` / `sleep_ms` / `screenshot`，监听 `Runtime.exceptionThrown` / `console.error` / 进程 `stdout` 并采集 `Page.captureScreenshot`）由 `splitflowd` 内置探针以 **0 Token** 完成，随后由云端在 Stage 4b 终态通过 `poll_job(job_id, wait_seconds=25, include_screenshots=true)` 直接接收沙箱校验后的内联 MCP `ImageContent`（`image/png`）像素截图与异常摘要，在 `dclose` 前完成视觉裁决。
-- **优势**：零外部庞大测试运行时依赖、无随机幻觉、**不受 macOS 锁屏限制**，适合作为每次 PR 合并前的硬性发布门禁。
+### 轨道 A（默认主干）：原生 Tauri / CDP 真机探针 + 云端 `ImageContent` 多模态验收
+- **原理**：结合测试中 90% 的操作（分配空闲端口起后端、拉起真实 `runtime_kind="tauri"` 回环 QA Driver / Electron `--remote-debugging-port` / Web 浏览器、支持 `headless=false` 可见硬件 GPU 桌面窗口与 Runtime Parity 反欺骗门禁、支持 `instances=1..=2` 双隔离对联实例、执行 14 类结构化交互动作序列 `steps`：`navigate` / `wait_for` / `click` / `dblclick` / `hover` / `drag` / `fill` / `press_key` / `assert_visible` / `assert_text` / `assert_eval` / `switch_window` / `sleep_ms` / `screenshot`，监听 `Runtime.exceptionThrown` / `console.error` / 进程 `stdout` 并采集真机 PNG 截图）由 `splitflowd` 内置探针以 **0 Token** 完成，随后由云端在 Stage 4b 终态通过 `poll_job(job_id, wait_seconds=25, include_screenshots=true)` 直接接收沙箱校验后的内联 MCP `ImageContent`（`image/png`）像素截图与异常摘要，在 `dclose` 前完成视觉裁决。
+- **优势**：零外部庞大测试运行时依赖、无随机幻觉、无头 Web/CLI 模式不受锁屏限制，可见桌面模式（`headless=false`）在锁屏态快速 Fail-Closed 提示，适合作为每次 PR 合并前的硬性发布门禁。
 
 ### 轨道 B（可选扩展，适合探索性 UI 测试）：`Gemini for macOS` 原生 GUI 桥接
 - **原理**：针对尚未编写固定探针的新界面交互，由 `splitflowd` 调用 macOS `osascript` / Accessibility 唤醒本机已打开的 `Gemini.app`，注入测试剧本（可联动 `@Computer use` 在独立后台窗口点击本地测试页），并监听共享 worktree 下的结构化报告文件（如 `.splitflow/it-report.json`）异步回收结果。
@@ -128,7 +128,7 @@ flowchart TB
 | **通道一：场地与门禁** | `workspace_prepare` | 同步 | 拉取远端分支，创建隔离 `git worktree`，按锁文件装依赖并执行前置门禁检查 |
 | **通道一：场地与门禁** | `workspace_inspect` | 同步（只读） | 查看本机 worktree 列表、当前 HEAD、`git diff --stat` 或读取指定本地日志文件尾部 |
 | **通道一：场地与门禁** | `workspace_cleanup` | 同步 | 验证代码已安全合入远端后，销毁对应临时 worktree 与分支，同步主干 |
-| **通道二：测试与构建门禁** | `run_integration_probe` | 异步 (`job_id`) / 可选内联首等 | 0-Agy-Token 两段式验证：Stage 4a CLI 全量单测/构建门禁（`runtime_kind="cli"`，支持 `.splitflow/probe.json` 命名场景与 `package.json` 自动探测）→ Stage 4b 真实应用宿主（Electron CDP / Web / Backend）支持多步 CDP 交互剧本 `steps`（`wait_for`/`click`/`fill`/`press_key`/`assert_text`/`screenshot`）、冒烟断言、抓截图与全链路日志；支持可选 `wait_seconds`（`0..=180`）与 `tail_lines`（`0..=200`）内联首等并直接返回 `JobSnapshot` |
+| **通道二：测试与构建门禁** | `run_integration_probe` | 异步 (`job_id`) / 可选内联首等 | 0-Agy-Token 两段式验证：Stage 4a CLI 全量单测/构建门禁（`runtime_kind="cli"`，支持 `.splitflow/probe.json` 命名场景与 `package.json` 自动探测）→ Stage 4b 真实应用宿主（`runtime_kind="tauri"` Tauri 2 回环驱动 / Electron CDP / Web / Backend；桌面端默认 `headless=false` 可见硬件 GPU 窗口并强制反欺骗，支持 `instances=1..=2` 双实例对联）支持 14 类多步交互剧本 `steps`（`navigate`/`wait_for`/`click`/`dblclick`/`hover`/`drag`/`fill`/`press_key`/`assert_visible`/`assert_text`/`assert_eval`/`switch_window`/`sleep_ms`/`screenshot`）、冒烟断言、抓截图与全链路日志；支持可选 `wait_seconds`（`0..=180`）与 `tail_lines`（`0..=200`）内联首等并直接返回 `JobSnapshot` |
 | **通道二：测试与画面** | `dispatch_local_gemini_gui` | 异步 (`job_id`) | （可选）通过 GUI 桥接驱动本机 `Gemini for macOS` 执行探索性画面交互测试并回收报告 |
 | **通道三：纯粹编码与控制** | `dispatch_coder_job` | 异步 (`job_id`) / 可选内联首等与链路触发 | 在指定隔离 worktree 中唤醒无头编码引擎（默认 `agy -p`）仅编写实现与单测源码（禁止全仓测试/打包），强制校验 `CoderTaskSpec::validate_contract()`；支持可选 `model_hint` 单次覆写，默认按 `SPLITFLOW_AGY_MODEL_CHAIN`（默认 `claude-opus-5-5-high,gemini-4-neon-high`）结合 `SPLITFLOW_AGY_USAGE_PREFLIGHT`（默认 `true`）执行 0-Token 额度预检与 429 / `RESOURCE_EXHAUSTED` 同 `job_id` 自动降级回退；支持可选 `wait_seconds`（`0..=180`）、`tail_lines`（`0..=200`）内联首等，以及 `auto_run_cli_probe=true` + `cli_probe_scenarios` 在编码成功终态后自动串联 Stage 4a CLI 探针 |
 | **通道三：编码与控制** | `poll_job` | 同步 / 同回合长轮询（进度心跳） | 查询任意异步任务的运行状态、阶段进度、已修改文件清单、截图产物及尾部日志；`wait_seconds` 支持 `0..=180`（内部 100ms 步进、`<200ms` 终态唤醒，每 15s 发送 SSE Keep-Alive 与 MCP `notifications/progress` 进度心跳），推荐同回合调用 `poll_job(wait_seconds=120, tail_lines=10)`，并在 Stage 4b 终态开启 `include_screenshots=true`（`max_screenshots` 默认 `4`、上限 `10`）内联直传 MCP `ImageContent`（`image/png`）截图 |

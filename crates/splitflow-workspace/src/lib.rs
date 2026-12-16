@@ -12,9 +12,9 @@ pub mod runner;
 
 pub use config::{
     ValidatedWorkspaceConfig, WorkspaceConfig, DEFAULT_COMMAND_TIMEOUT_SECS,
-    DEFAULT_WORKTREE_PREFIX,
+    DEFAULT_FS_PROBE_TIMEOUT_SECS, DEFAULT_WORKTREE_PREFIX,
 };
-pub use manager::GitWorkspaceManager;
+pub use manager::{FsProbeHook, GitWorkspaceManager};
 pub use paths::ResolvedRepo;
 pub use runner::{CommandOutput, CommandRunner, TokioCommandRunner};
 
@@ -773,5 +773,102 @@ mod tests {
             .expect("inspect via trait object");
         assert_eq!(insp.repo_name, "DemoRepo");
         assert_eq!(insp.head_commit.as_deref(), Some(fx.initial_commit.as_str()));
+    }
+
+    #[tokio::test]
+    async fn tc59_06_fs_probe_timeout_fails_fast_with_tcc_diagnostic() {
+        let fx = GitFixture::new();
+
+        // Default fs_probe_timeout is 4s.
+        let default_mgr = fx.manager();
+        assert_eq!(
+            default_mgr.config().fs_probe_timeout(),
+            Duration::from_secs(DEFAULT_FS_PROBE_TIMEOUT_SECS)
+        );
+        assert_eq!(DEFAULT_FS_PROBE_TIMEOUT_SECS, 4);
+
+        let validated = WorkspaceConfig::new(vec![fx.roots_dir.clone()])
+            .validate_and_build()
+            .expect("validate config")
+            .with_fs_probe_timeout(Duration::from_millis(80));
+        assert_eq!(validated.fs_probe_timeout(), Duration::from_millis(80));
+
+        let slow_hook: FsProbeHook = Arc::new(|_repo_name| {
+            std::thread::sleep(Duration::from_millis(300));
+        });
+        let mgr = GitWorkspaceManager::from_validated(validated, Arc::new(TokioCommandRunner))
+            .with_fs_probe_hook(slow_hook);
+
+        // inspect must fail fast (< 250ms) with actionable TCC / Full Disk Access diagnostic
+        let inspect_start = std::time::Instant::now();
+        let inspect_err = mgr
+            .inspect("DemoRepo", None, None, 10)
+            .await
+            .expect_err("inspect should time out on slow fs probe");
+        let inspect_elapsed = inspect_start.elapsed();
+        assert!(
+            inspect_elapsed < Duration::from_millis(250),
+            "inspect took {:?}, expected < 250ms",
+            inspect_elapsed
+        );
+        match inspect_err {
+            SplitFlowError::Worktree(msg) => {
+                assert!(msg.contains("timed out"), "missing 'timed out' in: {msg}");
+                assert!(msg.contains("TCC"), "missing 'TCC' in: {msg}");
+                assert!(
+                    msg.contains("Full Disk Access"),
+                    "missing 'Full Disk Access' in: {msg}"
+                );
+            }
+            other => panic!("expected SplitFlowError::Worktree, got {other:?}"),
+        }
+
+        // prepare must also fail fast (< 250ms) with the same diagnostic
+        let prepare_start = std::time::Instant::now();
+        let prepare_err = mgr
+            .prepare("DemoRepo", 59, "feat/59-tcc-timeout", false)
+            .await
+            .expect_err("prepare should time out on slow fs probe");
+        let prepare_elapsed = prepare_start.elapsed();
+        assert!(
+            prepare_elapsed < Duration::from_millis(250),
+            "prepare took {:?}, expected < 250ms",
+            prepare_elapsed
+        );
+        match prepare_err {
+            SplitFlowError::Worktree(msg) => {
+                assert!(msg.contains("timed out"), "missing 'timed out' in: {msg}");
+                assert!(msg.contains("TCC"), "missing 'TCC' in: {msg}");
+                assert!(
+                    msg.contains("Full Disk Access"),
+                    "missing 'Full Disk Access' in: {msg}"
+                );
+            }
+            other => panic!("expected SplitFlowError::Worktree, got {other:?}"),
+        }
+
+        // cleanup must also fail fast (< 250ms) with the same diagnostic
+        let cleanup_start = std::time::Instant::now();
+        let cleanup_err = mgr
+            .cleanup("DemoRepo", 59, false)
+            .await
+            .expect_err("cleanup should time out on slow fs probe");
+        let cleanup_elapsed = cleanup_start.elapsed();
+        assert!(
+            cleanup_elapsed < Duration::from_millis(250),
+            "cleanup took {:?}, expected < 250ms",
+            cleanup_elapsed
+        );
+        match cleanup_err {
+            SplitFlowError::Worktree(msg) => {
+                assert!(msg.contains("timed out"), "missing 'timed out' in: {msg}");
+                assert!(msg.contains("TCC"), "missing 'TCC' in: {msg}");
+                assert!(
+                    msg.contains("Full Disk Access"),
+                    "missing 'Full Disk Access' in: {msg}"
+                );
+            }
+            other => panic!("expected SplitFlowError::Worktree, got {other:?}"),
+        }
     }
 }

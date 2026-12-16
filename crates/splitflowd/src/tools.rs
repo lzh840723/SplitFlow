@@ -35,13 +35,13 @@ use crate::railway_tools::{
 use crate::state::GatewayState;
 
 /// Concise SplitFlow 5-stage workflow instructions injected via MCP
-/// `InitializeResult.instructions` (`DD-34-1`, `DD-38-3`, `DD-39-4`, `DD-56-1`, <= 1,200 bytes).
+/// `InitializeResult.instructions` (`DD-34-1`, `DD-38-3`, `DD-39-4`, `DD-56-1`, `DD-59-5`, <= 1,200 bytes).
 pub const SPLITFLOW_MCP_INSTRUCTIONS: &str = "\
 SplitFlow 5-stage workflow (Cloud Brain + local macOS splitflowd):
 1. Issue: align scope & AC, open structured GitHub Issue.
 2. dplan: freeze docs/design/issue-<N>/{design.md,test-design.md,traceability.json,review.md} via docs-only PR (Refs #<N>) & merge.
 3. dtask: workspace_prepare, then dispatch_coder_job (frozen spec_path + allowed_paths; supports wait_seconds & auto_run_cli_probe) for code/unit-test files only (no full tests/builds in agy); open PR.
-4. DAccept (0 Agy tokens): review PR (gh_pr_wait_review), run Stage 4a run_integration_probe(cli) gate -> Stage 4b real-host probe (steps + poll_job(include_screenshots=true)); narrow hotfix on failure.
+4. DAccept (0 Agy tokens): review PR (gh_pr_wait_review), run Stage 4a run_integration_probe(cli) gate -> Stage 4b real-host probe (tauri/electron/web, headless/instances/steps + poll_job(include_screenshots=true)); narrow hotfix on failure.
 5. dclose: squash-merge PR, workspace_cleanup, post summary, close Issue.
 
 Hard invariants:
@@ -92,6 +92,7 @@ fn default_stop_reason() -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum WireRuntimeKind {
+    Tauri,
     Electron,
     Web,
     BackendService,
@@ -101,6 +102,7 @@ pub enum WireRuntimeKind {
 impl From<WireRuntimeKind> for AppRuntimeKind {
     fn from(value: WireRuntimeKind) -> Self {
         match value {
+            WireRuntimeKind::Tauri => AppRuntimeKind::Tauri,
             WireRuntimeKind::Electron => AppRuntimeKind::Electron,
             WireRuntimeKind::Web => AppRuntimeKind::Web,
             WireRuntimeKind::BackendService => AppRuntimeKind::BackendService,
@@ -163,6 +165,10 @@ pub struct RunIntegrationProbeArgs {
     pub runtime_kind: WireRuntimeKind,
     #[serde(default)]
     pub routes_or_scenarios: Vec<String>,
+    #[serde(default)]
+    pub headless: Option<bool>,
+    #[serde(default)]
+    pub instances: Option<u8>,
     #[serde(default)]
     pub steps: Vec<ProbeActionStep>,
     #[serde(default = "default_true")]
@@ -276,28 +282,35 @@ pub fn build_tool_definitions() -> Vec<Tool> {
         ),
         Tool::new(
             Cow::Borrowed("run_integration_probe"),
-            Cow::Borrowed("Asynchronously run 0-Agy-token verification in the issue worktree: Stage 4a CLI test/build gates (runtime_kind='cli') or Stage 4b real application hosts (Electron + CDP, Headless Web, Backend) with optional interactive CDP action steps, collecting logs, error assertions, and screenshots. Returns job_id immediately when wait_seconds=0, or waits up to wait_seconds (0..=180) and returns the JobSnapshot JSON directly."),
+            Cow::Borrowed("Asynchronously run 0-Agy-token verification in the issue worktree: Stage 4a CLI test/build gates (runtime_kind='cli') or Stage 4b real application hosts (Tauri 2 loopback driver, Electron + CDP, Web, Backend) with optional visible foreground mode (headless=false), dual-instance peers (instances=1..=2), and interactive action steps, collecting logs, error assertions, and screenshots. Returns job_id immediately when wait_seconds=0, or waits up to wait_seconds (0..=180) and returns the JobSnapshot JSON directly."),
             schema_object(json!({
                 "type": "object",
                 "properties": {
                     "repo": { "type": "string" },
                     "issue_number": { "type": "integer", "minimum": 1 },
-                    "runtime_kind": { "type": "string", "enum": ["electron", "web", "backend_service", "cli"] },
+                    "runtime_kind": { "type": "string", "enum": ["tauri", "electron", "web", "backend_service", "cli"] },
                     "routes_or_scenarios": { "type": "array", "items": { "type": "string" } },
+                    "headless": { "type": "boolean", "description": "Optional foreground visibility override. Defaults to false (visible hardware-GPU desktop window) for tauri/electron and true for web." },
+                    "instances": { "type": "integer", "minimum": 1, "maximum": 2, "default": 1, "description": "Number of isolated peer instances to launch (1..=2; supported on tauri/electron/web)." },
                     "steps": {
                         "type": "array",
                         "maxItems": 64,
-                        "description": "Optional sequential interactive CDP action steps (electron/web runtimes only).",
+                        "description": "Optional sequential interactive action steps (tauri/electron/web runtimes only).",
                         "items": {
                             "type": "object",
                             "properties": {
                                 "action": {
                                     "type": "string",
-                                    "enum": ["navigate", "wait_for", "click", "fill", "press_key", "assert_visible", "assert_text", "sleep_ms", "screenshot"]
+                                    "enum": ["navigate", "wait_for", "click", "dblclick", "hover", "drag", "fill", "press_key", "assert_visible", "assert_text", "assert_eval", "switch_window", "sleep_ms", "screenshot"]
                                 },
                                 "route": { "type": "string", "description": "Loopback route or URL for action='navigate'." },
-                                "selector": { "type": "string", "description": "CSS selector for wait_for/click/fill/press_key/assert_visible/assert_text." },
-                                "value": { "type": "string", "description": "Input text for fill, key name for press_key, or expected substring for assert_text." },
+                                "selector": { "type": "string", "description": "CSS selector for wait_for/click/dblclick/hover/drag/fill/press_key/assert_visible/assert_text/assert_eval." },
+                                "value": { "type": "string", "description": "Input text for fill, key name for press_key, expected substring for assert_text, JS predicate expression for assert_eval, or target window label/title for switch_window." },
+                                "dx": { "type": "number", "minimum": -10000, "maximum": 10000, "description": "Horizontal drag delta in pixels for action='drag' (-10000..=10000)." },
+                                "dy": { "type": "number", "minimum": -10000, "maximum": 10000, "description": "Vertical drag delta in pixels for action='drag' (-10000..=10000)." },
+                                "steps_count": { "type": "integer", "minimum": 1, "maximum": 120, "description": "Optional interpolation frames for action='drag' (1..=120, default 12)." },
+                                "duration_ms": { "type": "integer", "minimum": 0, "maximum": 10000, "description": "Optional gesture duration in ms for action='hover' (default 300) or action='drag' (default 240)." },
+                                "instance": { "type": "integer", "minimum": 0, "maximum": 1, "description": "Optional 0-based target instance index when instances=2 (default 0)." },
                                 "timeout_ms": { "type": "integer", "minimum": 1, "maximum": 60000, "description": "Optional per-step timeout in ms (default 5000; sleep_ms max 30000)." },
                                 "label": { "type": "string", "description": "Optional [A-Za-z0-9_-]{1,32} suffix for action='screenshot'." }
                             },
@@ -649,9 +662,11 @@ impl SplitFlowMcpHandler {
                 require_tail_lines(args.tail_lines)?;
 
                 let runtime_kind: AppRuntimeKind = args.runtime_kind.into();
-                if let Err(err) =
-                    splitflow_verifier_cdp::validate_probe_steps(runtime_kind, &args.steps)
-                {
+                if let Err(err) = splitflow_verifier_cdp::validate_probe_steps_with_instances(
+                    runtime_kind,
+                    &args.steps,
+                    args.instances,
+                ) {
                     return Err(ErrorData::invalid_params(err.to_string(), None));
                 }
 
@@ -668,6 +683,8 @@ impl SplitFlowMcpHandler {
                     target_url_or_entry: None,
                     routes_or_scenarios: args.routes_or_scenarios,
                     steps: args.steps,
+                    headless: args.headless,
+                    instances: args.instances,
                     capture_screenshots: args.capture_screenshots,
                     fail_on_console_error: true,
                     timeout_seconds: self.state.config.probe_timeout_seconds,
@@ -854,6 +871,8 @@ impl SplitFlowMcpHandler {
                                         target_url_or_entry: None,
                                         routes_or_scenarios: args.cli_probe_scenarios,
                                         steps: Vec::new(),
+                                        headless: None,
+                                        instances: None,
                                         capture_screenshots: false,
                                         fail_on_console_error: true,
                                         timeout_seconds: self.state.config.probe_timeout_seconds,

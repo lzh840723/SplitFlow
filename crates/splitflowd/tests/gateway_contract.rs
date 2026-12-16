@@ -13,8 +13,8 @@ use serde_json::{json, Value};
 use splitflow_core::{
     AppRuntimeKind, AuthGuardAdapter, CoderEngineAdapter, CoderEngineKind, CoderTaskSpec,
     GuiPlaybookSpec, IntegrationProbeSpec, JobSnapshot, JobStatus, JobSupervisor,
-    LocalVerifierAdapter, NotificationHookAdapter, SplitFlowError, SplitFlowResult,
-    WorkspaceInspection, WorkspaceManagerAdapter, WorktreeContext,
+    LocalVerifierAdapter, NotificationHookAdapter, ProbeActionKind, SplitFlowError,
+    SplitFlowResult, WorkspaceInspection, WorkspaceManagerAdapter, WorktreeContext,
 };
 use splitflowd::{
     serve_gateway_with_shutdown, CoderEngineKey, DaemonConfig, GatewayAdapters, ShutdownHook,
@@ -2475,10 +2475,15 @@ async fn tc_39_06_schema_parity_instructions_and_skill_md_stage4b_visual_contrac
             "navigate",
             "wait_for",
             "click",
+            "dblclick",
+            "hover",
+            "drag",
             "fill",
             "press_key",
             "assert_visible",
             "assert_text",
+            "assert_eval",
+            "switch_window",
             "sleep_ms",
             "screenshot"
         ])
@@ -3262,4 +3267,317 @@ async fn tc_56_03_dispatch_coder_auto_run_cli_probe() {
 
         server.shutdown().await.unwrap();
     }
+}
+
+// ---------------------------------------------------------------------------
+// TC-59-05 (MCP Boundary): Invalid gestures & instances rejected with -32602
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn tc_59_05_mcp_rejects_invalid_gestures_and_instances_before_worktree_lookup() {
+    let env = full_env_map();
+    let cfg = DaemonConfig::from_lookup(|k| env.get(k).cloned()).unwrap();
+    let server = TestServer::spawn(cfg, Arc::new(MockAuthGuard::default_users())).await;
+    let (session_id, _) = server.mcp_initialize("tok-lzh").await;
+
+    // Note: workspace_prepare is intentionally NOT called to prove all cases fail
+    // synchronously with JSON-RPC -32602 BEFORE worktree lookup.
+    let invalid_cases = vec![
+        // 1. instances: 0
+        json!({
+            "repo": "SplitFlow",
+            "issue_number": 59,
+            "runtime_kind": "tauri",
+            "instances": 0
+        }),
+        // 2. instances: 3
+        json!({
+            "repo": "SplitFlow",
+            "issue_number": 59,
+            "runtime_kind": "tauri",
+            "instances": 3
+        }),
+        // 3. instances: 2 on cli
+        json!({
+            "repo": "SplitFlow",
+            "issue_number": 59,
+            "runtime_kind": "cli",
+            "instances": 2
+        }),
+        // 4. step.instance: 1 when instances: 1
+        json!({
+            "repo": "SplitFlow",
+            "issue_number": 59,
+            "runtime_kind": "tauri",
+            "instances": 1,
+            "steps": [{ "action": "screenshot", "instance": 1 }]
+        }),
+        // 5. drag missing both dx & dy
+        json!({
+            "repo": "SplitFlow",
+            "issue_number": 59,
+            "runtime_kind": "tauri",
+            "steps": [{ "action": "drag", "selector": "#platter" }]
+        }),
+        // 6. drag steps_count: 0
+        json!({
+            "repo": "SplitFlow",
+            "issue_number": 59,
+            "runtime_kind": "tauri",
+            "steps": [{ "action": "drag", "selector": "#platter", "dx": 40.0, "steps_count": 0 }]
+        }),
+        // 7. drag steps_count: 121
+        json!({
+            "repo": "SplitFlow",
+            "issue_number": 59,
+            "runtime_kind": "tauri",
+            "steps": [{ "action": "drag", "selector": "#platter", "dx": 40.0, "steps_count": 121 }]
+        }),
+        // 8. drag dx: 99999.0
+        json!({
+            "repo": "SplitFlow",
+            "issue_number": 59,
+            "runtime_kind": "tauri",
+            "steps": [{ "action": "drag", "selector": "#platter", "dx": 99999.0 }]
+        }),
+        // 9. assert_eval empty value: ""
+        json!({
+            "repo": "SplitFlow",
+            "issue_number": 59,
+            "runtime_kind": "tauri",
+            "steps": [{ "action": "assert_eval", "value": "" }]
+        }),
+        // 10. switch_window empty value: ""
+        json!({
+            "repo": "SplitFlow",
+            "issue_number": 59,
+            "runtime_kind": "tauri",
+            "steps": [{ "action": "switch_window", "value": "" }]
+        }),
+    ];
+
+    for (idx, arguments) in invalid_cases.into_iter().enumerate() {
+        let (status, resp) = server
+            .mcp_rpc(
+                "tok-lzh",
+                &session_id,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 59050 + idx,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "run_integration_probe",
+                        "arguments": arguments
+                    }
+                }),
+            )
+            .await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            resp["error"]["code"],
+            json!(-32602),
+            "invalid case #{idx} must return JSON-RPC -32602 before worktree lookup, got {resp}"
+        );
+    }
+
+    assert!(
+        server.probe_verifier.probe_calls.lock().unwrap().is_empty(),
+        "0 verifier calls must occur for invalid probe inputs"
+    );
+
+    server.shutdown().await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// TC-59-07: MCP Tauri, headless, instances, Rich Steps Forwarding & Schema Parity
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn tc_59_07_mcp_tauri_headless_instances_forwarding_and_schema_parity() {
+    assert!(
+        splitflowd::SPLITFLOW_MCP_INSTRUCTIONS.len() <= 1200,
+        "SPLITFLOW_MCP_INSTRUCTIONS must be <= 1200 bytes, got {}",
+        splitflowd::SPLITFLOW_MCP_INSTRUCTIONS.len()
+    );
+    assert!(
+        splitflowd::SPLITFLOW_MCP_INSTRUCTIONS.contains("tauri"),
+        "SPLITFLOW_MCP_INSTRUCTIONS must mention 'tauri'"
+    );
+
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let contract_raw =
+        std::fs::read_to_string(repo_root.join("contracts/mcp-tools.schema.json")).unwrap();
+    let contract_json: Value = serde_json::from_str(&contract_raw).unwrap();
+    let expected_tools = contract_json["tools"].as_array().unwrap();
+
+    let env = full_env_map();
+    let cfg = DaemonConfig::from_lookup(|k| env.get(k).cloned()).unwrap();
+    let server = TestServer::spawn(cfg, Arc::new(MockAuthGuard::default_users())).await;
+    let (session_id, init_resp) = server.mcp_initialize("tok-lzh").await;
+    assert_eq!(
+        init_resp["result"]["instructions"].as_str(),
+        Some(splitflowd::SPLITFLOW_MCP_INSTRUCTIONS)
+    );
+
+    // 1. Verify tools/list 1:1 parity with contracts/mcp-tools.schema.json
+    let (list_status, list_resp) = server
+        .mcp_rpc(
+            "tok-lzh",
+            &session_id,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 59070,
+                "method": "tools/list",
+                "params": {}
+            }),
+        )
+        .await;
+    assert_eq!(list_status, 200);
+    let actual_tools = list_resp["result"]["tools"].as_array().unwrap();
+    let actual_by_name: BTreeMap<&str, &Value> = actual_tools
+        .iter()
+        .map(|t| (t["name"].as_str().unwrap(), t))
+        .collect();
+    for expected in expected_tools {
+        let name = expected["name"].as_str().unwrap();
+        let actual = actual_by_name[name];
+        assert_eq!(actual["description"], expected["description"]);
+        assert_eq!(actual["inputSchema"], expected["inputSchema"]);
+    }
+
+    let probe_props = &actual_by_name["run_integration_probe"]["inputSchema"]["properties"];
+    assert_eq!(
+        probe_props["runtime_kind"]["enum"],
+        json!(["tauri", "electron", "web", "backend_service", "cli"])
+    );
+    assert_eq!(probe_props["headless"]["type"], json!("boolean"));
+    assert_eq!(probe_props["instances"]["minimum"], json!(1));
+    assert_eq!(probe_props["instances"]["maximum"], json!(2));
+    assert_eq!(probe_props["instances"]["default"], json!(1));
+    let step_props = &probe_props["steps"]["items"]["properties"];
+    assert_eq!(step_props["dx"]["minimum"], json!(-10000));
+    assert_eq!(step_props["dx"]["maximum"], json!(10000));
+    assert_eq!(step_props["dy"]["minimum"], json!(-10000));
+    assert_eq!(step_props["dy"]["maximum"], json!(10000));
+    assert_eq!(step_props["steps_count"]["minimum"], json!(1));
+    assert_eq!(step_props["steps_count"]["maximum"], json!(120));
+    assert_eq!(step_props["duration_ms"]["maximum"], json!(10000));
+    assert_eq!(step_props["instance"]["minimum"], json!(0));
+    assert_eq!(step_props["instance"]["maximum"], json!(1));
+
+    // 2. Prepare worktree and dispatch a Tauri visible dual-instance probe with rich steps
+    let (_, prep) = server
+        .mcp_rpc(
+            "tok-lzh",
+            &session_id,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 59071,
+                "method": "tools/call",
+                "params": {
+                    "name": "workspace_prepare",
+                    "arguments": {
+                        "repo": "SplitFlow",
+                        "issue_number": 59,
+                        "branch": "feat/59-tauri-visible-probe-gestures-multi-instance"
+                    }
+                }
+            }),
+        )
+        .await;
+    assert_ne!(prep["result"]["isError"], json!(true));
+
+    let (call_status, call_resp) = server
+        .mcp_rpc(
+            "tok-lzh",
+            &session_id,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 59072,
+                "method": "tools/call",
+                "params": {
+                    "name": "run_integration_probe",
+                    "arguments": {
+                        "repo": "SplitFlow",
+                        "issue_number": 59,
+                        "runtime_kind": "tauri",
+                        "headless": false,
+                        "instances": 2,
+                        "steps": [
+                            { "action": "switch_window", "value": "splash", "instance": 0 },
+                            { "action": "assert_eval", "selector": "#deck", "value": "window.__SPLASH_PLAYING__ === true", "instance": 0 },
+                            { "action": "drag", "selector": "#platter", "dx": 120.5, "dy": -15.0, "steps_count": 6, "duration_ms": 180, "instance": 0 },
+                            { "action": "dblclick", "selector": "#eq-hi", "instance": 1 },
+                            { "action": "hover", "selector": "#cover", "duration_ms": 250, "instance": 1 },
+                            { "action": "screenshot", "label": "guest", "instance": 1 }
+                        ]
+                    }
+                }
+            }),
+        )
+        .await;
+    assert_eq!(call_status, 200);
+    assert!(call_resp.get("error").is_none(), "unexpected RPC error: {call_resp}");
+    assert_ne!(call_resp["result"]["isError"], json!(true));
+
+    // 3. Assert MockVerifier received exact IntegrationProbeSpec intact
+    let calls = server.probe_verifier.probe_calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    let forwarded = &calls[0];
+    assert_eq!(forwarded.runtime_kind, AppRuntimeKind::Tauri);
+    assert_eq!(forwarded.headless, Some(false));
+    assert_eq!(forwarded.instances, Some(2));
+    assert_eq!(forwarded.steps.len(), 6);
+
+    assert_eq!(forwarded.steps[0].action, ProbeActionKind::SwitchWindow);
+    assert_eq!(forwarded.steps[0].value.as_deref(), Some("splash"));
+    assert_eq!(forwarded.steps[0].instance, Some(0));
+
+    assert_eq!(forwarded.steps[1].action, ProbeActionKind::AssertEval);
+    assert_eq!(forwarded.steps[1].selector.as_deref(), Some("#deck"));
+    assert_eq!(
+        forwarded.steps[1].value.as_deref(),
+        Some("window.__SPLASH_PLAYING__ === true")
+    );
+    assert_eq!(forwarded.steps[1].instance, Some(0));
+
+    assert_eq!(forwarded.steps[2].action, ProbeActionKind::Drag);
+    assert_eq!(forwarded.steps[2].selector.as_deref(), Some("#platter"));
+    assert_eq!(forwarded.steps[2].dx, Some(120.5));
+    assert_eq!(forwarded.steps[2].dy, Some(-15.0));
+    assert_eq!(forwarded.steps[2].steps_count, Some(6));
+    assert_eq!(forwarded.steps[2].duration_ms, Some(180));
+    assert_eq!(forwarded.steps[2].instance, Some(0));
+
+    assert_eq!(forwarded.steps[3].action, ProbeActionKind::DblClick);
+    assert_eq!(forwarded.steps[3].selector.as_deref(), Some("#eq-hi"));
+    assert_eq!(forwarded.steps[3].instance, Some(1));
+
+    assert_eq!(forwarded.steps[4].action, ProbeActionKind::Hover);
+    assert_eq!(forwarded.steps[4].selector.as_deref(), Some("#cover"));
+    assert_eq!(forwarded.steps[4].duration_ms, Some(250));
+    assert_eq!(forwarded.steps[4].instance, Some(1));
+
+    assert_eq!(forwarded.steps[5].action, ProbeActionKind::Screenshot);
+    assert_eq!(forwarded.steps[5].label.as_deref(), Some("guest"));
+    assert_eq!(forwarded.steps[5].instance, Some(1));
+    drop(calls);
+
+    // Mark job succeeded and poll so shutdown has 0 active jobs
+    server.supervisor.set_status("job-probe-1", JobStatus::Succeeded);
+    let _ = server
+        .mcp_rpc(
+            "tok-lzh",
+            &session_id,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 59073,
+                "method": "tools/call",
+                "params": {
+                    "name": "poll_job",
+                    "arguments": { "job_id": "job-probe-1" }
+                }
+            }),
+        )
+        .await;
+
+    server.shutdown().await.unwrap();
 }

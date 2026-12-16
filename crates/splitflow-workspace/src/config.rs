@@ -9,6 +9,10 @@ pub const DEFAULT_WORKTREE_PREFIX: &str = "../{repo}-wt-{issue}";
 /// Default per-subprocess execution timeout in seconds.
 pub const DEFAULT_COMMAND_TIMEOUT_SECS: u64 = 300;
 
+/// Default fail-fast timeout (in seconds) for filesystem probes against allowlisted repo roots
+/// (guards against macOS TCC modal hangs after binary rebuilds, `DD-59-5`).
+pub const DEFAULT_FS_PROBE_TIMEOUT_SECS: u64 = 4;
+
 /// Unvalidated configuration for [`crate::GitWorkspaceManager`].
 #[derive(Debug, Clone)]
 pub struct WorkspaceConfig {
@@ -169,6 +173,7 @@ impl WorkspaceConfig {
             worktree_prefix: trimmed_prefix.to_string(),
             workflow_checker_bin,
             command_timeout: self.command_timeout,
+            fs_probe_timeout: Duration::from_secs(DEFAULT_FS_PROBE_TIMEOUT_SECS),
         })
     }
 }
@@ -180,6 +185,7 @@ pub struct ValidatedWorkspaceConfig {
     worktree_prefix: String,
     workflow_checker_bin: Option<PathBuf>,
     command_timeout: Duration,
+    fs_probe_timeout: Duration,
 }
 
 impl ValidatedWorkspaceConfig {
@@ -197,6 +203,18 @@ impl ValidatedWorkspaceConfig {
 
     pub fn command_timeout(&self) -> Duration {
         self.command_timeout
+    }
+
+    /// Override the fail-fast filesystem probe timeout (defaults to
+    /// [`DEFAULT_FS_PROBE_TIMEOUT_SECS`] seconds).
+    pub fn with_fs_probe_timeout(mut self, timeout: Duration) -> Self {
+        self.fs_probe_timeout = timeout;
+        self
+    }
+
+    /// Fail-fast timeout applied to allowlisted repository filesystem probes.
+    pub fn fs_probe_timeout(&self) -> Duration {
+        self.fs_probe_timeout
     }
 }
 

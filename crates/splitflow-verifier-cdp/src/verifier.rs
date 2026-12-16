@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,7 +13,8 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::config::{
-    validate_isolated_worktree, validate_target_and_routes, CdpVerifierConfig,
+    resolve_effective_headless, resolve_effective_instances, validate_isolated_worktree,
+    validate_target_and_routes, CdpVerifierConfig,
 };
 use crate::launcher::{load_exempt_ignored_paths, run_probe_for_runtime, ProbeRunOutput};
 use crate::process_guard::{ProcessGroupGuard, WorktreePuritySnapshot};
@@ -75,6 +75,8 @@ impl LocalVerifierAdapter for CdpProbeVerifier {
         // Synchronous Pre-Dispatch Validation (DD-1 Gates 1-3): 0 directories or processes created on failure.
         let canonical_worktree = validate_isolated_worktree(&spec.worktree.worktree_path).await?;
         validate_target_and_routes(&spec, &canonical_worktree)?;
+        let effective_headless = resolve_effective_headless(spec.runtime_kind, spec.headless);
+        let effective_instances = resolve_effective_instances(spec.instances)?;
 
         let job_id = format!("probe-{}", Uuid::new_v4().simple());
         let layout = self.supervisor.create_job_layout(&job_id)?;
@@ -85,6 +87,8 @@ impl LocalVerifierAdapter for CdpProbeVerifier {
             "runtime_kind".into(),
             serde_json::to_value(spec.runtime_kind).unwrap_or(json!("unknown")),
         );
+        metadata.insert("headless".into(), json!(effective_headless));
+        metadata.insert("instances".into(), json!(effective_instances));
         metadata.insert(
             "worktree_path".into(),
             json!(canonical_worktree.to_string_lossy().to_string()),
@@ -320,9 +324,5 @@ async fn wait_for_cancel(cancel_rx: &mut tokio::sync::watch::Receiver<Option<Str
 }
 
 fn cleanup_job_scratch(layout: &ProbeJobLayout) {
-    for dir in [&layout.profile_dir, &layout.tmp_dir] {
-        if dir.exists() {
-            let _ = fs::remove_dir_all(dir);
-        }
-    }
+    layout.cleanup_scratch();
 }

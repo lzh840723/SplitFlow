@@ -3,23 +3,32 @@ pub mod config;
 pub mod launcher;
 pub mod process_guard;
 pub mod supervisor;
+pub mod tauri_driver;
 pub mod verifier;
 
 pub use cdp_client::{CdpSession, CdpTelemetry};
 pub use config::{
-    validate_isolated_worktree, validate_job_id, validate_probe_steps, validate_route_entry,
-    validate_target_and_routes, verify_loopback_url, CdpVerifierConfig, DEFAULT_STEP_TIMEOUT_MS,
-    MAX_PROBE_STEPS, MAX_SELECTOR_CHARS, MAX_SLEEP_MS, MAX_STEP_LABEL_CHARS, MAX_STEP_TIMEOUT_MS,
-    MAX_STEP_VALUE_BYTES,
+    parse_ioreg_screen_locked, resolve_effective_headless, resolve_effective_instances,
+    validate_desktop_start_command, validate_electron_start_command, validate_isolated_worktree,
+    validate_job_id, validate_probe_steps, validate_probe_steps_with_instances,
+    validate_route_entry, validate_target_and_routes, verify_loopback_url, CdpVerifierConfig,
+    DesktopLockChecker, DEFAULT_DRAG_DURATION_MS, DEFAULT_DRAG_STEPS_COUNT,
+    DEFAULT_HOVER_DURATION_MS, DEFAULT_STEP_TIMEOUT_MS, MAX_DRAG_DELTA, MAX_DRAG_STEPS_COUNT,
+    MAX_GESTURE_DURATION_MS, MAX_PROBE_INSTANCES, MAX_PROBE_STEPS, MAX_SELECTOR_CHARS,
+    MAX_SLEEP_MS, MAX_STEP_LABEL_CHARS, MAX_STEP_TIMEOUT_MS, MAX_STEP_VALUE_BYTES,
+    MAX_WINDOW_LABEL_CHARS,
 };
 pub use launcher::{
-    allocate_ephemeral_loopback_port, load_exempt_ignored_paths,
+    allocate_ephemeral_loopback_port, build_web_chromium_args, load_exempt_ignored_paths,
     resolve_and_verify_navigation_url, validate_exempt_ignored_path, verify_active_location_url,
 };
 pub use process_guard::{
     is_exempt_ignored_path, ProcessGroupGuard, WorktreePuritySnapshot, EXEMPT_IGNORED_BUILD_DIRS,
 };
 pub use supervisor::{ProbeJobLayout, ProbeSessionSupervisor, StandaloneProbeSupervisor};
+pub use tauri_driver::{
+    TauriDriverSession, TauriExecResponse, TauriHealthResponse, TauriWindowDescriptor,
+};
 pub use verifier::{CdpProbeVerifier, CHANNEL_NAME, VERIFIER_NAME};
 
 #[cfg(test)]
@@ -32,9 +41,9 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
-    use axum::extract::State;
+    use axum::extract::{Query, State};
     use axum::response::IntoResponse;
-    use axum::routing::get;
+    use axum::routing::{get, post};
     use axum::{Json, Router};
     use base64::Engine;
     use serde_json::{json, Value};
@@ -494,6 +503,8 @@ mod tests {
             target_url_or_entry: Some("http://127.0.0.1:8080".into()),
             routes_or_scenarios: vec!["/".into()],
             steps: vec![],
+            headless: None,
+            instances: None,
             capture_screenshots: false,
             fail_on_console_error: true,
             timeout_seconds: 30,
@@ -575,6 +586,8 @@ mod tests {
             target_url_or_entry: Some(format!("ws://127.0.0.1:{port}/devtools/page/1")),
             routes_or_scenarios: vec!["/login".into(), "/login#step2".into()],
             steps: vec![],
+            headless: None,
+            instances: None,
             capture_screenshots: true,
             fail_on_console_error: true,
             timeout_seconds: 15,
@@ -632,6 +645,8 @@ mod tests {
             target_url_or_entry: None,
             routes_or_scenarios: vec![],
             steps: vec![],
+            headless: None,
+            instances: None,
             capture_screenshots: false,
             fail_on_console_error: true,
             timeout_seconds: 15,
@@ -654,6 +669,8 @@ mod tests {
             target_url_or_entry: Some(format!("http://127.0.0.1:{spoof_port}")),
             routes_or_scenarios: vec![],
             steps: vec![],
+            headless: None,
+            instances: None,
             capture_screenshots: false,
             fail_on_console_error: true,
             timeout_seconds: 15,
@@ -685,6 +702,8 @@ mod tests {
             target_url_or_entry: Some(format!("http://127.0.0.1:{elec_port}")),
             routes_or_scenarios: vec!["#/deck".into()],
             steps: vec![],
+            headless: None,
+            instances: None,
             capture_screenshots: true,
             fail_on_console_error: true,
             timeout_seconds: 15,
@@ -705,6 +724,8 @@ mod tests {
             target_url_or_entry: Some(format!("http://127.0.0.1:{elec_port}")),
             routes_or_scenarios: vec!["/etc/passwd".into()],
             steps: vec![],
+            headless: None,
+            instances: None,
             capture_screenshots: false,
             fail_on_console_error: true,
             timeout_seconds: 15,
@@ -735,6 +756,8 @@ mod tests {
                 target_url_or_entry: Some(format!("ws://127.0.0.1:{p_a}/devtools/page/1")),
                 routes_or_scenarios: vec!["/a".into()],
                 steps: vec![],
+                headless: None,
+                instances: None,
                 capture_screenshots: false,
                 fail_on_console_error: true,
                 timeout_seconds: 15,
@@ -763,6 +786,8 @@ mod tests {
                 target_url_or_entry: Some(format!("ws://127.0.0.1:{p_b}/devtools/page/1")),
                 routes_or_scenarios: vec!["/b".into()],
                 steps: vec![],
+                headless: None,
+                instances: None,
                 capture_screenshots: false,
                 fail_on_console_error: true,
                 timeout_seconds: 15,
@@ -789,6 +814,8 @@ mod tests {
                 target_url_or_entry: Some(format!("ws://127.0.0.1:{p_b}/devtools/page/1")),
                 routes_or_scenarios: vec!["/c".into()],
                 steps: vec![],
+                headless: None,
+                instances: None,
                 capture_screenshots: false,
                 fail_on_console_error: false,
                 timeout_seconds: 15,
@@ -816,6 +843,8 @@ mod tests {
                 target_url_or_entry: Some(format!("ws://127.0.0.1:{p_d}/devtools/page/1")),
                 routes_or_scenarios: vec!["/d".into()],
                 steps: vec![],
+                headless: None,
+                instances: None,
                 capture_screenshots: false,
                 fail_on_console_error: true,
                 timeout_seconds: 15,
@@ -880,6 +909,8 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
                 target_url_or_entry: Some(format!("http://127.0.0.1:{port_ok}/health")),
                 routes_or_scenarios: vec!["/health".into(), "/api/rooms".into()],
                 steps: vec![],
+                headless: None,
+                instances: None,
                 capture_screenshots: false,
                 fail_on_console_error: true,
                 timeout_seconds: 15,
@@ -906,6 +937,8 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
                 target_url_or_entry: Some(format!("http://127.0.0.1:{port_err}/health")),
                 routes_or_scenarios: vec!["/api/fail".into()],
                 steps: vec![],
+                headless: None,
+                instances: None,
                 capture_screenshots: false,
                 fail_on_console_error: true,
                 timeout_seconds: 15,
@@ -939,6 +972,8 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
                 target_url_or_entry: None,
                 routes_or_scenarios: vec!["--version".into()],
                 steps: vec![],
+                headless: None,
+                instances: None,
                 capture_screenshots: false,
                 fail_on_console_error: true,
                 timeout_seconds: 15,
@@ -957,6 +992,8 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
                 target_url_or_entry: None,
                 routes_or_scenarios: vec!["--bad".into()],
                 steps: vec![],
+                headless: None,
+                instances: None,
                 capture_screenshots: false,
                 fail_on_console_error: true,
                 timeout_seconds: 15,
@@ -1003,6 +1040,8 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
                 target_url_or_entry: None,
                 routes_or_scenarios: vec![],
                 steps: vec![],
+                headless: None,
+                instances: None,
                 capture_screenshots: false,
                 fail_on_console_error: true,
                 timeout_seconds: 1,
@@ -1034,6 +1073,8 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
                 target_url_or_entry: None,
                 routes_or_scenarios: vec![],
                 steps: vec![],
+                headless: None,
+                instances: None,
                 capture_screenshots: false,
                 fail_on_console_error: true,
                 timeout_seconds: 60,
@@ -1078,6 +1119,8 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
                 target_url_or_entry: None,
                 routes_or_scenarios: vec![],
                 steps: vec![],
+                headless: None,
+                instances: None,
                 capture_screenshots: false,
                 fail_on_console_error: true,
                 timeout_seconds: 15,
@@ -1187,6 +1230,8 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
                 target_url_or_entry: None,
                 routes_or_scenarios: vec![],
                 steps: vec![],
+                headless: None,
+                instances: None,
                 capture_screenshots: false,
                 fail_on_console_error: true,
                 timeout_seconds: 15,
@@ -1291,6 +1336,8 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
                 target_url_or_entry: None,
                 routes_or_scenarios: vec![],
                 steps: vec![],
+                headless: None,
+                instances: None,
                 capture_screenshots: false,
                 fail_on_console_error: true,
                 timeout_seconds: 15,
@@ -1342,6 +1389,8 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
                 target_url_or_entry: None,
                 routes_or_scenarios: vec![],
                 steps: vec![],
+                headless: None,
+                instances: None,
                 capture_screenshots: false,
                 fail_on_console_error: true,
                 timeout_seconds: 15,
@@ -1392,6 +1441,8 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
                     target_url_or_entry: None,
                     routes_or_scenarios: vec![],
                     steps: vec![],
+                    headless: None,
+                    instances: None,
                     capture_screenshots: false,
                     fail_on_console_error: true,
                     timeout_seconds: 15,
@@ -1427,6 +1478,8 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
                     target_url_or_entry: None,
                     routes_or_scenarios: vec![],
                     steps: vec![],
+                    headless: None,
+                    instances: None,
                     capture_screenshots: false,
                     fail_on_console_error: true,
                     timeout_seconds: 15,
@@ -1464,6 +1517,8 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
                     target_url_or_entry: None,
                     routes_or_scenarios: vec![],
                     steps: vec![],
+                    headless: None,
+                    instances: None,
                     capture_screenshots: false,
                     fail_on_console_error: true,
                     timeout_seconds: 15,
@@ -1508,6 +1563,8 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
                     target_url_or_entry: None,
                     routes_or_scenarios: vec![],
                     steps: vec![],
+                    headless: None,
+                    instances: None,
                     capture_screenshots: false,
                     fail_on_console_error: true,
                     timeout_seconds: 15,
@@ -1550,6 +1607,8 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
                     target_url_or_entry: None,
                     routes_or_scenarios: vec![],
                     steps: vec![],
+                    headless: None,
+                    instances: None,
                     capture_screenshots: false,
                     fail_on_console_error: true,
                     timeout_seconds: 15,
@@ -1607,6 +1666,8 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
                     target_url_or_entry: None,
                     routes_or_scenarios: vec!["verify".into(), "--flag".into()],
                     steps: vec![],
+                    headless: None,
+                    instances: None,
                     capture_screenshots: false,
                     fail_on_console_error: true,
                     timeout_seconds: 15,
@@ -1663,6 +1724,8 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
                     target_url_or_entry: None,
                     routes_or_scenarios: vec!["only_named".into()],
                     steps: vec![],
+                    headless: None,
+                    instances: None,
                     capture_screenshots: false,
                     fail_on_console_error: true,
                     timeout_seconds: 15,
@@ -1684,6 +1747,8 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
                 target_url_or_entry: None,
                 routes_or_scenarios: vec![],
                 steps: vec![],
+                headless: None,
+                instances: None,
                 capture_screenshots: false,
                 fail_on_console_error: true,
                 timeout_seconds: 15,
@@ -2005,14 +2070,7 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
     }
 
     fn make_step(action: ProbeActionKind) -> ProbeActionStep {
-        ProbeActionStep {
-            action,
-            route: None,
-            selector: None,
-            value: None,
-            timeout_ms: None,
-            label: None,
-        }
+        ProbeActionStep::new(action)
     }
 
     #[tokio::test]
@@ -2072,6 +2130,8 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
                 target_url_or_entry: Some(format!("ws://127.0.0.1:{port}/devtools/page/1")),
                 routes_or_scenarios: vec![],
                 steps,
+                headless: None,
+                instances: None,
                 capture_screenshots: true,
                 fail_on_console_error: true,
                 timeout_seconds: 15,
@@ -2179,6 +2239,8 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
                 target_url_or_entry: Some(format!("ws://127.0.0.1:{port}/devtools/page/1")),
                 routes_or_scenarios: vec![],
                 steps,
+                headless: None,
+                instances: None,
                 capture_screenshots: true,
                 fail_on_console_error: true,
                 timeout_seconds: 15,
@@ -2274,6 +2336,8 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
                     target_url_or_entry: Some("http://127.0.0.1:8080".into()),
                     routes_or_scenarios: vec![],
                     steps,
+                    headless: None,
+                    instances: None,
                     capture_screenshots: false,
                     fail_on_console_error: true,
                     timeout_seconds: 15,
@@ -2311,6 +2375,8 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
                     selector: Some("a.phish".into()),
                     ..make_step(ProbeActionKind::Click)
                 }],
+                headless: None,
+                instances: None,
                 capture_screenshots: false,
                 fail_on_console_error: true,
                 timeout_seconds: 15,
@@ -3034,5 +3100,1906 @@ process.stdout.write(JSON.stringify(out));
             assert_eq!(out["fillHealthy"], json!({ "ok": true }));
             assert_eq!(out["focusHealthy"], json!({ "ok": true }));
         }
+    }
+
+    #[derive(Clone)]
+    struct MockTauriDriverState {
+        health_payload: Value,
+        active_window: Arc<Mutex<String>>,
+        exec_calls: Arc<Mutex<Vec<Value>>>,
+        screenshot_windows: Arc<Mutex<Vec<String>>>,
+        return_raw_png: bool,
+    }
+
+    async fn start_mock_tauri_driver(
+        health_payload: Value,
+        initial_window: &str,
+        return_raw_png: bool,
+    ) -> (
+        u16,
+        Arc<Mutex<Vec<Value>>>,
+        Arc<Mutex<Vec<String>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock tauri driver");
+        let port = listener.local_addr().unwrap().port();
+        let exec_calls = Arc::new(Mutex::new(Vec::new()));
+        let screenshot_windows = Arc::new(Mutex::new(Vec::new()));
+        let state = MockTauriDriverState {
+            health_payload,
+            active_window: Arc::new(Mutex::new(initial_window.to_string())),
+            exec_calls: Arc::clone(&exec_calls),
+            screenshot_windows: Arc::clone(&screenshot_windows),
+            return_raw_png,
+        };
+
+        let app = Router::new()
+            .route("/__splitflow/v1/health", get(mock_tauri_health))
+            .route("/__splitflow/v1/exec", post(mock_tauri_exec))
+            .route("/__splitflow/v1/screenshot", get(mock_tauri_screenshot))
+            .with_state(state);
+
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        (port, exec_calls, screenshot_windows, handle)
+    }
+
+    async fn mock_tauri_health(State(state): State<MockTauriDriverState>) -> Json<Value> {
+        Json(state.health_payload.clone())
+    }
+
+    async fn mock_tauri_exec(
+        State(state): State<MockTauriDriverState>,
+        Json(payload): Json<Value>,
+    ) -> Json<Value> {
+        state.exec_calls.lock().unwrap().push(payload.clone());
+        let op = payload.get("op").and_then(Value::as_str).unwrap_or("");
+        match op {
+            "switch_window" => {
+                let target = payload
+                    .get("target")
+                    .and_then(Value::as_str)
+                    .unwrap_or("main")
+                    .to_string();
+                *state.active_window.lock().unwrap() = target.clone();
+                let href = if target == "splash" {
+                    "tauri://localhost/splash.html"
+                } else {
+                    "tauri://localhost/index.html"
+                };
+                Json(json!({
+                    "ok": true,
+                    "value": true,
+                    "active_window": target,
+                    "location_href": href,
+                    "uncaught_exceptions": [],
+                    "console_errors": []
+                }))
+            }
+            "call_fn" => {
+                let fn_decl = payload.get("fn_decl").and_then(Value::as_str).unwrap_or("");
+                let active = state.active_window.lock().unwrap().clone();
+                let value = if fn_decl == cdp_client::JS_ASSERT_EVAL {
+                    json!({ "ok": true, "actual": "true" })
+                } else if fn_decl == cdp_client::JS_DRAG_ELEMENT {
+                    let args = payload.get("args").and_then(Value::as_array);
+                    let dx = args
+                        .and_then(|a| a.get(1))
+                        .and_then(Value::as_f64)
+                        .unwrap_or(0.0);
+                    let dy = args
+                        .and_then(|a| a.get(2))
+                        .and_then(Value::as_f64)
+                        .unwrap_or(0.0);
+                    let steps = args
+                        .and_then(|a| a.get(3))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(1);
+                    json!({
+                        "ok": true,
+                        "startX": 100.0,
+                        "startY": 100.0,
+                        "endX": 100.0 + dx,
+                        "endY": 100.0 + dy,
+                        "steps": steps
+                    })
+                } else if fn_decl == cdp_client::JS_CHECK_VISIBLE {
+                    json!({ "found": true, "visible": true })
+                } else {
+                    json!({ "ok": true, "cx": 50.0, "cy": 50.0 })
+                };
+                Json(json!({
+                    "ok": true,
+                    "value": value,
+                    "active_window": active,
+                    "location_href": "tauri://localhost/index.html",
+                    "uncaught_exceptions": [],
+                    "console_errors": []
+                }))
+            }
+            _ => {
+                let active = state.active_window.lock().unwrap().clone();
+                Json(json!({
+                    "ok": true,
+                    "value": true,
+                    "active_window": active,
+                    "location_href": "tauri://localhost/index.html",
+                    "uncaught_exceptions": [],
+                    "console_errors": []
+                }))
+            }
+        }
+    }
+
+    async fn mock_tauri_screenshot(
+        State(state): State<MockTauriDriverState>,
+        Query(params): Query<std::collections::HashMap<String, String>>,
+    ) -> impl IntoResponse {
+        let win = params
+            .get("window")
+            .cloned()
+            .unwrap_or_else(|| state.active_window.lock().unwrap().clone());
+        state.screenshot_windows.lock().unwrap().push(win);
+        if state.return_raw_png {
+            (
+                [(axum::http::header::CONTENT_TYPE, "image/png")],
+                TINY_PNG_BYTES.to_vec(),
+            )
+                .into_response()
+        } else {
+            let b64 = base64::engine::general_purpose::STANDARD.encode(TINY_PNG_BYTES);
+            Json(json!({ "data": b64 })).into_response()
+        }
+    }
+
+    #[tokio::test]
+    async fn tc59_01_tauri_loopback_driver_anti_spoofing_multi_window_and_screenshots() {
+        let fixture = GitWorktreeFixture::new();
+        let state_tmp = TempDir::new().unwrap();
+        let verifier = test_verifier(state_tmp.path().to_path_buf());
+
+        // 1) Plain browser binary rejected synchronously on AppRuntimeKind::Tauri with 0 job dirs.
+        let bad_cmd_res = verifier
+            .dispatch_probe(IntegrationProbeSpec {
+                worktree: fixture.worktree_context(),
+                runtime_kind: AppRuntimeKind::Tauri,
+                start_command: Some(vec!["google-chrome".into()]),
+                target_url_or_entry: None,
+                routes_or_scenarios: vec![],
+                steps: vec![],
+                headless: None,
+                instances: None,
+                capture_screenshots: false,
+                fail_on_console_error: true,
+                timeout_seconds: 15,
+            })
+            .await;
+        assert!(matches!(bad_cmd_res, Err(SplitFlowError::ContractViolation(_))));
+        assert!(
+            fs::read_dir(state_tmp.path()).unwrap().next().is_none(),
+            "rejected Tauri plain-browser command must create 0 job dirs"
+        );
+
+        // 2a) Spoofed loopback server returning {"runtime": "web"} fails closed with anti-spoofing.
+        let (spoof_port, _, _, _srv_spoof) = start_mock_tauri_driver(
+            json!({
+                "runtime": "web",
+                "windows": [{ "label": "main", "visible": true }]
+            }),
+            "main",
+            true,
+        )
+        .await;
+        let spoof_job = verifier
+            .dispatch_probe(IntegrationProbeSpec {
+                worktree: fixture.worktree_context(),
+                runtime_kind: AppRuntimeKind::Tauri,
+                start_command: None,
+                target_url_or_entry: Some(format!("http://127.0.0.1:{spoof_port}")),
+                routes_or_scenarios: vec![],
+                steps: vec![],
+                headless: Some(true),
+                instances: None,
+                capture_screenshots: false,
+                fail_on_console_error: true,
+                timeout_seconds: 15,
+            })
+            .await
+            .unwrap();
+        let spoof_snap = wait_for_terminal(&verifier, &spoof_job, Duration::from_secs(10)).await;
+        assert_eq!(spoof_snap.status, JobStatus::Failed);
+        let spoof_reason = spoof_snap
+            .metadata
+            .get("failure_reason")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        assert!(
+            spoof_reason.contains("anti-spoofing"),
+            "expected anti-spoofing in failure_reason, got '{spoof_reason}'"
+        );
+
+        // 2b) Inactive bridge (is_tauri_bridge_active: false) fails closed.
+        let (inactive_port, _, _, _srv_inactive) = start_mock_tauri_driver(
+            json!({
+                "runtime": "tauri",
+                "is_tauri_bridge_active": false,
+                "windows": [{ "label": "main", "visible": true }]
+            }),
+            "main",
+            true,
+        )
+        .await;
+        let inactive_job = verifier
+            .dispatch_probe(IntegrationProbeSpec {
+                worktree: fixture.worktree_context(),
+                runtime_kind: AppRuntimeKind::Tauri,
+                start_command: None,
+                target_url_or_entry: Some(format!("http://127.0.0.1:{inactive_port}")),
+                routes_or_scenarios: vec![],
+                steps: vec![],
+                headless: Some(true),
+                instances: None,
+                capture_screenshots: false,
+                fail_on_console_error: true,
+                timeout_seconds: 15,
+            })
+            .await
+            .unwrap();
+        let inactive_snap =
+            wait_for_terminal(&verifier, &inactive_job, Duration::from_secs(10)).await;
+        assert_eq!(inactive_snap.status, JobStatus::Failed);
+        assert!(inactive_snap
+            .metadata
+            .get("failure_reason")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .contains("anti-spoofing"));
+
+        // 3) Authentic mock Tauri driver: multi-window switch, assert_eval, drag, dblclick, hover, screenshots.
+        let (tauri_port, exec_calls, shot_windows, _srv_ok) = start_mock_tauri_driver(
+            json!({
+                "runtime": "tauri",
+                "is_tauri_bridge_active": true,
+                "active_window": "splash",
+                "windows": [
+                    { "label": "splash", "visible": true, "url": "tauri://localhost/splash.html" },
+                    { "label": "main", "visible": false, "url": "tauri://localhost/index.html" }
+                ]
+            }),
+            "splash",
+            false,
+        )
+        .await;
+
+        let steps = vec![
+            ProbeActionStep {
+                value: Some("splash".into()),
+                ..make_step(ProbeActionKind::SwitchWindow)
+            },
+            ProbeActionStep {
+                value: Some("window.__SPLASH_PLAYING__ === true".into()),
+                ..make_step(ProbeActionKind::AssertEval)
+            },
+            ProbeActionStep {
+                label: Some("splash".into()),
+                ..make_step(ProbeActionKind::Screenshot)
+            },
+            ProbeActionStep {
+                value: Some("main".into()),
+                ..make_step(ProbeActionKind::SwitchWindow)
+            },
+            ProbeActionStep {
+                selector: Some("#platter".into()),
+                dx: Some(120.0),
+                dy: Some(-15.0),
+                steps_count: Some(6),
+                duration_ms: Some(60),
+                ..make_step(ProbeActionKind::Drag)
+            },
+            ProbeActionStep {
+                selector: Some("#eq-hi".into()),
+                ..make_step(ProbeActionKind::DblClick)
+            },
+            ProbeActionStep {
+                selector: Some("#cover".into()),
+                duration_ms: Some(50),
+                ..make_step(ProbeActionKind::Hover)
+            },
+            ProbeActionStep {
+                label: Some("main".into()),
+                ..make_step(ProbeActionKind::Screenshot)
+            },
+        ];
+
+        let ok_job = verifier
+            .dispatch_probe(IntegrationProbeSpec {
+                worktree: fixture.worktree_context(),
+                runtime_kind: AppRuntimeKind::Tauri,
+                start_command: None,
+                target_url_or_entry: Some(format!("http://127.0.0.1:{tauri_port}")),
+                routes_or_scenarios: vec![],
+                steps,
+                headless: None,
+                instances: None,
+                capture_screenshots: true,
+                fail_on_console_error: true,
+                timeout_seconds: 15,
+            })
+            .await
+            .unwrap();
+
+        let ok_snap = wait_for_terminal(&verifier, &ok_job, Duration::from_secs(10)).await;
+        assert_eq!(
+            ok_snap.status,
+            JobStatus::Succeeded,
+            "metadata={:?}",
+            ok_snap.metadata
+        );
+        assert_eq!(ok_snap.metadata.get("headless"), Some(&json!(false)));
+        assert_eq!(ok_snap.metadata.get("instances"), Some(&json!(1)));
+
+        // Inspect recorded driver calls.
+        let calls = exec_calls.lock().unwrap().clone();
+        let switch_targets: Vec<&str> = calls
+            .iter()
+            .filter(|c| c.get("op").and_then(Value::as_str) == Some("switch_window"))
+            .filter_map(|c| c.get("target").and_then(Value::as_str))
+            .collect();
+        assert_eq!(switch_targets, vec!["splash", "main"]);
+
+        let drag_call = calls
+            .iter()
+            .find(|c| c.get("fn_decl").and_then(Value::as_str) == Some(cdp_client::JS_DRAG_ELEMENT))
+            .expect("recorded drag call");
+        assert_eq!(drag_call["window"], json!("main"));
+        assert_eq!(drag_call["args"][0], json!("#platter"));
+        assert_eq!(drag_call["args"][1], json!(120.0));
+        assert_eq!(drag_call["args"][2], json!(-15.0));
+        assert_eq!(drag_call["args"][3], json!(6));
+        assert_eq!(drag_call["args"][4], json!(60));
+
+        assert!(calls.iter().any(|c| {
+            c.get("fn_decl").and_then(Value::as_str) == Some(cdp_client::JS_DBLCLICK_ELEMENT)
+                && c["args"][0] == json!("#eq-hi")
+        }));
+        assert!(calls.iter().any(|c| {
+            c.get("fn_decl").and_then(Value::as_str) == Some(cdp_client::JS_HOVER_ELEMENT)
+                && c["args"][0] == json!("#cover")
+        }));
+
+        // Verify 2 validated 0o600 PNG screenshots targeting splash then main.
+        assert_eq!(
+            shot_windows.lock().unwrap().clone(),
+            vec!["splash".to_string(), "main".to_string()]
+        );
+        assert_eq!(ok_snap.screenshot_paths.len(), 2);
+        assert!(ok_snap.screenshot_paths[0].ends_with("/step-00-splash.png"));
+        assert!(ok_snap.screenshot_paths[1].ends_with("/step-01-main.png"));
+        for png_path in &ok_snap.screenshot_paths {
+            let bytes = fs::read(png_path).expect("read screenshot png");
+            assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = fs::metadata(png_path).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600);
+            }
+        }
+
+        // Verify Tauri origin containment rules.
+        let tauri_base = url::Url::parse("tauri://localhost/").unwrap();
+        for ok_origin in [
+            "tauri://localhost/index.html",
+            "http://tauri.localhost/index.html",
+            "https://tauri.localhost/index.html",
+            "http://127.0.0.1:1420/",
+            "http://localhost:1420/",
+            "about:blank",
+        ] {
+            assert!(
+                verify_active_location_url(
+                    AppRuntimeKind::Tauri,
+                    ok_origin,
+                    &tauri_base,
+                    &fixture.linked_worktree,
+                )
+                .is_ok(),
+                "expected allowed Tauri origin '{ok_origin}'"
+            );
+        }
+        assert!(matches!(
+            verify_active_location_url(
+                AppRuntimeKind::Tauri,
+                "https://evil.example.com/phish",
+                &tauri_base,
+                &fixture.linked_worktree,
+            ),
+            Err(SplitFlowError::ContractViolation(_))
+        ));
+
+        // Verify default Tauri start_command resolution (`src-tauri/Cargo.toml` and `apps/<pkg>/src-tauri/Cargo.toml`).
+        let tauri_resolve_tmp = TempDir::new().unwrap();
+        let tauri_spec = IntegrationProbeSpec {
+            worktree: fixture.worktree_context(),
+            runtime_kind: AppRuntimeKind::Tauri,
+            start_command: None,
+            target_url_or_entry: None,
+            routes_or_scenarios: vec![],
+            steps: vec![],
+            headless: None,
+            instances: None,
+            capture_screenshots: false,
+            fail_on_console_error: true,
+            timeout_seconds: 15,
+        };
+        let empty_probe = launcher::ProbeJsonEntry::default();
+        assert_eq!(
+            launcher::resolve_start_command(&tauri_spec, &empty_probe, tauri_resolve_tmp.path())
+                .unwrap(),
+            None
+        );
+        fs::create_dir_all(tauri_resolve_tmp.path().join("apps/desktop/src-tauri")).unwrap();
+        fs::write(
+            tauri_resolve_tmp
+                .path()
+                .join("apps/desktop/src-tauri/Cargo.toml"),
+            "[package]\nname = \"desktop\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            launcher::resolve_start_command(&tauri_spec, &empty_probe, tauri_resolve_tmp.path())
+                .unwrap(),
+            Some(vec![
+                "cargo".into(),
+                "run".into(),
+                "--manifest-path".into(),
+                "apps/desktop/src-tauri/Cargo.toml".into(),
+            ])
+        );
+        fs::create_dir_all(tauri_resolve_tmp.path().join("src-tauri")).unwrap();
+        fs::write(
+            tauri_resolve_tmp.path().join("src-tauri/Cargo.toml"),
+            "[package]\nname = \"root-tauri\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            launcher::resolve_start_command(&tauri_spec, &empty_probe, tauri_resolve_tmp.path())
+                .unwrap(),
+            Some(vec![
+                "cargo".into(),
+                "run".into(),
+                "--manifest-path".into(),
+                "src-tauri/Cargo.toml".into(),
+            ])
+        );
+
+        assert_worktree_git_clean(&fixture.linked_worktree);
+    }
+
+    #[tokio::test]
+    async fn tc59_02_headless_resolution_gpu_flags_and_macos_lock_preflight() {
+        // 1) resolve_effective_headless truth table.
+        assert!(!resolve_effective_headless(AppRuntimeKind::Tauri, None));
+        assert!(!resolve_effective_headless(AppRuntimeKind::Electron, None));
+        assert!(resolve_effective_headless(AppRuntimeKind::Web, None));
+        assert!(resolve_effective_headless(AppRuntimeKind::BackendService, None));
+        assert!(resolve_effective_headless(AppRuntimeKind::Cli, None));
+
+        assert!(resolve_effective_headless(AppRuntimeKind::Tauri, Some(true)));
+        assert!(!resolve_effective_headless(AppRuntimeKind::Tauri, Some(false)));
+        assert!(resolve_effective_headless(AppRuntimeKind::Electron, Some(true)));
+        assert!(!resolve_effective_headless(AppRuntimeKind::Web, Some(false)));
+        assert!(resolve_effective_headless(AppRuntimeKind::Web, Some(true)));
+        assert!(resolve_effective_headless(AppRuntimeKind::Cli, Some(false)));
+        assert!(resolve_effective_headless(
+            AppRuntimeKind::BackendService,
+            Some(false)
+        ));
+
+        // 2) build_web_chromium_args omits --headless=new and --disable-gpu when headless=false.
+        let visible_args = build_web_chromium_args(false, 9222, Path::new("/tmp/sf-profile"));
+        assert!(
+            !visible_args.iter().any(|a| a.contains("--headless")),
+            "visible args must not contain --headless: {visible_args:?}"
+        );
+        assert!(
+            !visible_args.iter().any(|a| a == "--disable-gpu"),
+            "visible args must not contain --disable-gpu: {visible_args:?}"
+        );
+        assert!(
+            visible_args.iter().any(|a| a == "--new-window"),
+            "visible args must include --new-window: {visible_args:?}"
+        );
+
+        let headless_args = build_web_chromium_args(true, 9222, Path::new("/tmp/sf-profile"));
+        assert!(headless_args.iter().any(|a| a == "--headless=new"));
+        assert!(headless_args.iter().any(|a| a == "--disable-gpu"));
+        assert!(!headless_args.iter().any(|a| a == "--new-window"));
+
+        // Verify ioreg plist parser helper.
+        assert!(parse_ioreg_screen_locked(
+            "<dict><key>CGSSessionScreenIsLocked</key>\n<true/></dict>"
+        ));
+        assert!(parse_ioreg_screen_locked(
+            "<dict><key>IOConsoleLocked</key><true/></dict>"
+        ));
+        assert!(!parse_ioreg_screen_locked(
+            "<dict><key>CGSSessionScreenIsLocked</key><false/></dict>"
+        ));
+
+        // 3) Locked desktop with headless=false fails closed immediately; headless=true succeeds.
+        let fixture = GitWorktreeFixture::new();
+        let state_tmp = TempDir::new().unwrap();
+        let mut cfg =
+            CdpVerifierConfig::with_state_dir(state_tmp.path().to_path_buf()).expect("config");
+        assert!(
+            cfg.desktop_lock_checker.is_none(),
+            "with_state_dir MUST leave desktop_lock_checker = None for deterministic tests"
+        );
+        cfg.post_load_settle = Duration::from_millis(20);
+        cfg.kill_grace_period = Duration::from_millis(100);
+        cfg.readiness_timeout = Duration::from_secs(5);
+        let cfg = cfg.with_desktop_lock_checker(|| Ok(true));
+        let verifier = CdpProbeVerifier::new(cfg);
+
+        let (tauri_port, _, _, _srv) = start_mock_tauri_driver(
+            json!({
+                "runtime": "tauri",
+                "is_tauri_bridge_active": true,
+                "windows": [{ "label": "main", "visible": true, "url": "tauri://localhost/" }]
+            }),
+            "main",
+            true,
+        )
+        .await;
+
+        let locked_job = verifier
+            .dispatch_probe(IntegrationProbeSpec {
+                worktree: fixture.worktree_context(),
+                runtime_kind: AppRuntimeKind::Tauri,
+                start_command: None,
+                target_url_or_entry: Some(format!("http://127.0.0.1:{tauri_port}")),
+                routes_or_scenarios: vec![],
+                steps: vec![],
+                headless: Some(false),
+                instances: None,
+                capture_screenshots: false,
+                fail_on_console_error: true,
+                timeout_seconds: 15,
+            })
+            .await
+            .unwrap();
+        let locked_snap = wait_for_terminal(&verifier, &locked_job, Duration::from_secs(10)).await;
+        assert_eq!(locked_snap.status, JobStatus::Failed);
+        let locked_reason = locked_snap
+            .metadata
+            .get("failure_reason")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        assert!(
+            locked_reason.contains("locked"),
+            "expected 'locked' in failure_reason, got '{locked_reason}'"
+        );
+
+        let headless_job = verifier
+            .dispatch_probe(IntegrationProbeSpec {
+                worktree: fixture.worktree_context(),
+                runtime_kind: AppRuntimeKind::Tauri,
+                start_command: None,
+                target_url_or_entry: Some(format!("http://127.0.0.1:{tauri_port}")),
+                routes_or_scenarios: vec![],
+                steps: vec![],
+                headless: Some(true),
+                instances: None,
+                capture_screenshots: false,
+                fail_on_console_error: true,
+                timeout_seconds: 15,
+            })
+            .await
+            .unwrap();
+        let headless_snap =
+            wait_for_terminal(&verifier, &headless_job, Duration::from_secs(10)).await;
+        assert_eq!(
+            headless_snap.status,
+            JobStatus::Succeeded,
+            "metadata={:?}",
+            headless_snap.metadata
+        );
+        assert_eq!(headless_snap.metadata.get("headless"), Some(&json!(true)));
+    }
+
+    #[derive(Clone)]
+    struct MultiWindowMockCdpState {
+        port: u16,
+        assert_eval_ok: bool,
+        assert_eval_observed: String,
+        target1_calls: Arc<Mutex<Vec<Value>>>,
+        target2_calls: Arc<Mutex<Vec<Value>>>,
+        mouse_events: Arc<Mutex<Vec<Value>>>,
+    }
+
+    async fn start_multi_window_mock_cdp_server(
+        assert_eval_ok: bool,
+        assert_eval_observed: &str,
+    ) -> (
+        u16,
+        Arc<Mutex<Vec<Value>>>,
+        Arc<Mutex<Vec<Value>>>,
+        Arc<Mutex<Vec<Value>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind multi-window mock cdp");
+        let port = listener.local_addr().unwrap().port();
+        let target1_calls = Arc::new(Mutex::new(Vec::new()));
+        let target2_calls = Arc::new(Mutex::new(Vec::new()));
+        let mouse_events = Arc::new(Mutex::new(Vec::new()));
+        let state = MultiWindowMockCdpState {
+            port,
+            assert_eval_ok,
+            assert_eval_observed: assert_eval_observed.to_string(),
+            target1_calls: Arc::clone(&target1_calls),
+            target2_calls: Arc::clone(&target2_calls),
+            mouse_events: Arc::clone(&mouse_events),
+        };
+
+        let app = Router::new()
+            .route("/json/list", get(multi_win_json_list))
+            .route("/devtools/page/1", get(multi_win_ws_target1))
+            .route("/devtools/page/2", get(multi_win_ws_target2))
+            .with_state(state);
+
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        (port, target1_calls, target2_calls, mouse_events, handle)
+    }
+
+    async fn multi_win_json_list(State(state): State<MultiWindowMockCdpState>) -> Json<Value> {
+        Json(json!([
+            {
+                "id": "1",
+                "type": "page",
+                "title": "Splash Window",
+                "url": format!("http://127.0.0.1:{}/splash", state.port),
+                "webSocketDebuggerUrl": format!("ws://127.0.0.1:{}/devtools/page/1", state.port)
+            },
+            {
+                "id": "2",
+                "type": "page",
+                "title": "Deck Window",
+                "url": format!("http://127.0.0.1:{}/deck", state.port),
+                "webSocketDebuggerUrl": format!("ws://127.0.0.1:{}/devtools/page/2", state.port)
+            }
+        ]))
+    }
+
+    async fn multi_win_ws_target1(
+        ws: WebSocketUpgrade,
+        State(state): State<MultiWindowMockCdpState>,
+    ) -> impl IntoResponse {
+        ws.on_upgrade(move |socket| handle_multi_win_socket(socket, state, 1))
+    }
+
+    async fn multi_win_ws_target2(
+        ws: WebSocketUpgrade,
+        State(state): State<MultiWindowMockCdpState>,
+    ) -> impl IntoResponse {
+        ws.on_upgrade(move |socket| handle_multi_win_socket(socket, state, 2))
+    }
+
+    async fn handle_multi_win_socket(
+        mut socket: WebSocket,
+        state: MultiWindowMockCdpState,
+        target_id: u8,
+    ) {
+        let png_b64 = base64::engine::general_purpose::STANDARD.encode(TINY_PNG_BYTES);
+        let page_href = if target_id == 1 {
+            format!("http://127.0.0.1:{}/splash", state.port)
+        } else {
+            format!("http://127.0.0.1:{}/deck", state.port)
+        };
+
+        while let Some(Ok(msg)) = socket.recv().await {
+            let WsMessage::Text(text) = msg else {
+                continue;
+            };
+            let Ok(req) = serde_json::from_str::<Value>(&text) else {
+                continue;
+            };
+            let id = req.get("id").and_then(Value::as_u64).unwrap_or(0);
+            let method = req
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+
+            match method.as_str() {
+                "Runtime.enable" | "Log.enable" | "Page.enable" | "Network.enable"
+                | "Runtime.releaseObject" => {
+                    let _ = socket
+                        .send(WsMessage::Text(json!({ "id": id, "result": {} }).to_string().into()))
+                        .await;
+                }
+                "Page.navigate" => {
+                    let _ = socket
+                        .send(WsMessage::Text(
+                            json!({ "id": id, "result": { "frameId": "F1", "loaderId": "L1" } })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await;
+                    let _ = socket
+                        .send(WsMessage::Text(
+                            json!({ "method": "Page.loadEventFired", "params": { "timestamp": 1.0 } })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await;
+                }
+                "Runtime.evaluate" => {
+                    let expr = params.get("expression").and_then(Value::as_str).unwrap_or("");
+                    let return_by_value = params
+                        .get("returnByValue")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true);
+                    if expr == "globalThis" && !return_by_value {
+                        let _ = socket
+                            .send(WsMessage::Text(
+                                json!({
+                                    "id": id,
+                                    "result": { "result": { "type": "object", "objectId": "obj-1" } }
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await;
+                    } else if expr.contains("window.location.href") {
+                        let _ = socket
+                            .send(WsMessage::Text(
+                                json!({ "id": id, "result": { "result": { "value": page_href } } })
+                                    .to_string()
+                                    .into(),
+                            ))
+                            .await;
+                    } else {
+                        let _ = socket
+                            .send(WsMessage::Text(
+                                json!({ "id": id, "result": { "result": { "value": true } } })
+                                    .to_string()
+                                    .into(),
+                            ))
+                            .await;
+                    }
+                }
+                "Runtime.callFunctionOn" => {
+                    if target_id == 1 {
+                        state.target1_calls.lock().unwrap().push(params.clone());
+                    } else {
+                        state.target2_calls.lock().unwrap().push(params.clone());
+                    }
+                    let decl = params
+                        .get("functionDeclaration")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let val = if decl == cdp_client::JS_ASSERT_EVAL {
+                        json!({
+                            "ok": state.assert_eval_ok,
+                            "actual": state.assert_eval_observed
+                        })
+                    } else if decl == cdp_client::JS_LOCATE_DRAG_START {
+                        let args = params.get("arguments").and_then(Value::as_array);
+                        let dx = args
+                            .and_then(|a| a.get(1))
+                            .and_then(|v| v.get("value"))
+                            .and_then(Value::as_f64)
+                            .unwrap_or(0.0);
+                        let dy = args
+                            .and_then(|a| a.get(2))
+                            .and_then(|v| v.get("value"))
+                            .and_then(Value::as_f64)
+                            .unwrap_or(0.0);
+                        json!({
+                            "ok": true,
+                            "startX": 100.0,
+                            "startY": 200.0,
+                            "endX": 100.0 + dx,
+                            "endY": 200.0 + dy
+                        })
+                    } else if decl == cdp_client::JS_HOVER_ELEMENT
+                        || decl == cdp_client::JS_DBLCLICK_ELEMENT
+                    {
+                        json!({ "ok": true, "cx": 40.0, "cy": 60.0 })
+                    } else {
+                        json!({ "ok": true, "found": true, "visible": true })
+                    };
+                    let _ = socket
+                        .send(WsMessage::Text(
+                            json!({ "id": id, "result": { "result": { "value": val } } })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await;
+                }
+                "Input.dispatchMouseEvent" => {
+                    state.mouse_events.lock().unwrap().push(params);
+                    let _ = socket
+                        .send(WsMessage::Text(json!({ "id": id, "result": {} }).to_string().into()))
+                        .await;
+                }
+                "Page.captureScreenshot" => {
+                    let _ = socket
+                        .send(WsMessage::Text(
+                            json!({ "id": id, "result": { "data": png_b64 } })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await;
+                }
+                _ => {
+                    let _ = socket
+                        .send(WsMessage::Text(json!({ "id": id, "result": {} }).to_string().into()))
+                        .await;
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn tc59_03_new_step_primitives_js_helpers_and_cdp_execution() {
+        // 1) Execute JS_DBLCLICK_ELEMENT, JS_HOVER_ELEMENT, JS_DRAG_ELEMENT, JS_LOCATE_DRAG_START, JS_ASSERT_EVAL in Node.
+        let harness = format!(
+            r#"
+(async () => {{
+  const dblclickFn = ({dblclick_js});
+  const hoverFn = ({hover_js});
+  const dragFn = ({drag_js});
+  const locateDragFn = ({locate_drag_js});
+  const assertEvalFn = ({assert_eval_js});
+
+  globalThis.window = {{
+    __READY__: true,
+    __STATE__: 'loading',
+    getComputedStyle: (el) => el._style ?? ({{ display: 'block', visibility: 'visible', opacity: '1' }}),
+  }};
+
+  class FakeEvent {{
+    constructor(type, init = {{}}) {{
+      this.type = type;
+      Object.assign(this, init);
+    }}
+  }}
+  globalThis.Event = FakeEvent;
+  globalThis.MouseEvent = FakeEvent;
+  globalThis.PointerEvent = FakeEvent;
+
+  const mkEl = (left, top, width, height) => ({{
+    nodeType: 1,
+    parentElement: null,
+    disabled: false,
+    scrolled: false,
+    events: [],
+    getBoundingClientRect: () => ({{ left, top, width, height }}),
+    getClientRects: () => [{{ left, top, width, height }}],
+    matches: () => false,
+    scrollIntoView() {{ this.scrolled = true; }},
+    dispatchEvent(ev) {{
+      this.events.push({{
+        type: ev.type,
+        clientX: ev.clientX,
+        clientY: ev.clientY,
+        detail: ev.detail ?? null,
+        buttons: ev.buttons ?? null,
+      }});
+    }},
+  }});
+
+  const dragEl = mkEl(100, 200, 40, 20);   // center = (120, 210)
+  const locateEl = mkEl(100, 200, 40, 20); // center = (120, 210)
+  const hiddenParent = {{ nodeType: 1, parentElement: null, _style: {{ display: 'none', visibility: 'visible', opacity: '1' }} }};
+  const hiddenChildEl = mkEl(10, 10, 20, 20);
+  hiddenChildEl.parentElement = hiddenParent;
+  const disabledEl = mkEl(10, 10, 20, 20);
+  disabledEl.disabled = true;
+  const dblEl = mkEl(10, 20, 60, 40);      // center = (40, 40)
+  const hoverEl = mkEl(50, 50, 20, 20);    // center = (60, 60)
+  const evalEl = {{ dataset: {{ status: 'playing' }} }};
+
+  const elements = {{
+    '#drag': dragEl,
+    '#locate-drag': locateEl,
+    '#hidden-child': hiddenChildEl,
+    '#disabled-drag': disabledEl,
+    '#dbl': dblEl,
+    '#hover': hoverEl,
+    '#deck': evalEl,
+  }};
+  globalThis.document = {{
+    querySelector: (sel) => elements[sel] ?? null,
+  }};
+
+  const dragRes = await dragFn('#drag', 50, -25, 5, 0);
+  const locateRes = locateDragFn('#locate-drag', 50, -25);
+  const locateNotFound = locateDragFn('#missing-drag', 10, 10);
+  const locateHidden = locateDragFn('#hidden-child', 10, 10);
+  const locateDisabled = locateDragFn('#disabled-drag', 10, 10);
+  const dblRes = dblclickFn('#dbl');
+  const hoverRes = hoverFn('#hover');
+  const evalPass = await assertEvalFn(null, 'window.__READY__ === true');
+  const evalElPass = await assertEvalFn('#deck', "el.dataset.status === 'playing'");
+  const evalFail = await assertEvalFn(null, "({{ ok: false, actual: window.__STATE__ }})");
+  const evalMissing = await assertEvalFn('#missing', 'Boolean(el)');
+
+  process.stdout.write(JSON.stringify({{
+    dragRes,
+    dragEvents: dragEl.events,
+    locateRes,
+    locateScrolled: locateEl.scrolled,
+    locateEvents: locateEl.events,
+    locateNotFound,
+    locateHidden,
+    locateDisabled,
+    dblRes,
+    dblEvents: dblEl.events,
+    hoverRes,
+    hoverEvents: hoverEl.events,
+    evalPass,
+    evalElPass,
+    evalFail,
+    evalMissing,
+  }}));
+}})();
+"#,
+            dblclick_js = cdp_client::JS_DBLCLICK_ELEMENT,
+            hover_js = cdp_client::JS_HOVER_ELEMENT,
+            drag_js = cdp_client::JS_DRAG_ELEMENT,
+            locate_drag_js = cdp_client::JS_LOCATE_DRAG_START,
+            assert_eval_js = cdp_client::JS_ASSERT_EVAL,
+        );
+
+        if let Some(out) = run_node_js_json(&harness) {
+            assert_eq!(out["dragRes"]["ok"], json!(true));
+            assert_eq!(out["dragRes"]["startX"].as_f64(), Some(120.0));
+            assert_eq!(out["dragRes"]["startY"].as_f64(), Some(210.0));
+            assert_eq!(out["dragRes"]["endX"].as_f64(), Some(170.0));
+            assert_eq!(out["dragRes"]["endY"].as_f64(), Some(185.0));
+
+            assert_eq!(out["locateRes"]["ok"], json!(true));
+            assert_eq!(out["locateRes"]["startX"].as_f64(), Some(120.0));
+            assert_eq!(out["locateRes"]["startY"].as_f64(), Some(210.0));
+            assert_eq!(out["locateRes"]["endX"].as_f64(), Some(170.0));
+            assert_eq!(out["locateRes"]["endY"].as_f64(), Some(185.0));
+            assert_eq!(out["locateScrolled"], json!(true));
+            assert_eq!(
+                out["locateEvents"].as_array().unwrap().len(),
+                0,
+                "JS_LOCATE_DRAG_START must NOT dispatch any DOM pointer/mouse events"
+            );
+            assert_eq!(
+                out["locateNotFound"],
+                json!({ "ok": false, "reason": "not_found" })
+            );
+            assert_eq!(
+                out["locateHidden"],
+                json!({ "ok": false, "reason": "not_visible" })
+            );
+            assert_eq!(
+                out["locateDisabled"],
+                json!({ "ok": false, "reason": "disabled" })
+            );
+
+            let drag_events = out["dragEvents"].as_array().unwrap();
+            let drag_types: Vec<&str> = drag_events
+                .iter()
+                .map(|e| e["type"].as_str().unwrap())
+                .collect();
+            assert_eq!(
+                drag_types,
+                vec![
+                    "pointerdown",
+                    "mousedown",
+                    "pointermove",
+                    "mousemove",
+                    "pointermove",
+                    "mousemove",
+                    "pointermove",
+                    "mousemove",
+                    "pointermove",
+                    "mousemove",
+                    "pointermove",
+                    "mousemove",
+                    "pointerup",
+                    "mouseup"
+                ]
+            );
+            let last_ev = drag_events.last().unwrap();
+            assert_eq!(last_ev["clientX"].as_f64(), Some(170.0));
+            assert_eq!(last_ev["clientY"].as_f64(), Some(185.0));
+
+            assert_eq!(out["dblRes"]["ok"], json!(true));
+            let dbl_events = out["dblEvents"].as_array().unwrap();
+            let dbl_types: Vec<&str> = dbl_events
+                .iter()
+                .map(|e| e["type"].as_str().unwrap())
+                .collect();
+            assert_eq!(
+                dbl_types,
+                vec![
+                    "pointerdown",
+                    "mousedown",
+                    "pointerup",
+                    "mouseup",
+                    "click",
+                    "pointerdown",
+                    "mousedown",
+                    "pointerup",
+                    "mouseup",
+                    "click",
+                    "dblclick"
+                ]
+            );
+            assert_eq!(dbl_events.last().unwrap()["detail"], json!(2));
+
+            assert_eq!(out["hoverRes"]["ok"], json!(true));
+            let hover_types: Vec<&str> = out["hoverEvents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| e["type"].as_str().unwrap())
+                .collect();
+            assert_eq!(
+                hover_types,
+                vec![
+                    "pointerover",
+                    "pointerenter",
+                    "mouseover",
+                    "mouseenter",
+                    "pointermove",
+                    "mousemove"
+                ]
+            );
+
+            assert_eq!(out["evalPass"], json!({ "ok": true, "actual": "true" }));
+            assert_eq!(out["evalElPass"], json!({ "ok": true, "actual": "true" }));
+            assert_eq!(out["evalFail"], json!({ "ok": false, "actual": "loading" }));
+            assert_eq!(
+                out["evalMissing"],
+                json!({ "ok": false, "actual": "selector_not_found" })
+            );
+        }
+
+        // 2) Mock CDP server: drag, dblclick, hover, passing assert_eval, and switch_window to target #2.
+        let fixture = GitWorktreeFixture::new();
+        let state_tmp = TempDir::new().unwrap();
+        let verifier = test_verifier(state_tmp.path().to_path_buf());
+
+        let (port_ok, t1_calls, t2_calls, mouse_evs, _srv_ok) =
+            start_multi_window_mock_cdp_server(true, "true").await;
+
+        let ok_steps = vec![
+            ProbeActionStep {
+                selector: Some("#platter".into()),
+                dx: Some(50.0),
+                dy: Some(-10.0),
+                steps_count: Some(5),
+                duration_ms: Some(10),
+                ..make_step(ProbeActionKind::Drag)
+            },
+            ProbeActionStep {
+                selector: Some("#eq".into()),
+                ..make_step(ProbeActionKind::DblClick)
+            },
+            ProbeActionStep {
+                selector: Some("#cover".into()),
+                duration_ms: Some(10),
+                ..make_step(ProbeActionKind::Hover)
+            },
+            ProbeActionStep {
+                value: Some("window.__READY__ === true".into()),
+                ..make_step(ProbeActionKind::AssertEval)
+            },
+            ProbeActionStep {
+                value: Some("Deck Window".into()),
+                ..make_step(ProbeActionKind::SwitchWindow)
+            },
+            ProbeActionStep {
+                selector: Some("#deck-play".into()),
+                ..make_step(ProbeActionKind::Click)
+            },
+        ];
+
+        let job_ok = verifier
+            .dispatch_probe(IntegrationProbeSpec {
+                worktree: fixture.worktree_context(),
+                runtime_kind: AppRuntimeKind::Web,
+                start_command: None,
+                target_url_or_entry: Some(format!("ws://127.0.0.1:{port_ok}/devtools/page/1")),
+                routes_or_scenarios: vec![],
+                steps: ok_steps,
+                headless: Some(true),
+                instances: None,
+                capture_screenshots: false,
+                fail_on_console_error: true,
+                timeout_seconds: 15,
+            })
+            .await
+            .unwrap();
+        let snap_ok = wait_for_terminal(&verifier, &job_ok, Duration::from_secs(10)).await;
+        assert_eq!(
+            snap_ok.status,
+            JobStatus::Succeeded,
+            "metadata={:?}",
+            snap_ok.metadata
+        );
+
+        let m_evs = mouse_evs.lock().unwrap().clone();
+        assert_eq!(
+            m_evs.len(),
+            8,
+            "expected 1 mousePressed + 5 drag mouseMoved + 1 mouseReleased + 1 hover mouseMoved, got {m_evs:?}"
+        );
+        assert_eq!(m_evs[0]["type"], json!("mousePressed"));
+        assert_eq!(m_evs[0]["x"].as_f64(), Some(100.0));
+        assert_eq!(m_evs[0]["y"].as_f64(), Some(200.0));
+        for ev in &m_evs[1..=5] {
+            assert_eq!(ev["type"], json!("mouseMoved"));
+        }
+        assert_eq!(m_evs[5]["x"].as_f64(), Some(150.0));
+        assert_eq!(m_evs[5]["y"].as_f64(), Some(190.0));
+        assert_eq!(m_evs[6]["type"], json!("mouseReleased"));
+        assert_eq!(m_evs[6]["x"].as_f64(), Some(150.0));
+        assert_eq!(m_evs[6]["y"].as_f64(), Some(190.0));
+        assert_eq!(m_evs[7]["type"], json!("mouseMoved"));
+
+        let t1 = t1_calls.lock().unwrap().clone();
+        assert!(
+            !t1.is_empty(),
+            "expected calls on target #1 before switch_window"
+        );
+        assert!(
+            t1.iter().any(|c| {
+                c["functionDeclaration"].as_str() == Some(cdp_client::JS_LOCATE_DRAG_START)
+                    && c["arguments"][0]["value"] == json!("#platter")
+                    && c["arguments"][1]["value"] == json!(50.0)
+                    && c["arguments"][2]["value"] == json!(-10.0)
+            }),
+            "expected CdpSession::drag_element to call JS_LOCATE_DRAG_START, got {t1:?}"
+        );
+        assert!(
+            !t1.iter()
+                .any(|c| c["functionDeclaration"].as_str() == Some(cdp_client::JS_DRAG_ELEMENT)),
+            "CdpSession::drag_element must NOT invoke JS_DRAG_ELEMENT (would duplicate drag gesture)"
+        );
+        let t2 = t2_calls.lock().unwrap().clone();
+        assert!(
+            t2.iter()
+                .any(|c| c["arguments"][0]["value"] == json!("#deck-play")),
+            "expected post-switch_window click on target #2 WebSocket, got {t2:?}"
+        );
+
+        // 3) Failing assert_eval records failed_step_index, observed value, and step-01-failed.png.
+        let (port_fail, _, _, _, _srv_fail) =
+            start_multi_window_mock_cdp_server(false, "still_buffering").await;
+        let fail_steps = vec![
+            ProbeActionStep {
+                selector: Some("#deck".into()),
+                ..make_step(ProbeActionKind::WaitFor)
+            },
+            ProbeActionStep {
+                value: Some("window.__PLAYING__ === true".into()),
+                timeout_ms: Some(150),
+                ..make_step(ProbeActionKind::AssertEval)
+            },
+        ];
+        let job_fail = verifier
+            .dispatch_probe(IntegrationProbeSpec {
+                worktree: fixture.worktree_context(),
+                runtime_kind: AppRuntimeKind::Web,
+                start_command: None,
+                target_url_or_entry: Some(format!("ws://127.0.0.1:{port_fail}/devtools/page/1")),
+                routes_or_scenarios: vec![],
+                steps: fail_steps,
+                headless: Some(true),
+                instances: None,
+                capture_screenshots: true,
+                fail_on_console_error: true,
+                timeout_seconds: 15,
+            })
+            .await
+            .unwrap();
+        let snap_fail = wait_for_terminal(&verifier, &job_fail, Duration::from_secs(10)).await;
+        assert_eq!(snap_fail.status, JobStatus::Failed);
+        assert_eq!(snap_fail.metadata.get("failed_step_index"), Some(&json!(1)));
+        let fail_reason = snap_fail
+            .metadata
+            .get("failure_reason")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        assert!(
+            fail_reason.contains("still_buffering"),
+            "expected observed value 'still_buffering' in failure_reason, got '{fail_reason}'"
+        );
+        assert!(
+            snap_fail
+                .screenshot_paths
+                .iter()
+                .any(|p| p.ends_with("/step-01-failed.png")),
+            "expected step-01-failed.png in {:?}",
+            snap_fail.screenshot_paths
+        );
+        let shot_path = snap_fail
+            .screenshot_paths
+            .iter()
+            .find(|p| p.ends_with("/step-01-failed.png"))
+            .unwrap();
+        assert!(fs::read(shot_path)
+            .unwrap()
+            .starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
+
+    #[tokio::test]
+    async fn tc59_04_multi_instance_dual_peer_isolation_and_screenshot_naming() {
+        let fixture = GitWorktreeFixture::new();
+        let state_tmp = TempDir::new().unwrap();
+        let witness_tmp = TempDir::new().unwrap();
+        let verifier = test_verifier(state_tmp.path().to_path_buf());
+
+        let mock_script = witness_tmp.path().join("mock_tauri_peer.py");
+        let witness_dir = witness_tmp.path().join("witness");
+        fs::create_dir_all(&witness_dir).unwrap();
+
+        let png_b64 = base64::engine::general_purpose::STANDARD.encode(TINY_PNG_BYTES);
+        fs::write(
+            &mock_script,
+            format!(
+                r#"import base64, http.server, json, os, sys
+port = int(os.environ["SPLITFLOW_TAURI_DRIVER_PORT"])
+token = os.environ["SPLITFLOW_TAURI_DRIVER_TOKEN"]
+inst_idx = os.environ["SPLITFLOW_INSTANCE_INDEX"]
+data_dir = os.environ["SPLITFLOW_DATA_DIR"]
+witness_dir = sys.argv[1]
+png_bytes = base64.b64decode({png_b64:?})
+with open(os.path.join(witness_dir, f"inst_{{inst_idx}}.json"), "w") as f:
+    json.dump({{"pid": os.getpid(), "inst": inst_idx, "data_dir": data_dir}}, f)
+
+class H(http.server.BaseHTTPRequestHandler):
+    def _auth(self):
+        if self.headers.get("x-splitflow-token") != token:
+            self.send_response(403)
+            self.end_headers()
+            return False
+        return True
+    def do_GET(self):
+        if not self._auth():
+            return
+        if self.path.startswith("/__splitflow/v1/health"):
+            body = json.dumps({{
+                "runtime": "tauri",
+                "is_tauri_bridge_active": True,
+                "active_window": "main",
+                "windows": [{{"label": "main", "visible": True, "url": "tauri://localhost/index.html"}}]
+            }}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(body)
+        elif self.path.startswith("/__splitflow/v1/screenshot"):
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.end_headers()
+            self.wfile.write(png_bytes)
+        else:
+            self.send_response(404)
+            self.end_headers()
+    def do_POST(self):
+        if not self._auth():
+            return
+        length = int(self.headers.get("Content-Length", "0"))
+        _ = self.rfile.read(length)
+        body = json.dumps({{
+            "ok": True,
+            "value": {{"ok": True}},
+            "active_window": "main",
+            "location_href": "tauri://localhost/index.html",
+            "uncaught_exceptions": [],
+            "console_errors": []
+        }}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *args):
+        pass
+
+http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
+"#
+            ),
+        )
+        .unwrap();
+
+        let steps = vec![
+            ProbeActionStep {
+                selector: Some("#create-room".into()),
+                instance: Some(0),
+                ..make_step(ProbeActionKind::Click)
+            },
+            ProbeActionStep {
+                label: Some("host".into()),
+                instance: Some(0),
+                ..make_step(ProbeActionKind::Screenshot)
+            },
+            ProbeActionStep {
+                selector: Some("#join-room".into()),
+                instance: Some(1),
+                ..make_step(ProbeActionKind::Click)
+            },
+            ProbeActionStep {
+                label: Some("guest".into()),
+                instance: Some(1),
+                ..make_step(ProbeActionKind::Screenshot)
+            },
+        ];
+
+        let job_id = verifier
+            .dispatch_probe(IntegrationProbeSpec {
+                worktree: fixture.worktree_context(),
+                runtime_kind: AppRuntimeKind::Tauri,
+                start_command: Some(vec![
+                    "python3".into(),
+                    mock_script.to_string_lossy().to_string(),
+                    witness_dir.to_string_lossy().to_string(),
+                ]),
+                target_url_or_entry: None,
+                routes_or_scenarios: vec![],
+                steps,
+                headless: Some(true),
+                instances: Some(2),
+                capture_screenshots: true,
+                fail_on_console_error: true,
+                timeout_seconds: 15,
+            })
+            .await
+            .unwrap();
+
+        let snap = wait_for_terminal(&verifier, &job_id, Duration::from_secs(10)).await;
+        assert_eq!(
+            snap.status,
+            JobStatus::Succeeded,
+            "metadata={:?} log={:?}",
+            snap.metadata,
+            snap.log_tail
+        );
+        assert_eq!(snap.metadata.get("instances"), Some(&json!(2)));
+
+        let w0: Value =
+            serde_json::from_str(&fs::read_to_string(witness_dir.join("inst_0.json")).unwrap())
+                .unwrap();
+        let w1: Value =
+            serde_json::from_str(&fs::read_to_string(witness_dir.join("inst_1.json")).unwrap())
+                .unwrap();
+
+        assert_eq!(w0["inst"], json!("0"));
+        assert_eq!(w1["inst"], json!("1"));
+        let dir0 = w0["data_dir"].as_str().unwrap();
+        let dir1 = w1["data_dir"].as_str().unwrap();
+        assert_ne!(dir0, dir1);
+        assert!(dir0.ends_with("/profile-0"), "expected profile-0, got {dir0}");
+        assert!(dir1.ends_with("/profile-1"), "expected profile-1, got {dir1}");
+
+        assert_eq!(snap.screenshot_paths.len(), 2);
+        assert!(
+            snap.screenshot_paths[0].ends_with("/step-01-inst0-host.png"),
+            "unexpected screenshot 0: {}",
+            snap.screenshot_paths[0]
+        );
+        assert!(
+            snap.screenshot_paths[1].ends_with("/step-03-inst1-guest.png"),
+            "unexpected screenshot 1: {}",
+            snap.screenshot_paths[1]
+        );
+        for p in &snap.screenshot_paths {
+            assert!(fs::read(p).unwrap().starts_with(b"\x89PNG\r\n\x1a\n"));
+        }
+
+        // Both peer process groups are dead and scratch dirs cleaned up.
+        assert_process_dead(w0["pid"].as_i64().unwrap() as i32);
+        assert_process_dead(w1["pid"].as_i64().unwrap() as i32);
+        let job_dir = state_tmp.path().join(&job_id);
+        assert!(!job_dir.join("profile-0").exists());
+        assert!(!job_dir.join("profile-1").exists());
+        assert!(!job_dir.join("tmp-0").exists());
+        assert!(!job_dir.join("tmp-1").exists());
+        assert_worktree_git_clean(&fixture.linked_worktree);
+
+        // Subcase B: Unit-verify multi-peer Web initialization decision table (`web_peer_needs_initial_load`)
+        // and verify `JS_LOCATE_DRAG_START` is side-effect-free.
+        assert!(
+            cdp_client::JS_LOCATE_DRAG_START.contains("scrollIntoView")
+                && cdp_client::JS_LOCATE_DRAG_START.contains(":disabled")
+                && !cdp_client::JS_LOCATE_DRAG_START.contains("dispatchEvent"),
+            "JS_LOCATE_DRAG_START must mirror visibility/disabled/scroll checks without dispatching DOM events"
+        );
+
+        let steps_peer0_click_peer1_click = vec![
+            ProbeActionStep {
+                selector: Some("#host-btn".into()),
+                instance: Some(0),
+                ..make_step(ProbeActionKind::Click)
+            },
+            ProbeActionStep {
+                selector: Some("#guest-btn".into()),
+                instance: Some(1),
+                ..make_step(ProbeActionKind::Click)
+            },
+        ];
+        // When routes_or_scenarios is non-empty: peer 0 already navigated; peer 1 must auto-load last_route_url.
+        assert!(!launcher::web_peer_needs_initial_load(
+            0,
+            true,
+            &steps_peer0_click_peer1_click
+        ));
+        assert!(launcher::web_peer_needs_initial_load(
+            1,
+            true,
+            &steps_peer0_click_peer1_click
+        ));
+        // When routes_or_scenarios is empty: both targeted peers need initial base_url load.
+        assert!(launcher::web_peer_needs_initial_load(
+            0,
+            false,
+            &steps_peer0_click_peer1_click
+        ));
+        assert!(launcher::web_peer_needs_initial_load(
+            1,
+            false,
+            &steps_peer0_click_peer1_click
+        ));
+
+        let steps_peer1_starts_with_nav = vec![
+            ProbeActionStep {
+                selector: Some("#host-btn".into()),
+                instance: Some(0),
+                ..make_step(ProbeActionKind::Click)
+            },
+            ProbeActionStep {
+                route: Some("/guest".into()),
+                instance: Some(1),
+                ..make_step(ProbeActionKind::Navigate)
+            },
+            ProbeActionStep {
+                selector: Some("#guest-btn".into()),
+                instance: Some(1),
+                ..make_step(ProbeActionKind::Click)
+            },
+        ];
+        assert!(!launcher::web_peer_needs_initial_load(
+            1,
+            true,
+            &steps_peer1_starts_with_nav
+        ));
+        assert!(!launcher::web_peer_needs_initial_load(
+            1,
+            false,
+            &steps_peer1_starts_with_nav
+        ));
+
+        // Untargeted peer 1 must NOT be preloaded needlessly.
+        let steps_only_peer0 = vec![ProbeActionStep {
+            selector: Some("#host-btn".into()),
+            instance: Some(0),
+            ..make_step(ProbeActionKind::Click)
+        }];
+        assert!(!launcher::web_peer_needs_initial_load(
+            1,
+            true,
+            &steps_only_peer0
+        ));
+        assert!(!launcher::web_peer_needs_initial_load(
+            1,
+            false,
+            &steps_only_peer0
+        ));
+
+        // Subcase C: End-to-end multi-instance Web probe with non-empty `routes_or_scenarios`
+        // proves peer 1 automatically loads `last_route_url` before its first non-Navigate step.
+        let web_witness_dir = witness_tmp.path().join("web_witness");
+        fs::create_dir_all(&web_witness_dir).unwrap();
+        let mock_chromium = witness_tmp.path().join("mock_chromium.py");
+        fs::write(
+            &mock_chromium,
+            format!(
+                r#"#!/usr/bin/env python3
+import base64, hashlib, json, os, socket, struct, sys, threading
+
+port = None
+for arg in sys.argv[1:]:
+    if arg.startswith("--remote-debugging-port="):
+        port = int(arg.split("=", 1)[1])
+inst_idx = os.environ.get("SPLITFLOW_INSTANCE_INDEX", "0")
+witness_path = os.path.join({web_witness_dir:?}, f"web_inst_{{inst_idx}}.json")
+png_b64 = {png_b64:?}
+
+state = {{
+    "pid": os.getpid(),
+    "inst": inst_idx,
+    "navigated_urls": [],
+    "events": [],
+    "current_href": "about:blank",
+}}
+lock = threading.Lock()
+
+def flush_state():
+    with open(witness_path, "w") as f:
+        json.dump(state, f)
+
+flush_state()
+
+def recv_exact(conn, n):
+    buf = b""
+    while len(buf) < n:
+        chunk = conn.recv(n - len(buf))
+        if not chunk:
+            return None
+        buf += chunk
+    return buf
+
+def ws_send_text(conn, text):
+    payload = text.encode("utf-8")
+    n = len(payload)
+    if n < 126:
+        header = bytes([0x81, n])
+    elif n < 65536:
+        header = bytes([0x81, 126]) + struct.pack("!H", n)
+    else:
+        header = bytes([0x81, 127]) + struct.pack("!Q", n)
+    conn.sendall(header + payload)
+
+def ws_recv_frame(conn):
+    hdr = recv_exact(conn, 2)
+    if hdr is None:
+        return None
+    opcode = hdr[0] & 0x0F
+    masked = (hdr[1] & 0x80) != 0
+    length = hdr[1] & 0x7F
+    if length == 126:
+        ext = recv_exact(conn, 2)
+        if ext is None:
+            return None
+        length = struct.unpack("!H", ext)[0]
+    elif length == 127:
+        ext = recv_exact(conn, 8)
+        if ext is None:
+            return None
+        length = struct.unpack("!Q", ext)[0]
+    mask = recv_exact(conn, 4) if masked else b""
+    data = recv_exact(conn, length) if length > 0 else b""
+    if data is None:
+        return None
+    if masked:
+        data = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+    return opcode, data
+
+def handle_ws(conn):
+    while True:
+        frame = ws_recv_frame(conn)
+        if frame is None:
+            break
+        opcode, data = frame
+        if opcode == 8:
+            break
+        if opcode == 9:
+            conn.sendall(bytes([0x8A, len(data)]) + data)
+            continue
+        if opcode != 1:
+            continue
+        req = json.loads(data.decode("utf-8"))
+        req_id = req.get("id", 0)
+        method = req.get("method", "")
+        params = req.get("params", {{}})
+        if method in ("Runtime.enable", "Log.enable", "Page.enable", "Network.enable", "Runtime.releaseObject"):
+            ws_send_text(conn, json.dumps({{"id": req_id, "result": {{}}}}))
+        elif method == "Page.navigate":
+            url = params.get("url", "")
+            with lock:
+                state["current_href"] = url
+                state["navigated_urls"].append(url)
+                state["events"].append({{"method": "Page.navigate", "url": url}})
+                flush_state()
+            ws_send_text(conn, json.dumps({{"id": req_id, "result": {{"frameId": "F1", "loaderId": "L1"}}}}))
+            ws_send_text(conn, json.dumps({{"method": "Page.loadEventFired", "params": {{"timestamp": 1.0}}}}))
+        elif method == "Runtime.evaluate":
+            expr = params.get("expression", "")
+            ret_val = params.get("returnByValue", True)
+            if expr == "globalThis" and not ret_val:
+                ws_send_text(conn, json.dumps({{"id": req_id, "result": {{"result": {{"type": "object", "objectId": "obj-1"}}}}}}))
+            elif "window.location.href" in expr:
+                with lock:
+                    href = state["current_href"]
+                ws_send_text(conn, json.dumps({{"id": req_id, "result": {{"result": {{"value": href}}}}}}))
+            else:
+                ws_send_text(conn, json.dumps({{"id": req_id, "result": {{"result": {{"value": True}}}}}}))
+        elif method == "Runtime.callFunctionOn":
+            args = params.get("arguments", [])
+            sel = args[0].get("value") if args else None
+            with lock:
+                state["events"].append({{"method": "Runtime.callFunctionOn", "selector": sel, "href": state["current_href"]}})
+                flush_state()
+            ws_send_text(conn, json.dumps({{"id": req_id, "result": {{"result": {{"value": {{"ok": True}}}}}}}}))
+        elif method == "Page.captureScreenshot":
+            ws_send_text(conn, json.dumps({{"id": req_id, "result": {{"data": png_b64}}}}))
+        else:
+            ws_send_text(conn, json.dumps({{"id": req_id, "result": {{}}}}))
+
+def handle_client(conn):
+    try:
+        raw = b""
+        while b"\r\n\r\n" not in raw:
+            chunk = conn.recv(4096)
+            if not chunk:
+                return
+            raw += chunk
+        header_text = raw.split(b"\r\n\r\n", 1)[0].decode("latin1")
+        lines = header_text.split("\r\n")
+        path = lines[0].split(" ")[1]
+        headers = {{}}
+        for line in lines[1:]:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                headers[k.strip().lower()] = v.strip()
+        if path == "/json/version":
+            body = json.dumps({{"Browser": "HeadlessChrome/131.0.0.0", "Protocol-Version": "1.3"}}).encode()
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + str(len(body)).encode() + b"\r\nConnection: close\r\n\r\n" + body)
+        elif path == "/json/list":
+            body = json.dumps([{{"id": "1", "type": "page", "title": "Mock", "url": "about:blank", "webSocketDebuggerUrl": f"ws://127.0.0.1:{{port}}/devtools/page/1"}}]).encode()
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + str(len(body)).encode() + b"\r\nConnection: close\r\n\r\n" + body)
+        elif path == "/devtools/page/1" and "sec-websocket-key" in headers:
+            key = headers["sec-websocket-key"]
+            accept = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+            conn.sendall(f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {{accept}}\r\n\r\n".encode())
+            handle_ws(conn)
+        else:
+            conn.sendall(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    finally:
+        conn.close()
+
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", port))
+srv.listen(16)
+while True:
+    c, _ = srv.accept()
+    threading.Thread(target=handle_client, args=(c,), daemon=True).start()
+"#,
+                web_witness_dir = web_witness_dir.to_string_lossy(),
+                png_b64 = png_b64,
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&mock_chromium, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        // Start a tiny local HTTP server so run_web_probe has a valid loopback target URL.
+        let app_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let app_port = app_listener.local_addr().unwrap().port();
+        let app_router = Router::new().fallback(get(|| async { "<html><body>ok</body></html>" }));
+        let _app_srv = tokio::spawn(async move {
+            let _ = axum::serve(app_listener, app_router).await;
+        });
+
+        let web_state_tmp = TempDir::new().unwrap();
+        let mut web_cfg =
+            CdpVerifierConfig::with_state_dir(web_state_tmp.path().to_path_buf()).expect("config");
+        web_cfg.post_load_settle = Duration::from_millis(20);
+        web_cfg.kill_grace_period = Duration::from_millis(100);
+        web_cfg.readiness_timeout = Duration::from_secs(5);
+        web_cfg.chromium_bin = Some(mock_chromium.clone());
+        let web_verifier = CdpProbeVerifier::new(web_cfg);
+
+        let web_job = web_verifier
+            .dispatch_probe(IntegrationProbeSpec {
+                worktree: fixture.worktree_context(),
+                runtime_kind: AppRuntimeKind::Web,
+                start_command: None,
+                target_url_or_entry: Some(format!("http://127.0.0.1:{app_port}/")),
+                routes_or_scenarios: vec!["/lobby".into(), "/room?id=42".into()],
+                steps: vec![
+                    ProbeActionStep {
+                        selector: Some("#host-ready".into()),
+                        instance: Some(0),
+                        ..make_step(ProbeActionKind::Click)
+                    },
+                    ProbeActionStep {
+                        selector: Some("#guest-ready".into()),
+                        instance: Some(1),
+                        ..make_step(ProbeActionKind::Click)
+                    },
+                ],
+                headless: Some(true),
+                instances: Some(2),
+                capture_screenshots: false,
+                fail_on_console_error: true,
+                timeout_seconds: 15,
+            })
+            .await
+            .unwrap();
+        let web_snap = wait_for_terminal(&web_verifier, &web_job, Duration::from_secs(10)).await;
+        assert_eq!(
+            web_snap.status,
+            JobStatus::Succeeded,
+            "metadata={:?} log={:?}",
+            web_snap.metadata,
+            web_snap.log_tail
+        );
+
+        let web_w0: Value = serde_json::from_str(
+            &fs::read_to_string(web_witness_dir.join("web_inst_0.json")).unwrap(),
+        )
+        .unwrap();
+        let web_w1: Value = serde_json::from_str(
+            &fs::read_to_string(web_witness_dir.join("web_inst_1.json")).unwrap(),
+        )
+        .unwrap();
+
+        let expected_lobby = format!("http://127.0.0.1:{app_port}/lobby");
+        let expected_room = format!("http://127.0.0.1:{app_port}/room?id=42");
+        assert_eq!(
+            web_w0["navigated_urls"],
+            json!([expected_lobby, expected_room]),
+            "peer 0 must traverse routes_or_scenarios"
+        );
+        assert_eq!(
+            web_w1["navigated_urls"],
+            json!([expected_room]),
+            "peer 1 must auto-load last_route_url instead of staying at about:blank"
+        );
+        let peer1_events = web_w1["events"].as_array().unwrap();
+        assert_eq!(peer1_events[0]["method"], json!("Page.navigate"));
+        assert_eq!(peer1_events[0]["url"], json!(expected_room));
+        assert_eq!(peer1_events[1]["method"], json!("Runtime.callFunctionOn"));
+        assert_eq!(peer1_events[1]["selector"], json!("#guest-ready"));
+        assert_eq!(
+            peer1_events[1]["href"],
+            json!(expected_room),
+            "peer 1 click must execute on last_route_url, not about:blank"
+        );
+
+        assert_process_dead(web_w0["pid"].as_i64().unwrap() as i32);
+        assert_process_dead(web_w1["pid"].as_i64().unwrap() as i32);
+        assert_worktree_git_clean(&fixture.linked_worktree);
+    }
+
+    #[tokio::test]
+    async fn tc59_05_pre_dispatch_validation_rejects_invalid_gestures_and_instances() {
+        let fixture = GitWorktreeFixture::new();
+        let state_tmp = TempDir::new().unwrap();
+        let verifier = test_verifier(state_tmp.path().to_path_buf());
+
+        let invalid_cases: Vec<(AppRuntimeKind, Option<u8>, Vec<ProbeActionStep>)> = vec![
+            // instances = 0
+            (AppRuntimeKind::Tauri, Some(0), vec![]),
+            // instances = 3
+            (AppRuntimeKind::Tauri, Some(3), vec![]),
+            // instances = 2 on Cli
+            (AppRuntimeKind::Cli, Some(2), vec![]),
+            // instances = 2 on BackendService
+            (AppRuntimeKind::BackendService, Some(2), vec![]),
+            // step.instance = 1 when instances = 1
+            (
+                AppRuntimeKind::Tauri,
+                Some(1),
+                vec![ProbeActionStep {
+                    selector: Some("#btn".into()),
+                    instance: Some(1),
+                    ..make_step(ProbeActionKind::Click)
+                }],
+            ),
+            // drag missing both dx & dy
+            (
+                AppRuntimeKind::Tauri,
+                Some(1),
+                vec![ProbeActionStep {
+                    selector: Some("#platter".into()),
+                    ..make_step(ProbeActionKind::Drag)
+                }],
+            ),
+            // drag steps_count = 0
+            (
+                AppRuntimeKind::Web,
+                None,
+                vec![ProbeActionStep {
+                    selector: Some("#platter".into()),
+                    dx: Some(50.0),
+                    steps_count: Some(0),
+                    ..make_step(ProbeActionKind::Drag)
+                }],
+            ),
+            // drag steps_count = 121
+            (
+                AppRuntimeKind::Web,
+                None,
+                vec![ProbeActionStep {
+                    selector: Some("#platter".into()),
+                    dx: Some(50.0),
+                    steps_count: Some(121),
+                    ..make_step(ProbeActionKind::Drag)
+                }],
+            ),
+            // drag dx = 99999.0
+            (
+                AppRuntimeKind::Electron,
+                None,
+                vec![ProbeActionStep {
+                    selector: Some("#platter".into()),
+                    dx: Some(99_999.0),
+                    ..make_step(ProbeActionKind::Drag)
+                }],
+            ),
+            // assert_eval empty value
+            (
+                AppRuntimeKind::Tauri,
+                None,
+                vec![ProbeActionStep {
+                    value: Some("".into()),
+                    ..make_step(ProbeActionKind::AssertEval)
+                }],
+            ),
+            // switch_window empty value
+            (
+                AppRuntimeKind::Tauri,
+                None,
+                vec![ProbeActionStep {
+                    value: Some("".into()),
+                    ..make_step(ProbeActionKind::SwitchWindow)
+                }],
+            ),
+        ];
+
+        for (idx, (rt, instances, steps)) in invalid_cases.into_iter().enumerate() {
+            let direct = validate_probe_steps_with_instances(rt, &steps, instances);
+            assert!(
+                matches!(direct, Err(SplitFlowError::ContractViolation(_))),
+                "validate_probe_steps_with_instances case #{idx} must fail with ContractViolation, got {direct:?}"
+            );
+
+            let spec = IntegrationProbeSpec {
+                worktree: fixture.worktree_context(),
+                runtime_kind: rt,
+                start_command: None,
+                target_url_or_entry: None,
+                routes_or_scenarios: vec![],
+                steps,
+                headless: None,
+                instances,
+                capture_screenshots: false,
+                fail_on_console_error: true,
+                timeout_seconds: 15,
+            };
+            let target_check = validate_target_and_routes(&spec, &fixture.linked_worktree);
+            assert!(
+                matches!(target_check, Err(SplitFlowError::ContractViolation(_))),
+                "validate_target_and_routes case #{idx} must fail with ContractViolation, got {target_check:?}"
+            );
+
+            let dispatch_res = verifier.dispatch_probe(spec).await;
+            assert!(
+                matches!(dispatch_res, Err(SplitFlowError::ContractViolation(_))),
+                "dispatch_probe case #{idx} must fail with ContractViolation, got {dispatch_res:?}"
+            );
+        }
+
+        assert!(
+            fs::read_dir(state_tmp.path()).unwrap().next().is_none(),
+            "rejected specs must create 0 job directories"
+        );
     }
 }
