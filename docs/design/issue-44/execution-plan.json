@@ -1,0 +1,193 @@
+{
+  "schema_version": 1,
+  "issue": 44,
+  "repo": "lzh840723/SplitFlow",
+  "base_commit": "46198c46cdf8a9e2922f0538803fd4c21c9377ff",
+  "units": [
+    {
+      "id": "U-44-01",
+      "parent_unit_id": null,
+      "task_kind": "bounded",
+      "risk": "medium",
+      "requirements": ["REQ-44-01", "REQ-44-02"],
+      "designs": ["DD-44-01", "DD-44-02"],
+      "tests": ["TC-44-01", "TC-44-02", "TC-44-03"],
+      "inputs": [
+        "crates/splitflow-core/src/models.rs",
+        "crates/splitflow-core/src/traits.rs",
+        "crates/splitflow-workspace/src/manager.rs",
+        "docs/design/issue-44/design.md",
+        "docs/design/issue-44/test-design.md"
+      ],
+      "outputs": [
+        "crates/splitflow-core/src/models.rs",
+        "crates/splitflow-core/src/traits.rs",
+        "crates/splitflow-core/src/lib.rs",
+        "crates/splitflow-workspace/src/manager.rs",
+        "crates/splitflow-workspace/src/lib.rs"
+      ],
+      "read_paths": [
+        "crates/splitflow-core/",
+        "crates/splitflow-workspace/",
+        "docs/design/issue-44/"
+      ],
+      "write_paths": [
+        "crates/splitflow-core/src/models.rs",
+        "crates/splitflow-core/src/traits.rs",
+        "crates/splitflow-core/src/lib.rs",
+        "crates/splitflow-workspace/src/manager.rs",
+        "crates/splitflow-workspace/src/lib.rs"
+      ],
+      "allowed_paths": [
+        "crates/splitflow-core/src/models.rs",
+        "crates/splitflow-core/src/traits.rs",
+        "crates/splitflow-core/src/lib.rs",
+        "crates/splitflow-workspace/src/manager.rs",
+        "crates/splitflow-workspace/src/lib.rs"
+      ],
+      "oracle": "WorkspacePrepareOutcome and WorkspaceManagerAdapter::prepare_with_lockfile_sync compile cleanly without breaking 4-arg prepare callers; GitWorkspaceManager executes allowlisted lockfile commands, enforces git status --porcelain=v1 -z -uall 4-file root regular-non-symlink lockfile allowlist (blocking both external and in-worktree symlinks) & protected-branch lockouts, commits & pushes to origin bare repo when opted in, and passes TC-44-01..03.",
+      "oracle_command": ["cargo", "test", "-p", "splitflow-core", "-p", "splitflow-workspace"],
+      "starting_evidence": "workspace_prepare currently hardcodes --frozen-lockfile / --locked / npm ci with no controlled lockfile update or push path",
+      "completion_conditions": [
+        "TC-44-01, TC-44-02, TC-44-03 pass",
+        "cargo test -p splitflow-core -p splitflow-workspace exits 0"
+      ],
+      "depends_on": [],
+      "exclusive_resources": ["cargo-workspace"],
+      "status": "pending"
+    },
+    {
+      "id": "U-44-02",
+      "parent_unit_id": null,
+      "task_kind": "bounded",
+      "risk": "medium",
+      "requirements": ["REQ-44-03", "REQ-44-04"],
+      "designs": ["DD-44-03", "DD-44-04", "DD-44-05"],
+      "tests": ["TC-44-04", "TC-44-05", "TC-44-06"],
+      "inputs": [
+        "crates/splitflow-supervisor/src/supervisor.rs",
+        "crates/splitflow-coder/src/config.rs",
+        "crates/splitflow-coder/src/quota.rs",
+        "crates/splitflow-coder/src/spawner.rs",
+        "crates/splitflow-coder/src/adapter.rs",
+        "docs/design/issue-44/design.md",
+        "docs/design/issue-44/test-design.md"
+      ],
+      "outputs": [
+        "crates/splitflow-supervisor/src/supervisor.rs",
+        "crates/splitflow-supervisor/src/lib.rs",
+        "crates/splitflow-coder/src/config.rs",
+        "crates/splitflow-coder/src/diagnostics.rs",
+        "crates/splitflow-coder/src/quota.rs",
+        "crates/splitflow-coder/src/spawner.rs",
+        "crates/splitflow-coder/src/adapter.rs",
+        "crates/splitflow-coder/src/lib.rs"
+      ],
+      "read_paths": [
+        "crates/splitflow-core/",
+        "crates/splitflow-supervisor/",
+        "crates/splitflow-coder/",
+        "docs/design/issue-44/"
+      ],
+      "write_paths": [
+        "crates/splitflow-supervisor/src/supervisor.rs",
+        "crates/splitflow-supervisor/src/lib.rs",
+        "crates/splitflow-coder/src/config.rs",
+        "crates/splitflow-coder/src/diagnostics.rs",
+        "crates/splitflow-coder/src/quota.rs",
+        "crates/splitflow-coder/src/spawner.rs",
+        "crates/splitflow-coder/src/adapter.rs",
+        "crates/splitflow-coder/src/lib.rs"
+      ],
+      "allowed_paths": [
+        "crates/splitflow-supervisor/src/supervisor.rs",
+        "crates/splitflow-supervisor/src/lib.rs",
+        "crates/splitflow-coder/src/config.rs",
+        "crates/splitflow-coder/src/diagnostics.rs",
+        "crates/splitflow-coder/src/quota.rs",
+        "crates/splitflow-coder/src/spawner.rs",
+        "crates/splitflow-coder/src/adapter.rs",
+        "crates/splitflow-coder/src/lib.rs"
+      ],
+      "oracle": "UnixProcessSupervisor and LocalTestSupervisor enforce permit-backed race-free first_byte_timeout on 0-byte hangs while disarming on first raw byte and flushing append_log_lines prior to terminal snapshot publication; HeadlessCoderAdapter enforces executable & agy auth preflight and populates deterministic coder_diagnostic metadata + [splitflow:diagnostic] log lines across all 4 categories (auth_expired, stdin_or_interactive_blocked, network_timeout, quota_exhausted) including multi-field JSON 401/504 errors without false positives on assistant/tool text.",
+      "oracle_command": ["cargo", "test", "-p", "splitflow-supervisor", "-p", "splitflow-coder"],
+      "starting_evidence": "UnixProcessSupervisor and splitflow-coder currently wait full max_runtime on 0-byte hangs with no startup CLI preflight or failure diagnostic taxonomy",
+      "completion_conditions": [
+        "TC-44-04, TC-44-05, TC-44-06 pass",
+        "cargo test -p splitflow-supervisor -p splitflow-coder exits 0"
+      ],
+      "depends_on": ["U-44-01"],
+      "exclusive_resources": ["cargo-workspace"],
+      "status": "pending"
+    },
+    {
+      "id": "U-44-03",
+      "parent_unit_id": null,
+      "task_kind": "bounded",
+      "risk": "medium",
+      "requirements": ["REQ-44-01", "REQ-44-03", "REQ-44-04"],
+      "designs": ["DD-44-01", "DD-44-04", "DD-44-05"],
+      "tests": ["TC-44-07", "TC-44-08"],
+      "inputs": [
+        "crates/splitflowd/src/config.rs",
+        "crates/splitflowd/src/assembly.rs",
+        "crates/splitflowd/src/tools.rs",
+        "crates/splitflowd/tests/gateway_contract.rs",
+        "contracts/mcp-tools.schema.json",
+        ".env.example",
+        "README.md",
+        "skills/splitflow-orchestrator/SKILL.md",
+        "docs/design/issue-44/design.md",
+        "docs/design/issue-44/test-design.md"
+      ],
+      "outputs": [
+        "crates/splitflowd/src/config.rs",
+        "crates/splitflowd/src/assembly.rs",
+        "crates/splitflowd/src/tools.rs",
+        "crates/splitflowd/tests/gateway_contract.rs",
+        "contracts/mcp-tools.schema.json",
+        ".env.example",
+        "README.md",
+        "skills/splitflow-orchestrator/SKILL.md"
+      ],
+      "read_paths": [
+        "crates/",
+        "contracts/mcp-tools.schema.json",
+        ".env.example",
+        "README.md",
+        "skills/splitflow-orchestrator/SKILL.md",
+        "docs/design/issue-44/"
+      ],
+      "write_paths": [
+        "crates/splitflowd/src/config.rs",
+        "crates/splitflowd/src/assembly.rs",
+        "crates/splitflowd/src/tools.rs",
+        "crates/splitflowd/tests/gateway_contract.rs",
+        "contracts/mcp-tools.schema.json",
+        ".env.example",
+        "README.md",
+        "skills/splitflow-orchestrator/SKILL.md"
+      ],
+      "allowed_paths": [
+        "crates/splitflowd/src/config.rs",
+        "crates/splitflowd/src/assembly.rs",
+        "crates/splitflowd/src/tools.rs",
+        "crates/splitflowd/tests/gateway_contract.rs",
+        "contracts/mcp-tools.schema.json",
+        ".env.example",
+        "README.md",
+        "skills/splitflow-orchestrator/SKILL.md"
+      ],
+      "oracle": "splitflowd wires update_lockfile/push_lockfile (-32602 on push without update, GatewayState head_commit update) and SPLITFLOW_CODER_FIRST_BYTE_TIMEOUT_SECONDS; contracts/mcp-tools.schema.json, .env.example, README.md, and splitflow-orchestrator/SKILL.md match 1:1; cargo test --workspace exits 0.",
+      "oracle_command": ["cargo", "test", "--workspace"],
+      "starting_evidence": "splitflowd tools.rs and contracts/mcp-tools.schema.json only expose 4-field workspace_prepare and lack coder_first_byte_timeout_seconds wiring",
+      "completion_conditions": [
+        "TC-44-07 and TC-44-08 pass",
+        "cargo test --workspace exits 0"
+      ],
+      "depends_on": ["U-44-01", "U-44-02"],
+      "exclusive_resources": ["cargo-workspace"],
+      "status": "pending"
+    }
+  ]
+}
