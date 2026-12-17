@@ -186,6 +186,7 @@ SplitFlow/
 │   │       ├── error.rs                 # 统一错误分类体系
 │   │       ├── models.rs                # 带 JsonSchema 派生的任务规格与路径越界拦截器
 │   │       └── traits.rs                # Auth / Workspace / Verifier / Coder / Supervisor 抽象协议
+│   ├── splitflow-tauri-qa/              # 可复用 Tauri 2 通用 Loopback QA 插件 crate（免录屏权限 WKWebView 截屏与回环协议）
 │   └── splitflowd/                      # macOS 本地常驻守护进程入口（强制 Loopback 绑定守卫）
 │       ├── Cargo.toml
 │       └── src/

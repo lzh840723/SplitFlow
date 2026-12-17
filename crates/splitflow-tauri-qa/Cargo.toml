@@ -1,0 +1,31 @@
+[package]
+name = "splitflow-tauri-qa"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.92"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Reusable Tauri 2 loopback QA driver plugin crate implementing the SplitFlow /__splitflow/v1/* protocol with macOS TCC-free WKWebView snapshot capture."
+
+[dependencies]
+rand = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+subtle = { workspace = true }
+tauri = "2"
+url = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSWindow", "NSImage", "NSBitmapImageRep", "NSImageRep"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData", "NSDictionary", "NSError", "NSString"] }
+objc2-web-kit = { version = "0.3", default-features = false, features = ["WKWebView", "WKSnapshotConfiguration", "objc2-app-kit", "block2"] }
+
+[dev-dependencies]
+reqwest = { workspace = true }
+splitflow-verifier-cdp = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true }
