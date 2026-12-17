@@ -8,6 +8,12 @@ use tokio::process::Command;
 /// Maximum permitted runtime for a single headless coding job (2 hours).
 pub const MAX_RUNTIME_SECONDS: u64 = 7200;
 
+/// Default sliding inactivity watchdog timeout for headless coding & QA jobs (`DD-62-3`, `#52`).
+pub const DEFAULT_CODER_IDLE_TIMEOUT_SECS: u64 = 300;
+
+/// Default base cooldown duration in seconds for 429 model exponential backoff (`DD-62-2`, `#54`).
+pub const DEFAULT_MODEL_COOLDOWN_BASE_SECS: u64 = 300;
+
 /// Default ordered model priority chain for Antigravity (`agy`) (`DD-48-1`).
 pub const DEFAULT_AGY_MODEL_CHAIN: &[&str] = &["claude-opus-5-5-high", "gemini-4-neon-high"];
 
@@ -17,7 +23,7 @@ pub const MAX_MODEL_CHAIN_LEN: usize = 8;
 /// Default timeout in milliseconds for the 0-token `agy usage --json` preflight probe (`DD-48-1`).
 pub const DEFAULT_USAGE_PREFLIGHT_TIMEOUT_MS: u64 = 3_000;
 
-/// Configuration for [`crate::HeadlessCoderAdapter`] (`DD-1`, `DD-48-1`).
+/// Configuration for [`crate::HeadlessCoderAdapter`] (`DD-1`, `DD-48-1`, `DD-62-2`, `DD-62-3`).
 #[derive(Debug, Clone)]
 pub struct CoderConfig {
     pub engine: CoderEngineKind,
@@ -30,6 +36,14 @@ pub struct CoderConfig {
     pub agy_model_chain: Vec<String>,
     pub agy_usage_preflight: bool,
     pub usage_preflight_timeout: Duration,
+    /// Optional sliding inactivity timeout (`None` disables idle watchdog).
+    pub idle_timeout: Option<Duration>,
+    /// Optional path to `<state_dir>/model_cooldowns.json` persistent 429 cooldown ledger (`#54`).
+    pub cooldown_ledger_path: Option<PathBuf>,
+    /// Base exponential-backoff cooldown duration in seconds (`#54`, default `300`).
+    pub model_cooldown_base_secs: u64,
+    /// Explicit opt-in guard for `codex` engine (`false` by default because Codex quota is retired).
+    pub enable_codex_engine: bool,
 }
 
 impl Default for CoderConfig {
@@ -48,17 +62,33 @@ impl Default for CoderConfig {
                 .collect(),
             agy_usage_preflight: true,
             usage_preflight_timeout: Duration::from_millis(DEFAULT_USAGE_PREFLIGHT_TIMEOUT_MS),
+            idle_timeout: Some(Duration::from_secs(DEFAULT_CODER_IDLE_TIMEOUT_SECS)),
+            cooldown_ledger_path: None,
+            model_cooldown_base_secs: DEFAULT_MODEL_COOLDOWN_BASE_SECS,
+            enable_codex_engine: false,
         }
     }
 }
 
 impl CoderConfig {
-    /// Load configuration from environment variables (`SPLITFLOW_CODER_ENGINE`,
-    /// `SPLITFLOW_AGY_BIN`, `SPLITFLOW_CLAUDE_BIN`, `SPLITFLOW_CODEX_BIN`,
-    /// `SPLITFLOW_REQUIRE_FROZEN_SPEC`, `SPLITFLOW_AGY_MODEL_CHAIN`,
-    /// `SPLITFLOW_AGY_USAGE_PREFLIGHT`).
+    /// Load configuration from environment variables.
     pub fn from_env() -> SplitFlowResult<Self> {
         let mut cfg = Self::default();
+
+        if let Ok(raw_enable_codex) = std::env::var("SPLITFLOW_ENABLE_CODEX_ENGINE") {
+            let trimmed = raw_enable_codex.trim().to_ascii_lowercase();
+            if !trimmed.is_empty() {
+                cfg.enable_codex_engine = match trimmed.as_str() {
+                    "true" | "1" | "yes" => true,
+                    "false" | "0" | "no" => false,
+                    other => {
+                        return Err(SplitFlowError::ContractViolation(format!(
+                            "invalid SPLITFLOW_ENABLE_CODEX_ENGINE boolean '{other}'"
+                        )));
+                    }
+                };
+            }
+        }
 
         if let Ok(raw_engine) = std::env::var("SPLITFLOW_CODER_ENGINE") {
             let trimmed = raw_engine.trim().to_ascii_lowercase();
@@ -66,7 +96,14 @@ impl CoderConfig {
                 cfg.engine = match trimmed.as_str() {
                     "agy" => CoderEngineKind::Agy,
                     "claude" => CoderEngineKind::Claude,
-                    "codex" => CoderEngineKind::Codex,
+                    "codex" => {
+                        if !cfg.enable_codex_engine {
+                            return Err(SplitFlowError::Unsupported(
+                                "SPLITFLOW_CODER_ENGINE=codex is disabled by default (no quota; set SPLITFLOW_ENABLE_CODEX_ENGINE=true to re-enable); use 'agy'".into(),
+                            ));
+                        }
+                        CoderEngineKind::Codex
+                    }
                     "custom" => CoderEngineKind::Custom,
                     other => {
                         return Err(SplitFlowError::ContractViolation(format!(
@@ -124,17 +161,43 @@ impl CoderConfig {
                 };
             }
         }
+        if let Ok(raw_idle) = std::env::var("SPLITFLOW_CODER_IDLE_TIMEOUT_SECS") {
+            let trimmed = raw_idle.trim();
+            if !trimmed.is_empty() {
+                let secs: u64 = trimmed.parse().map_err(|_| {
+                    SplitFlowError::ContractViolation(format!(
+                        "SPLITFLOW_CODER_IDLE_TIMEOUT_SECS '{trimmed}' must be a non-negative integer"
+                    ))
+                })?;
+                cfg.idle_timeout = if secs == 0 {
+                    None
+                } else {
+                    Some(Duration::from_secs(secs))
+                };
+            }
+        }
+        if let Ok(raw_cd) = std::env::var("SPLITFLOW_MODEL_COOLDOWN_BASE_SECS") {
+            let trimmed = raw_cd.trim();
+            if !trimmed.is_empty() {
+                let secs: u64 = trimmed.parse().map_err(|_| {
+                    SplitFlowError::ContractViolation(format!(
+                        "SPLITFLOW_MODEL_COOLDOWN_BASE_SECS '{trimmed}' must be an integer >= 1"
+                    ))
+                })?;
+                if secs == 0 {
+                    return Err(SplitFlowError::ContractViolation(
+                        "SPLITFLOW_MODEL_COOLDOWN_BASE_SECS must be >= 1".into(),
+                    ));
+                }
+                cfg.model_cooldown_base_secs = secs;
+            }
+        }
 
         Ok(cfg)
     }
 }
 
 /// Parse and validate a comma-separated model priority chain (`DD-48-1`).
-///
-/// - Empty / whitespace-only input returns `Ok(Vec::new())` (explicitly disables forced `--model`).
-/// - Rejects any empty comma-separated segment (e.g. `"a,,b"` or trailing comma).
-/// - Validates each trimmed token with [`validate_hint_token`].
-/// - Deduplicates preserving first-seen order and rejects length `> MAX_MODEL_CHAIN_LEN`.
 pub fn parse_model_chain(raw: &str) -> SplitFlowResult<Vec<String>> {
     if raw.trim().is_empty() {
         return Ok(Vec::new());
@@ -277,7 +340,6 @@ pub async fn verify_isolated_worktree(worktree_path: &Path) -> SplitFlowResult<P
         )));
     }
 
-    // Root and $HOME lockout
     if canonical_worktree == Path::new("/") {
         return Err(SplitFlowError::ContractViolation(
             "refusing to run headless coder inside filesystem root '/'".into(),
@@ -301,7 +363,6 @@ pub async fn verify_isolated_worktree(worktree_path: &Path) -> SplitFlowResult<P
         }
     }
 
-    // Linked git worktree proof (primary workspace lockout)
     let output = Command::new("git")
         .arg("-C")
         .arg(&canonical_worktree)

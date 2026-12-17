@@ -4,10 +4,12 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::json;
 use splitflow_core::{
     JobSnapshot, JobStatus, JobSupervisor, NotificationHookAdapter, SplitFlowError, SplitFlowResult,
@@ -22,9 +24,10 @@ use crate::config::{
     generate_job_id, now_rfc3339_ms, validate_job_id, SupervisorConfig, ValidatedSupervisorConfig,
 };
 use crate::notify::NoopNotificationHook;
-use crate::store::{JobStore, MAX_LOG_TAIL_LINES};
+use crate::store::{ensure_not_symlink, JobStore, MAX_LOG_TAIL_LINES};
 
 const MIN_MAX_RUNTIME: Duration = Duration::from_millis(50);
+const MIN_IDLE_TIMEOUT: Duration = Duration::from_millis(50);
 const MAX_LINE_CHUNK_BYTES: usize = 64 * 1024;
 const PIPE_DRAIN_DEADLINE: Duration = Duration::from_millis(200);
 const GRACE_POLL_INTERVAL: Duration = Duration::from_millis(20);
@@ -44,6 +47,12 @@ pub struct FallbackCommandCandidate {
 /// Pure predicate deciding whether a naturally failed attempt should transition to the
 /// next fallback candidate (`DD-48-3`).
 pub type RetryOnFailurePredicate = Arc<dyn Fn(Option<i32>, &[String]) -> bool + Send + Sync>;
+
+/// Optional callback invoked after each natural attempt exit `(attempt_label, exit_code,
+/// captured_raw_lines, is_quota_exhausted)` so persistent cooldown ledgers can record 429s
+/// or clear cooldowns on `exit_code == Some(0)` (`DD-62-2`, `#54`).
+pub type AttemptOutcomeHook =
+    Arc<dyn Fn(&str, Option<i32>, &[String], bool) + Send + Sync>;
 
 /// Optional per-line stream transformer invoked before writing complete lines to `output.log` (`DD-2`).
 pub type LineTransform = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
@@ -76,8 +85,12 @@ pub struct PostExitOutcome {
     pub extra_metadata: BTreeMap<String, serde_json::Value>,
 }
 
-/// Generic process-group spawn request consumed by coder and verifier crates (`DD-2`, `DD-48-3`).
+/// Generic process-group spawn request consumed by coder and verifier crates (`DD-2`, `DD-48-3`, `DD-62-3`).
 pub struct SpawnJobRequest {
+    /// Optional caller-precomputed `job_id` (validated via [`validate_job_id`]); auto-generated when `None`.
+    pub job_id: Option<String>,
+    /// Optional `0o700` relative subdirectories created inside `<job_dir>/` prior to spawn (e.g. `["screenshots"]`).
+    pub create_subdirs: Vec<String>,
     pub channel: String,
     pub engine: String,
     pub program: OsString,
@@ -86,16 +99,35 @@ pub struct SpawnJobRequest {
     pub env: BTreeMap<String, String>,
     pub clear_env: bool,
     pub max_runtime: Duration,
+    /// Optional sliding inactivity watchdog (`DD-62-3`, `#52`).
+    pub idle_timeout: Option<Duration>,
     pub initial_metadata: BTreeMap<String, serde_json::Value>,
     pub line_transform: Option<LineTransform>,
     pub post_exit_hook: Option<PostExitHook>,
     pub attempt_label: Option<String>,
     pub fallback_candidates: Vec<FallbackCommandCandidate>,
     pub retry_on_failure: Option<RetryOnFailurePredicate>,
+    pub attempt_outcome_hook: Option<AttemptOutcomeHook>,
 }
 
 impl SpawnJobRequest {
     fn validate(&self) -> SplitFlowResult<()> {
+        if let Some(ref id) = self.job_id {
+            validate_job_id(id)?;
+        }
+        for sub in &self.create_subdirs {
+            let trimmed = sub.trim();
+            if trimmed.is_empty()
+                || trimmed.contains('/')
+                || trimmed.contains('\\')
+                || trimmed == "."
+                || trimmed == ".."
+            {
+                return Err(SplitFlowError::ContractViolation(format!(
+                    "SpawnJobRequest.create_subdirs entry '{sub}' must be a single safe directory name"
+                )));
+            }
+        }
         if self.channel.trim().is_empty() {
             return Err(SplitFlowError::ContractViolation(
                 "SpawnJobRequest.channel must not be empty".into(),
@@ -116,6 +148,14 @@ impl SpawnJobRequest {
                 "SpawnJobRequest.max_runtime ({:?}) must be >= {:?}",
                 self.max_runtime, MIN_MAX_RUNTIME
             )));
+        }
+        if let Some(idle) = self.idle_timeout {
+            if idle < MIN_IDLE_TIMEOUT {
+                return Err(SplitFlowError::ContractViolation(format!(
+                    "SpawnJobRequest.idle_timeout ({:?}) must be >= {:?}",
+                    idle, MIN_IDLE_TIMEOUT
+                )));
+            }
         }
         if !self.cwd.is_dir() {
             return Err(SplitFlowError::ContractViolation(format!(
@@ -139,6 +179,67 @@ impl SpawnJobRequest {
     }
 }
 
+struct ActivityTracker {
+    started_instant: Instant,
+    raw_output_bytes: AtomicU64,
+    last_activity_offset_ms: AtomicU64,
+    last_activity_epoch_ms: AtomicU64,
+}
+
+impl ActivityTracker {
+    fn new() -> Self {
+        let now_ms = Utc::now().timestamp_millis().max(0) as u64;
+        Self {
+            started_instant: Instant::now(),
+            raw_output_bytes: AtomicU64::new(0),
+            last_activity_offset_ms: AtomicU64::new(0),
+            last_activity_epoch_ms: AtomicU64::new(now_ms),
+        }
+    }
+
+    fn record_bytes(&self, bytes: usize) {
+        if bytes > 0 {
+            self.raw_output_bytes
+                .fetch_add(bytes as u64, Ordering::Relaxed);
+            self.touch();
+        }
+    }
+
+    fn touch(&self) {
+        let offset_ms = self.started_instant.elapsed().as_millis() as u64;
+        let epoch_ms = Utc::now().timestamp_millis().max(0) as u64;
+        self.last_activity_offset_ms
+            .store(offset_ms, Ordering::Release);
+        self.last_activity_epoch_ms
+            .store(epoch_ms, Ordering::Release);
+    }
+
+    fn inject_into_metadata(&self, metadata: &mut BTreeMap<String, serde_json::Value>) {
+        let bytes = self.raw_output_bytes.load(Ordering::Relaxed);
+        let epoch_ms = self.last_activity_epoch_ms.load(Ordering::Acquire) as i64;
+        metadata.insert("raw_output_bytes".into(), json!(bytes));
+        if let Some(dt) = DateTime::<Utc>::from_timestamp_millis(epoch_ms) {
+            metadata.insert(
+                "last_activity_at".into(),
+                json!(dt.to_rfc3339_opts(SecondsFormat::Millis, true)),
+            );
+        }
+    }
+}
+
+async fn wait_for_idle_timeout(tracker: &ActivityTracker, idle_timeout: Duration) -> u64 {
+    loop {
+        let last_offset_ms = tracker.last_activity_offset_ms.load(Ordering::Acquire);
+        let last_instant = tracker.started_instant + Duration::from_millis(last_offset_ms);
+        let idle_deadline = last_instant + idle_timeout;
+        let now = Instant::now();
+        if now >= idle_deadline {
+            return now.saturating_duration_since(last_instant).as_secs();
+        }
+        tokio::time::sleep_until(idle_deadline).await;
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LifecycleState {
     Active { pgid: i32 },
@@ -147,6 +248,7 @@ enum LifecycleState {
 
 struct JobHandle {
     lifecycle: Mutex<LifecycleState>,
+    activity: Arc<ActivityTracker>,
     stop_tx: mpsc::Sender<String>,
     watch_rx: watch::Receiver<JobSnapshot>,
 }
@@ -190,8 +292,21 @@ impl UnixProcessSupervisor {
     pub async fn spawn_job(&self, req: SpawnJobRequest) -> SplitFlowResult<String> {
         req.validate()?;
 
-        let job_id = generate_job_id();
+        let job_id = req.job_id.clone().unwrap_or_else(generate_job_id);
         let (job_dir, output_log_path) = self.store.create_job_dir(&job_id)?;
+
+        for sub in &req.create_subdirs {
+            let subdir = job_dir.join(sub.trim());
+            ensure_not_symlink(&subdir)?;
+            std::fs::create_dir_all(&subdir)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&subdir, std::fs::Permissions::from_mode(0o700))?;
+            }
+        }
+
+        let activity = Arc::new(ActivityTracker::new());
 
         let mut snapshot = JobSnapshot {
             job_id: job_id.clone(),
@@ -208,6 +323,7 @@ impl UnixProcessSupervisor {
             log_tail: Vec::new(),
             metadata: req.initial_metadata,
         };
+        activity.inject_into_metadata(&mut snapshot.metadata);
 
         self.store.write_snapshot_atomic(&job_dir, &snapshot)?;
 
@@ -264,7 +380,6 @@ impl UnixProcessSupervisor {
         snapshot.status = JobStatus::Running;
         snapshot.metadata.insert("pgid".into(), json!(pgid));
         if let Err(err) = self.store.write_snapshot_atomic(&job_dir, &snapshot) {
-            // Terminate the entire process group and reap leader before propagating persistence error.
             send_pgid_signal(pgid, libc::SIGKILL);
             let _ = child.wait().await;
             return Err(err);
@@ -278,6 +393,7 @@ impl UnixProcessSupervisor {
 
         let handle = Arc::new(JobHandle {
             lifecycle: Mutex::new(LifecycleState::Active { pgid }),
+            activity: Arc::clone(&activity),
             stop_tx,
             watch_rx,
         });
@@ -292,6 +408,7 @@ impl UnixProcessSupervisor {
         let grace_period = self.config.kill_grace_period();
         let hook_timeout = self.config.post_exit_hook_timeout();
         let max_runtime = req.max_runtime;
+        let idle_timeout = req.idle_timeout;
         let line_transform = req.line_transform;
         let post_exit_hook = req.post_exit_hook;
         let cwd = req.cwd;
@@ -303,6 +420,7 @@ impl UnixProcessSupervisor {
             .unwrap_or_else(|| snapshot.engine.clone());
         let fallback_candidates = VecDeque::from(req.fallback_candidates);
         let retry_on_failure = req.retry_on_failure;
+        let attempt_outcome_hook = req.attempt_outcome_hook;
 
         tokio::spawn(async move {
             supervise_job(SuperviseArgs {
@@ -313,12 +431,14 @@ impl UnixProcessSupervisor {
                 stdout,
                 stderr,
                 handle,
+                activity,
                 watch_tx,
                 stop_rx,
                 snapshot,
                 store,
                 notifier,
                 max_runtime,
+                idle_timeout,
                 grace_period,
                 hook_timeout,
                 line_transform,
@@ -329,6 +449,7 @@ impl UnixProcessSupervisor {
                 current_attempt_label,
                 fallback_candidates,
                 retry_on_failure,
+                attempt_outcome_hook,
             })
             .await;
         });
@@ -362,7 +483,11 @@ impl JobSupervisor for UnixProcessSupervisor {
 
         let maybe_handle = self.jobs.read().await.get(job_id).cloned();
         let mut snapshot = if let Some(handle) = maybe_handle {
-            handle.watch_rx.borrow().clone()
+            let mut snap = handle.watch_rx.borrow().clone();
+            if !is_terminal(snap.status) {
+                handle.activity.inject_into_metadata(&mut snap.metadata);
+            }
+            snap
         } else {
             let disk = self
                 .store
@@ -382,7 +507,6 @@ impl JobSupervisor for UnixProcessSupervisor {
         let mut snapshot = if let Some(handle) = maybe_handle {
             let current = handle.watch_rx.borrow().clone();
             if is_terminal(current.status) {
-                // Idempotent post-terminal stop: zero OS signals, preserve existing terminal status.
                 current
             } else {
                 let _ = handle.stop_tx.try_send(reason.trim().to_string());
@@ -399,7 +523,6 @@ impl JobSupervisor for UnixProcessSupervisor {
                 .store
                 .read_snapshot(job_id)?
                 .ok_or_else(|| SplitFlowError::JobNotFound(job_id.to_string()))?;
-            // Disk-only jobs (already terminal or orphaned before restart) never receive OS signals.
             self.reconcile_stale_disk_snapshot(job_id, disk)?
         };
 
@@ -416,12 +539,14 @@ struct SuperviseArgs {
     stdout: Option<tokio::process::ChildStdout>,
     stderr: Option<tokio::process::ChildStderr>,
     handle: Arc<JobHandle>,
+    activity: Arc<ActivityTracker>,
     watch_tx: watch::Sender<JobSnapshot>,
     stop_rx: mpsc::Receiver<String>,
     snapshot: JobSnapshot,
     store: Arc<JobStore>,
     notifier: Arc<dyn NotificationHookAdapter>,
     max_runtime: Duration,
+    idle_timeout: Option<Duration>,
     grace_period: Duration,
     hook_timeout: Duration,
     line_transform: Option<LineTransform>,
@@ -432,6 +557,7 @@ struct SuperviseArgs {
     current_attempt_label: String,
     fallback_candidates: VecDeque<FallbackCommandCandidate>,
     retry_on_failure: Option<RetryOnFailurePredicate>,
+    attempt_outcome_hook: Option<AttemptOutcomeHook>,
 }
 
 async fn supervise_job(mut args: SuperviseArgs) {
@@ -456,7 +582,8 @@ async fn supervise_job(mut args: SuperviseArgs) {
     enum TerminationTrigger {
         NaturalExit,
         Stopped(String),
-        TimedOut,
+        MaxRuntimeTimedOut,
+        IdleTimedOut(u64),
     }
 
     let mut child = args.child;
@@ -466,9 +593,12 @@ async fn supervise_job(mut args: SuperviseArgs) {
     let mut current_label = args.current_attempt_label;
     let mut fallback_candidates = args.fallback_candidates;
     let retry_on_failure = args.retry_on_failure;
+    let attempt_outcome_hook = args.attempt_outcome_hook;
 
     let (provisional_status, exit_code) = loop {
-        let raw_capture = if retry_on_failure.is_some() && !fallback_candidates.is_empty() {
+        let need_raw_capture = (retry_on_failure.is_some() && !fallback_candidates.is_empty())
+            || attempt_outcome_hook.is_some();
+        let raw_capture = if need_raw_capture {
             Some(Arc::new(Mutex::new(VecDeque::with_capacity(
                 MAX_CAPTURED_ATTEMPT_LINES.min(64),
             ))))
@@ -480,22 +610,30 @@ async fn supervise_job(mut args: SuperviseArgs) {
             let writer = log_writer.clone();
             let transform = args.line_transform.clone();
             let capture = raw_capture.clone();
-            tokio::spawn(async move { pump_stream(pipe, writer, transform, capture).await })
+            let tracker = Arc::clone(&args.activity);
+            tokio::spawn(async move { pump_stream(pipe, writer, transform, capture, tracker).await })
         });
         let mut stderr_task = stderr.take().map(|pipe| {
             let writer = log_writer.clone();
             let transform = args.line_transform.clone();
             let capture = raw_capture.clone();
-            tokio::spawn(async move { pump_stream(pipe, writer, transform, capture).await })
+            let tracker = Arc::clone(&args.activity);
+            tokio::spawn(async move { pump_stream(pipe, writer, transform, capture, tracker).await })
         });
 
-        // Kernel-backed PGID anchor: waitid(P_PID, pgid, WEXITED | WNOWAIT) detects leader exit
-        // WITHOUT reaping the leader zombie, guaranteeing PID/PGID reuse cannot occur before final SIGKILL.
         let leader_rx = spawn_leader_wnowait_waiter(pgid);
         tokio::pin!(leader_rx);
 
         let timeout_sleep = tokio::time::sleep_until(overall_deadline);
         tokio::pin!(timeout_sleep);
+
+        let idle_fut = async {
+            match args.idle_timeout {
+                Some(idle_dur) => wait_for_idle_timeout(&args.activity, idle_dur).await,
+                None => std::future::pending::<u64>().await,
+            }
+        };
+        tokio::pin!(idle_fut);
 
         let mut leader_exited = false;
 
@@ -504,7 +642,8 @@ async fn supervise_job(mut args: SuperviseArgs) {
                 leader_exited = true;
                 TerminationTrigger::NaturalExit
             }
-            _ = &mut timeout_sleep => TerminationTrigger::TimedOut,
+            _ = &mut timeout_sleep => TerminationTrigger::MaxRuntimeTimedOut,
+            idle_secs = &mut idle_fut => TerminationTrigger::IdleTimedOut(idle_secs),
             maybe_reason = args.stop_rx.recv() => {
                 TerminationTrigger::Stopped(maybe_reason.unwrap_or_default())
             }
@@ -514,8 +653,6 @@ async fn supervise_job(mut args: SuperviseArgs) {
 
         let mut provisional_status = match trigger {
             TerminationTrigger::NaturalExit => {
-                // Leader is pinned as an unreaped WNOWAIT zombie: sweep any detached descendants in -pgid,
-                // then permanently lock out signaling before reaping via child.wait().
                 {
                     let mut state = args.handle.lifecycle.lock().await;
                     if let LifecycleState::Active { pgid } = *state {
@@ -541,7 +678,32 @@ async fn supervise_job(mut args: SuperviseArgs) {
                 .await;
                 JobStatus::Stopped
             }
-            TerminationTrigger::TimedOut => {
+            TerminationTrigger::MaxRuntimeTimedOut => {
+                args.snapshot
+                    .metadata
+                    .insert("timeout_reason".into(), json!("max_runtime"));
+                terminate_process_group(
+                    &args.handle.lifecycle,
+                    pgid,
+                    args.grace_period,
+                    &mut leader_exited,
+                    leader_rx.as_mut(),
+                )
+                .await;
+                JobStatus::TimedOut
+            }
+            TerminationTrigger::IdleTimedOut(idle_secs) => {
+                args.snapshot
+                    .metadata
+                    .insert("timeout_reason".into(), json!("idle_timeout"));
+                args.snapshot
+                    .metadata
+                    .insert("idle_elapsed_seconds".into(), json!(idle_secs));
+                if let Some(idle_cfg) = args.idle_timeout {
+                    args.snapshot
+                        .metadata
+                        .insert("idle_timeout_seconds".into(), json!(idle_cfg.as_secs()));
+                }
                 terminate_process_group(
                     &args.handle.lifecycle,
                     pgid,
@@ -554,7 +716,6 @@ async fn supervise_job(mut args: SuperviseArgs) {
             }
         };
 
-        // Only reap leader_pid AFTER LifecycleState::Reaped is locked and all -pgid signals have been sent.
         let exit_code = match child.wait().await {
             Ok(status) => {
                 if provisional_status == JobStatus::Succeeded && !status.success() {
@@ -575,7 +736,6 @@ async fn supervise_job(mut args: SuperviseArgs) {
             }
         };
 
-        // Unconditional 200ms post-reap pipe-drain bound (DD-4): never depends on kill(-pgid, 0) == ESRCH.
         let drain_fut = async {
             if let Some(task) = stdout_task.as_mut() {
                 let _ = task.await;
@@ -601,116 +761,127 @@ async fn supervise_job(mut args: SuperviseArgs) {
             let _ = guard.flush().await;
         }
 
-        // Same-job_id fallback transition on natural quota failure (DD-48-3).
-        if is_natural_exit && provisional_status == JobStatus::Failed {
-            // Honor any stop request that arrived concurrently before spawning a fallback.
-            if let Ok(reason) = args.stop_rx.try_recv() {
-                if !reason.is_empty() {
-                    args.snapshot
-                        .metadata
-                        .insert("stop_reason".into(), json!(reason));
+        let captured_lines: Vec<String> = if let Some(ref capture) = raw_capture {
+            capture.lock().await.iter().cloned().collect()
+        } else {
+            Vec::new()
+        };
+
+        if is_natural_exit {
+            if provisional_status == JobStatus::Succeeded {
+                if let Some(ref outcome_hook) = attempt_outcome_hook {
+                    outcome_hook(&current_label, exit_code, &captured_lines, false);
                 }
-                break (JobStatus::Stopped, exit_code);
-            }
-
-            let should_retry = if let (Some(ref pred), Some(ref capture)) =
-                (&retry_on_failure, &raw_capture)
-            {
-                if !fallback_candidates.is_empty() && overall_deadline > Instant::now() {
-                    let captured_lines: Vec<String> =
-                        capture.lock().await.iter().cloned().collect();
-                    pred(exit_code, &captured_lines)
-                } else {
-                    false
+            } else if provisional_status == JobStatus::Failed {
+                if let Ok(reason) = args.stop_rx.try_recv() {
+                    if !reason.is_empty() {
+                        args.snapshot
+                            .metadata
+                            .insert("stop_reason".into(), json!(reason));
+                    }
+                    break (JobStatus::Stopped, exit_code);
                 }
-            } else {
-                false
-            };
 
-            if should_retry {
-                if let Some(next_candidate) = fallback_candidates.pop_front() {
-                    let prev_label = current_label.clone();
-                    let transition_line = format!(
-                        "[splitflow] model '{prev_label}' exhausted quota (exit_code={exit_code:?}); falling back to '{}'\n",
-                        next_candidate.label
-                    );
-                    if let Some(ref writer) = log_writer {
-                        let mut guard = writer.lock().await;
-                        let _ = guard.write_all(transition_line.as_bytes()).await;
-                        let _ = guard.flush().await;
-                    }
+                let is_quota = retry_on_failure
+                    .as_ref()
+                    .map(|pred| pred(exit_code, &captured_lines))
+                    .unwrap_or(false);
 
-                    record_fallback_metadata(
-                        &mut args.snapshot.metadata,
-                        &prev_label,
-                        &next_candidate.label,
-                        exit_code,
-                    );
+                if let Some(ref outcome_hook) = attempt_outcome_hook {
+                    outcome_hook(&current_label, exit_code, &captured_lines, is_quota);
+                }
 
-                    let mut cmd = Command::new(&next_candidate.program);
-                    cmd.args(&next_candidate.args)
-                        .current_dir(&args.cwd)
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::piped())
-                        .stderr(Stdio::piped())
-                        .kill_on_drop(true);
-                    if args.clear_env {
-                        cmd.env_clear();
-                    }
-                    cmd.envs(&args.env);
+                let should_retry =
+                    is_quota && !fallback_candidates.is_empty() && overall_deadline > Instant::now();
 
-                    #[cfg(unix)]
-                    {
-                        cmd.process_group(0);
-                    }
+                if should_retry {
+                    if let Some(next_candidate) = fallback_candidates.pop_front() {
+                        let prev_label = current_label.clone();
+                        let transition_line = format!(
+                            "[splitflow] model '{prev_label}' exhausted quota (exit_code={exit_code:?}); falling back to '{}'\n",
+                            next_candidate.label
+                        );
+                        if let Some(ref writer) = log_writer {
+                            let mut guard = writer.lock().await;
+                            let _ = guard.write_all(transition_line.as_bytes()).await;
+                            let _ = guard.flush().await;
+                        }
 
-                    match cmd.spawn() {
-                        Ok(mut next_child) => {
-                            let new_pgid = next_child
-                                .id()
-                                .and_then(|pid| i32::try_from(pid).ok());
-                            if let Some(new_pgid) = new_pgid {
-                                {
-                                    let mut state = args.handle.lifecycle.lock().await;
-                                    *state = LifecycleState::Active { pgid: new_pgid };
+                        record_fallback_metadata(
+                            &mut args.snapshot.metadata,
+                            &prev_label,
+                            &next_candidate.label,
+                            exit_code,
+                        );
+
+                        let mut cmd = Command::new(&next_candidate.program);
+                        cmd.args(&next_candidate.args)
+                            .current_dir(&args.cwd)
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::piped())
+                            .stderr(Stdio::piped())
+                            .kill_on_drop(true);
+                        if args.clear_env {
+                            cmd.env_clear();
+                        }
+                        cmd.envs(&args.env);
+
+                        #[cfg(unix)]
+                        {
+                            cmd.process_group(0);
+                        }
+
+                        match cmd.spawn() {
+                            Ok(mut next_child) => {
+                                let new_pgid = next_child
+                                    .id()
+                                    .and_then(|pid| i32::try_from(pid).ok());
+                                if let Some(new_pgid) = new_pgid {
+                                    args.activity.touch();
+                                    {
+                                        let mut state = args.handle.lifecycle.lock().await;
+                                        *state = LifecycleState::Active { pgid: new_pgid };
+                                    }
+                                    args.snapshot
+                                        .metadata
+                                        .insert("pgid".into(), json!(new_pgid));
+                                    args.activity
+                                        .inject_into_metadata(&mut args.snapshot.metadata);
+                                    args.snapshot.status = JobStatus::Running;
+                                    if let Err(err) = args
+                                        .store
+                                        .write_snapshot_atomic(&args.job_dir, &args.snapshot)
+                                    {
+                                        warn!(
+                                            job_id = %args.snapshot.job_id,
+                                            error = %err,
+                                            "failed to persist fallback RUNNING snapshot.json"
+                                        );
+                                    }
+                                    let _ = args.watch_tx.send(args.snapshot.clone());
+
+                                    stdout = next_child.stdout.take();
+                                    stderr = next_child.stderr.take();
+                                    child = next_child;
+                                    pgid = new_pgid;
+                                    current_label = next_candidate.label;
+                                    continue;
+                                } else {
+                                    let _ = next_child.kill().await;
+                                    let _ = next_child.wait().await;
+                                    args.snapshot.metadata.insert(
+                                        "spawn_error".into(),
+                                        json!("fallback child had no valid i32 OS PID"),
+                                    );
+                                    break (JobStatus::Failed, None);
                                 }
+                            }
+                            Err(err) => {
                                 args.snapshot
                                     .metadata
-                                    .insert("pgid".into(), json!(new_pgid));
-                                args.snapshot.status = JobStatus::Running;
-                                if let Err(err) = args
-                                    .store
-                                    .write_snapshot_atomic(&args.job_dir, &args.snapshot)
-                                {
-                                    warn!(
-                                        job_id = %args.snapshot.job_id,
-                                        error = %err,
-                                        "failed to persist fallback RUNNING snapshot.json"
-                                    );
-                                }
-                                let _ = args.watch_tx.send(args.snapshot.clone());
-
-                                stdout = next_child.stdout.take();
-                                stderr = next_child.stderr.take();
-                                child = next_child;
-                                pgid = new_pgid;
-                                current_label = next_candidate.label;
-                                continue;
-                            } else {
-                                let _ = next_child.kill().await;
-                                let _ = next_child.wait().await;
-                                args.snapshot.metadata.insert(
-                                    "spawn_error".into(),
-                                    json!("fallback child had no valid i32 OS PID"),
-                                );
+                                    .insert("spawn_error".into(), json!(err.to_string()));
                                 break (JobStatus::Failed, None);
                             }
-                        }
-                        Err(err) => {
-                            args.snapshot
-                                .metadata
-                                .insert("spawn_error".into(), json!(err.to_string()));
-                            break (JobStatus::Failed, None);
                         }
                     }
                 }
@@ -725,7 +896,9 @@ async fn supervise_job(mut args: SuperviseArgs) {
         let _ = guard.flush().await;
     }
 
-    // Run optional PostExitHook while job status remains JobStatus::Running (DD-2).
+    args.activity
+        .inject_into_metadata(&mut args.snapshot.metadata);
+
     let mut final_status = provisional_status;
     if let Some(hook) = args.post_exit_hook {
         let ctx = PostExitContext {
@@ -750,7 +923,6 @@ async fn supervise_job(mut args: SuperviseArgs) {
             }
         };
 
-        // Monotonic status rule: PostExitHook can only downgrade Succeeded -> Failed.
         if provisional_status == JobStatus::Succeeded && outcome.override_failed {
             final_status = JobStatus::Failed;
         }
@@ -897,10 +1069,6 @@ fn send_pgid_signal(pgid: i32, signal: libc::c_int) {
 #[cfg(not(unix))]
 fn send_pgid_signal(_pgid: i32, _signal: i32) {}
 
-/// Check whether any **non-zombie** process remains in Unix process group `pgid` (`DD-3`).
-///
-/// On 64-bit macOS, `struct kinfo_proc` has a stable ABI size of 648 bytes with `kp_proc.p_stat`
-/// (1 byte, `SZOMB == 5`) at offset 36 (`<sys/sysctl.h>` / `<sys/proc.h>`).
 #[cfg(target_os = "macos")]
 fn has_live_non_zombie_members(pgid: i32) -> bool {
     const KINFO_PROC_SIZE: usize = 648;
@@ -986,7 +1154,6 @@ fn has_live_non_zombie_members(pgid: i32) -> bool {
 
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "linux")))]
 fn has_live_non_zombie_members(_pgid: i32) -> bool {
-    // Fallback: wait out kill_grace_period before escalating to SIGKILL.
     true
 }
 
@@ -1039,13 +1206,14 @@ fn record_fallback_metadata(
     }
 }
 
-/// Chunk-bounded (`64 KiB`) pipe reader with lossy UTF-8 decoding, bounded raw-line capture,
-/// and optional `line_transform` (`DD-4`, `DD-48-3`).
+/// Chunk-bounded (`64 KiB`) pipe reader with atomic raw-byte activity tracking (`DD-62-3`),
+/// lossy UTF-8 decoding, bounded raw-line capture, and optional `line_transform` (`DD-4`, `DD-48-3`).
 async fn pump_stream<R: AsyncRead + Unpin>(
     reader: R,
     writer: Option<Arc<Mutex<tokio::fs::File>>>,
     transform: Option<LineTransform>,
     raw_capture: Option<Arc<Mutex<VecDeque<String>>>>,
+    activity: Arc<ActivityTracker>,
 ) {
     let mut buf_reader = BufReader::new(reader);
     let mut chunk = Vec::with_capacity(4096);
@@ -1075,12 +1243,14 @@ async fn pump_stream<R: AsyncRead + Unpin>(
                 chunk.extend_from_slice(&slice[..=pos]);
                 let consume = pos + 1;
                 buf_reader.consume(consume);
+                activity.record_bytes(consume);
                 saw_newline = true;
                 break;
             } else {
                 let len = slice.len();
                 chunk.extend_from_slice(slice);
                 buf_reader.consume(len);
+                activity.record_bytes(len);
             }
         }
 
@@ -1127,14 +1297,12 @@ async fn pump_stream<R: AsyncRead + Unpin>(
                     Some(decoded.into_owned())
                 }
             } else {
-                // Chunk hit 64 KiB cap mid-line: write raw lossy chunk to preserve bounded memory.
                 Some(decoded.into_owned())
             };
 
             if let Some(text) = to_write {
                 let mut guard = writer.lock().await;
                 let _ = guard.write_all(text.as_bytes()).await;
-                let _ = guard.flush().await;
             }
         }
 

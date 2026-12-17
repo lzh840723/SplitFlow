@@ -1392,11 +1392,17 @@ impl GhCliControlPlane {
             None => None,
         };
 
+        let effective_wait_seconds = args
+            .wait_seconds
+            .min(self.config.mcp_max_inline_wait_seconds);
+        let clamped_to =
+            (args.wait_seconds > effective_wait_seconds).then_some(effective_wait_seconds);
+
         let started = tokio::time::Instant::now();
-        let deadline = started + Duration::from_secs(args.wait_seconds);
+        let deadline = started + Duration::from_secs(effective_wait_seconds);
         let poll_interval = Duration::from_secs(args.poll_interval_seconds);
         let heartbeat_chunk = Duration::from_secs(PR_WAIT_HEARTBEAT_INTERVAL_SECS);
-        let total_wait = Some(args.wait_seconds as f64);
+        let total_wait = Some(effective_wait_seconds as f64);
         let mut polls_executed: u64 = 0;
         let mut last_fetched: Option<PrWaitFetchedState> = None;
 
@@ -1406,7 +1412,12 @@ impl GhCliControlPlane {
                     return Ok(last_fetched
                         .take()
                         .expect("last_fetched checked above")
-                        .into_timed_out_response(args.pull_number, started));
+                        .into_timed_out_response(
+                        args.pull_number,
+                        started,
+                        effective_wait_seconds,
+                        clamped_to,
+                    ));
                 }
                 Some(deadline)
             } else {
@@ -1426,7 +1437,12 @@ impl GhCliControlPlane {
                 return Ok(last_fetched
                     .take()
                     .expect("budget expiry only occurs on subsequent polls")
-                    .into_timed_out_response(args.pull_number, started));
+                    .into_timed_out_response(
+                        args.pull_number,
+                        started,
+                        effective_wait_seconds,
+                        clamped_to,
+                    ));
             };
 
             let Some((reviews, review_comments)) = self
@@ -1441,7 +1457,12 @@ impl GhCliControlPlane {
                 return Ok(last_fetched
                     .take()
                     .expect("budget expiry only occurs on subsequent polls")
-                    .into_timed_out_response(args.pull_number, started));
+                    .into_timed_out_response(
+                        args.pull_number,
+                        started,
+                        effective_wait_seconds,
+                        clamped_to,
+                    ));
             };
 
             polls_executed += 1;
@@ -1504,7 +1525,7 @@ impl GhCliControlPlane {
             let is_pr_closed = !is_matched && (pr_state != "open" || pr_merged);
             let is_timed_out = !is_matched
                 && !is_pr_closed
-                && (args.wait_seconds == 0 || tokio::time::Instant::now() >= deadline);
+                && (effective_wait_seconds == 0 || tokio::time::Instant::now() >= deadline);
 
             if is_matched || is_pr_closed || is_timed_out {
                 return Ok(build_pr_wait_review_response(
@@ -1519,6 +1540,8 @@ impl GhCliControlPlane {
                     is_timed_out,
                     polls_executed,
                     started,
+                    effective_wait_seconds,
+                    clamped_to,
                 ));
             }
 
@@ -1580,7 +1603,12 @@ impl GhCliControlPlane {
                 return Ok(last_fetched
                     .take()
                     .expect("last_fetched saved before sleeping")
-                    .into_timed_out_response(args.pull_number, started));
+                    .into_timed_out_response(
+                        args.pull_number,
+                        started,
+                        effective_wait_seconds,
+                        clamped_to,
+                    ));
             }
         }
     }
@@ -1664,7 +1692,13 @@ struct PrWaitFetchedState {
 }
 
 impl PrWaitFetchedState {
-    fn into_timed_out_response(self, pull_number: u64, started: tokio::time::Instant) -> Value {
+    fn into_timed_out_response(
+        self,
+        pull_number: u64,
+        started: tokio::time::Instant,
+        effective_wait_seconds: u64,
+        clamped_to: Option<u64>,
+    ) -> Value {
         build_pr_wait_review_response(
             pull_number,
             &self.pr,
@@ -1677,6 +1711,8 @@ impl PrWaitFetchedState {
             true,
             self.polls_executed,
             started,
+            effective_wait_seconds,
+            clamped_to,
         )
     }
 }
@@ -1694,9 +1730,11 @@ fn build_pr_wait_review_response(
     is_timed_out: bool,
     polls_executed: u64,
     started: tokio::time::Instant,
+    effective_wait_seconds: u64,
+    clamped_to: Option<u64>,
 ) -> Value {
     let elapsed_ms = started.elapsed().as_millis() as u64;
-    json!({
+    let mut out = json!({
         "number": pr.get("number").cloned().unwrap_or_else(|| json!(pull_number)),
         "state": pr.get("state").cloned().unwrap_or(Value::Null),
         "merged": pr.get("merged").cloned().unwrap_or_else(|| json!(false)),
@@ -1712,11 +1750,16 @@ fn build_pr_wait_review_response(
         "pr_closed": is_pr_closed,
         "polls_executed": polls_executed,
         "elapsed_ms": elapsed_ms,
+        "effective_wait_seconds": effective_wait_seconds,
         "matched_reviews": matched_reviews,
         "matched_review_comments": matched_review_comments,
         "reviews": reviews,
         "review_comments": review_comments,
-    })
+    });
+    if let (Some(secs), Some(obj)) = (clamped_to, out.as_object_mut()) {
+        obj.insert("wait_clamped_to_seconds".to_owned(), json!(secs));
+    }
+    out
 }
 
 enum GhExecError {

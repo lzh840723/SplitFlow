@@ -1,6 +1,6 @@
 [package]
 name = "splitflow-coder"
-description = "Controlled headless coding engine adapter (agy -p / claude / codex) with pre-dispatch frozen-spec gates, stream-json condenser, and post-run Git diff boundary guard."
+description = "Controlled headless coding and live Antigravity QA engine adapter with persistent 429 cooldown ledger, stream-json condenser, and post-run Git diff boundary guard."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,12 +10,15 @@ authors.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+chrono.workspace = true
+libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 splitflow-core.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "process", "rt", "sync", "time"] }
 tracing.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

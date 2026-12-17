@@ -23,12 +23,12 @@ pub use assembly::{
     build_auth_config, build_notification_hook, build_production_adapters,
     build_production_adapters_with_auth_guard, ensure_channel_state_dir, CompositeJobSupervisor,
     CompositeShutdownHook, JobChannelOwner, JobOwnerRegistry, OwnedVerifierWrapper,
-    SupervisorCoderSpawner,
+    SupervisorCoderSpawner, SupervisorQaSpawner,
 };
 pub use cli::{load_env_file, CliCommand, SplitFlowCli};
 pub use config::{
     AuthProviderKind, DaemonConfig, DefaultVerifierKind, IngressMode, NotifyProviderKind,
-    RedactedSecret,
+    RedactedSecret, DEFAULT_MCP_MAX_INLINE_WAIT_SECONDS,
 };
 pub use doctor::{
     run_doctor, run_doctor_from_lookup, CheckSeverity, DoctorCheck, DoctorReport,
@@ -56,11 +56,12 @@ pub use railway_tools::{
 pub use shutdown::{
     os_shutdown_signal, reclaim_active_jobs, serve_gateway_with_shutdown, ShutdownHook,
 };
-pub use state::{CoderEngineKey, GatewayAdapters, GatewayState};
+pub use state::{AgyQaVerifierAdapter, CoderEngineKey, GatewayAdapters, GatewayState};
 pub use tools::{
-    build_tool_definitions, DispatchCoderJobArgs, DispatchLocalGeminiGuiArgs, PollJobArgs,
-    RunIntegrationProbeArgs, SplitFlowMcpHandler, StopJobArgs, WireCoderEngine, WireRuntimeKind,
-    WorkspaceCleanupArgs, WorkspaceInspectArgs, WorkspacePrepareArgs, DEFAULT_POLL_MAX_SCREENSHOTS,
+    build_tool_definitions, DispatchAgyQaArgs, DispatchCoderJobArgs, DispatchLocalGeminiGuiArgs,
+    PollJobArgs, RunIntegrationProbeArgs, SplitFlowMcpHandler, StopJobArgs, WireCoderEngine,
+    WireRuntimeKind, WorkspaceCleanupArgs, WorkspaceInspectArgs, WorkspacePrepareArgs,
+    DEFAULT_POLL_MAX_SCREENSHOTS, DEFAULT_QA_BRANCH, DEFAULT_QA_WORKTREE_ISSUE_NUMBER,
     MAX_POLL_SCREENSHOTS_LIMIT, MAX_POLL_WAIT_SECONDS, MAX_SINGLE_SCREENSHOT_BYTES,
     MAX_TOTAL_SCREENSHOT_BYTES, POLL_STEP_MILLIS, PROGRESS_HEARTBEAT_INTERVAL_SECS,
     SPLITFLOW_MCP_INSTRUCTIONS,

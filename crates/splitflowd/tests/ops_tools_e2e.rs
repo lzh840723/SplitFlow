@@ -215,8 +215,10 @@ fn build_stub_adapters(
     GatewayAdapters {
         auth_guard: Arc::new(StubAuthGuard),
         workspace_manager: Arc::new(StubWorkspace),
+        qa_workspace_manager: None,
         probe_verifier: Arc::new(StubVerifier),
         gui_verifier: Arc::new(StubVerifier),
+        agy_qa_verifier: None,
         coder_engines: BTreeMap::new(),
         job_supervisor: Arc::new(StubSupervisor),
         notification_hook: Arc::new(StubNotify),

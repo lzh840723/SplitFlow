@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::engine::general_purpose::{STANDARD as BASE64_STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
 use clap::Parser;
 use reqwest::redirect::Policy;
@@ -19,9 +19,9 @@ use splitflow_core::{
     WorktreeContext,
 };
 use splitflowd::{
-    build_auth_config, build_production_adapters_with_auth_guard, build_router_with_oauth,
-    load_env_file, render_launchd_plist, run_doctor, CheckSeverity, CliCommand, DaemonConfig,
-    GatewayState, LaunchdOptions, SplitFlowCli,
+    build_auth_config, build_production_adapters, build_production_adapters_with_auth_guard,
+    build_router_with_oauth, load_env_file, render_launchd_plist, run_doctor, CheckSeverity,
+    CliCommand, DaemonConfig, GatewayState, LaunchdOptions, SplitFlowCli,
 };
 use tempfile::TempDir;
 use tokio::net::TcpListener;
@@ -31,6 +31,14 @@ use url::Url;
 const TEST_JWT_SECRET: &str = "0123456789abcdef0123456789abcdef";
 const TEST_CLIENT_ID: &str = "gemini-mobile-mcp";
 const TEST_REDIRECT_URI: &str = "https://client.example.com/oauth/callback";
+
+const VALID_PNG_BYTES: &[u8] = &[
+    0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D',
+    b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+    0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, b'I', b'D', b'A', b'T', 0x78, 0x9C, 0x63, 0x00,
+    0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, b'I',
+    b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+];
 
 struct StubGitHubClient {
     login: String,
@@ -825,8 +833,8 @@ wait "$GPID"
     let (adapters, _) =
         build_production_adapters_with_auth_guard(&config, Arc::clone(&auth_guard)).unwrap();
 
-    // 1. Verify isolated 0o700 per-channel state subdirectories
-    for sub in ["coder", "cdp", "gui"] {
+    // 1. Verify isolated 0o700 per-channel state subdirectories (including `qa`)
+    for sub in ["coder", "cdp", "gui", "qa"] {
         let dir = fixture.state_dir.join(sub);
         assert!(dir.is_dir(), "missing channel dir {sub}");
         let mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
@@ -879,46 +887,28 @@ wait "$GPID"
         .expect("shutdown hook succeeds");
     wait_until_reaped(gpid2, Duration::from_secs(5)).await;
 
-    // 3. Seed orphaned RUNNING snapshots in coder/, cdp/, and gui/ and poll via a fresh CompositeJobSupervisor
+    // 3. Seed orphaned RUNNING snapshots in coder/, cdp/, gui/, and qa/ and poll via a fresh CompositeJobSupervisor
     seed_running_snapshot(&fixture.state_dir.join("coder"), "job-stale-c", "coder");
     seed_running_snapshot(&fixture.state_dir.join("cdp"), "job-stale-p", "verifier_cdp");
     seed_running_snapshot(&fixture.state_dir.join("gui"), "job-stale-g", "verifier_macos_gui");
+    seed_running_snapshot(&fixture.state_dir.join("qa"), "job-stale-q", "verifier_agy_qa");
 
     let (fresh_adapters, _) =
         build_production_adapters_with_auth_guard(&config, auth_guard).unwrap();
 
-    let rec_c = fresh_adapters
-        .job_supervisor
-        .poll("job-stale-c", 20)
-        .await
-        .expect("poll stale coder job");
-    assert_eq!(rec_c.status, JobStatus::Failed);
-    assert_eq!(
-        rec_c.metadata.get("reconciled_after_restart"),
-        Some(&json!(true))
-    );
-
-    let rec_p = fresh_adapters
-        .job_supervisor
-        .poll("job-stale-p", 20)
-        .await
-        .expect("poll stale cdp job");
-    assert_eq!(rec_p.status, JobStatus::Failed);
-    assert_eq!(
-        rec_p.metadata.get("reconciled_after_restart"),
-        Some(&json!(true))
-    );
-
-    let rec_g = fresh_adapters
-        .job_supervisor
-        .poll("job-stale-g", 20)
-        .await
-        .expect("poll stale gui job");
-    assert_eq!(rec_g.status, JobStatus::Failed);
-    assert_eq!(
-        rec_g.metadata.get("reconciled_after_restart"),
-        Some(&json!(true))
-    );
+    for stale_id in ["job-stale-c", "job-stale-p", "job-stale-g", "job-stale-q"] {
+        let rec = fresh_adapters
+            .job_supervisor
+            .poll(stale_id, 20)
+            .await
+            .unwrap_or_else(|e| panic!("poll stale job {stale_id} failed: {e}"));
+        assert_eq!(rec.status, JobStatus::Failed, "stale_id={stale_id}");
+        assert_eq!(
+            rec.metadata.get("reconciled_after_restart"),
+            Some(&json!(true)),
+            "stale_id={stale_id}"
+        );
+    }
 }
 
 /// TC-05: `splitflowd doctor` diagnostic matrix, secret redaction, and optional tunnel warnings.
@@ -1119,6 +1109,360 @@ fn tc07_static_deploy_artifacts_loopback_and_syntax_audit() {
     assert!(cf_body.contains("http://127.0.0.1:8765"));
     assert!(cf_body.contains("http_status:404"));
     assert!(!cf_body.contains("0.0.0.0"));
+}
+
+/// TC-62-06: Real-adapter `dispatch_agy_qa` zero-ceremony auto-worktree (`DemoRepo-wt-999999`),
+/// `--dangerously-skip-permissions` + `--disable-slash-commands` + `--add-dir` flags,
+/// structured `qa-report.json` ingestion, read-only source purity audit, and `poll_job(include_screenshots=true)`
+/// PNG `ImageContent` delivery.
+#[tokio::test]
+async fn tc_62_06_full_real_adapter_dispatch_agy_qa_zero_ceremony_and_screenshots_e2e() {
+    let png_tmp = TempDir::new().unwrap();
+    let png_src = png_tmp.path().join("template.png");
+    fs::write(&png_src, VALID_PNG_BYTES).unwrap();
+
+    let agy_script = format!(
+        r#"#!/bin/sh
+set -eu
+if [ "${{1:-}}" = "usage" ]; then
+  cat <<'USAGE_EOF'
+[{{"group_name":"Claude and GPT models","buckets":[{{"quota_id":"3p-weekly","remaining_fraction":0,"reset_time":"2099-01-01T00:00:00Z"}}]}},{{"group_name":"Gemini Models","buckets":[{{"quota_id":"gemini-weekly","remaining_fraction":0.75,"reset_time":"2099-01-01T00:00:00Z"}}]}}]
+USAGE_EOF
+  exit 0
+fi
+case "$*" in
+  *--dangerously-skip-permissions*) ;;
+  *) echo "missing --dangerously-skip-permissions" >&2; exit 2 ;;
+esac
+case "$*" in
+  *--disable-slash-commands*) ;;
+  *) echo "missing --disable-slash-commands" >&2; exit 2 ;;
+esac
+case "$*" in
+  *--add-dir*) ;;
+  *) echo "missing --add-dir" >&2; exit 2 ;;
+esac
+HEAD_SHA=$(git rev-parse HEAD)
+echo '{{"type":"functionCall","name":"launch_live_app"}}'
+cp "{png}" "$SPLITFLOW_QA_SCREENSHOT_DIR/01-live.png"
+cat <<REPORT_EOF > "$SPLITFLOW_QA_REPORT_PATH"
+{{"verdict":"passed","summary":"Live app verified at HEAD=${{HEAD_SHA}}","findings":[{{"severity":"medium","title":"Splash delay","detail":"220ms startup delay","file_or_component":"Splash.tsx"}}],"ui_exceptions":[],"console_errors":[],"screenshot_paths":["screenshots/01-live.png"]}}
+REPORT_EOF
+exit 0
+"#,
+        png = png_src.display()
+    );
+    // Fix trailing double bracket typo in usage JSON above before instantiating GitFixture:
+    let agy_script = agy_script.replace("}}]]", "}}]");
+
+    let fixture = GitFixture::new(&agy_script);
+    let c0_sha = String::from_utf8(
+        std::process::Command::new("git")
+            .args([
+                "-C",
+                fixture.roots_dir.join("DemoRepo").to_str().unwrap(),
+                "rev-parse",
+                "HEAD",
+            ])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_owned();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://127.0.0.1:{}", addr.port());
+
+    let mut env = fixture.base_env(&base_url);
+    env.insert(
+        "SPLITFLOW_AUTH_PROVIDER".into(),
+        "local_bearer_dev_only".into(),
+    );
+    env.insert(
+        "SPLITFLOW_DEV_BEARER_TOKEN".into(),
+        "tok-qa-62-0123456789".into(),
+    );
+    env.insert(
+        "SPLITFLOW_QA_REQUIRE_UNLOCKED_DESKTOP".into(),
+        "false".into(),
+    );
+    // Configure an always-failing workflow checker to prove dispatch_agy_qa is dplan-free (`DR-62-01`).
+    env.insert(
+        "SPLITFLOW_WORKFLOW_CHECKER_BIN".into(),
+        "/usr/bin/false".into(),
+    );
+    let config = DaemonConfig::from_lookup(|k| env.get(k).cloned()).expect("valid config");
+    let (adapters, oauth_guard) = build_production_adapters(&config).expect("assemble adapters");
+    let state = Arc::new(GatewayState::new(config, adapters));
+    let cancel = CancellationToken::new();
+    let router = build_router_with_oauth(Arc::clone(&state), oauth_guard, cancel.clone());
+
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let client = reqwest::Client::new();
+    let bearer = "Bearer tok-qa-62-0123456789";
+
+    // 1. Initialize MCP session
+    let init_resp = client
+        .post(format!("{base_url}/mcp"))
+        .header("Authorization", bearer)
+        .header("Accept", "application/json, text/event-stream")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "splitflow-qa-e2e", "version": "1.0.0" }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(init_resp.status(), 200);
+    let _ = client
+        .post(format!("{base_url}/mcp"))
+        .header("Authorization", bearer)
+        .header("Accept", "application/json, text/event-stream")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    // 2. Call dispatch_agy_qa directly WITHOUT prior workspace_prepare or dplan spec
+    let dispatch_resp = client
+        .post(format!("{base_url}/mcp"))
+        .header("Authorization", bearer)
+        .header("Accept", "application/json, text/event-stream")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "dispatch_agy_qa",
+                "arguments": {
+                    "repo": "DemoRepo",
+                    "install_deps": false,
+                    "test_playbook": "Launch DemoRepo live app, capture screenshot, and report findings."
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dispatch_resp.status(), 200);
+    let dispatch_json = parse_sse_or_json(&dispatch_resp.text().await.unwrap());
+    assert!(
+        dispatch_json.get("error").is_none() && dispatch_json["result"]["isError"] != json!(true),
+        "dispatch_agy_qa failed: {dispatch_json}"
+    );
+    let dispatch_payload: Value =
+        serde_json::from_str(dispatch_json["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap();
+    let job_id = dispatch_payload["job_id"]
+        .as_str()
+        .expect("qa job_id")
+        .to_owned();
+    assert!(job_id.starts_with("qa-"), "unexpected job_id: {job_id}");
+
+    // Auto-prepared isolated QA worktree slot 999999 exists on disk, and cooldown ledger persisted 3p exhaustion
+    assert!(fixture.roots_dir.join("DemoRepo-wt-999999").is_dir());
+    assert!(fixture.state_dir.join("qa").join(&job_id).is_dir());
+    assert!(fixture.state_dir.join("model_cooldowns.json").is_file());
+
+    // 3. Poll with include_screenshots=true until terminal SUCCEEDED
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let (final_snap, content_blocks): (Value, Vec<Value>) = loop {
+        let poll_resp = client
+            .post(format!("{base_url}/mcp"))
+            .header("Authorization", bearer)
+            .header("Accept", "application/json, text/event-stream")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "poll_job",
+                    "arguments": {
+                        "job_id": job_id,
+                        "include_screenshots": true,
+                        "tail_lines": 50
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        let poll_json = parse_sse_or_json(&poll_resp.text().await.unwrap());
+        let blocks = poll_json["result"]["content"].as_array().unwrap().clone();
+        let snap: Value = serde_json::from_str(blocks[0]["text"].as_str().unwrap()).unwrap();
+        if snap["status"] == "SUCCEEDED" || snap["status"] == "FAILED" {
+            break (snap, blocks);
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for QA job: {snap}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+
+    assert_eq!(final_snap["status"], json!("SUCCEEDED"), "snap: {final_snap}");
+    assert_eq!(final_snap["channel"], json!("verifier_agy_qa"));
+    assert_eq!(final_snap["modified_files"], json!([]));
+    assert_eq!(final_snap["metadata"]["selected_model"], json!("gemini-4-neon-high"));
+    assert_eq!(
+        final_snap["metadata"]["quota_preflight_skipped"],
+        json!(["claude-opus-5-5-high"])
+    );
+    assert_eq!(final_snap["metadata"]["qa_report_present"], json!(true));
+    assert_eq!(final_snap["metadata"]["qa_verdict"], json!("passed"));
+    assert!(
+        final_snap["metadata"]["qa_summary"]
+            .as_str()
+            .unwrap_or("")
+            .contains(&c0_sha),
+        "Run 1 must test C0 ({c0_sha}), got {:?}",
+        final_snap["metadata"]["qa_summary"]
+    );
+    assert_eq!(
+        final_snap["metadata"]["qa_findings"][0]["title"],
+        json!("Splash delay")
+    );
+    assert_eq!(final_snap["metadata"]["attached_screenshot_count"], json!(1));
+    assert!(
+        final_snap["log_tail"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l.as_str().unwrap_or("").contains("launch_live_app")),
+        "stream_filter should retain Antigravity functionCall line: {:?}",
+        final_snap["log_tail"]
+    );
+
+    assert_eq!(content_blocks.len(), 2, "expected 1 text + 1 PNG ImageContent");
+    assert_eq!(content_blocks[1]["type"], json!("image"));
+    assert_eq!(content_blocks[1]["mimeType"], json!("image/png"));
+    let decoded_png = BASE64_STANDARD
+        .decode(content_blocks[1]["data"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(decoded_png, VALID_PNG_BYTES);
+
+    // 4. Advance origin/main C0 -> C1 from an external clone and verify second dispatch_agy_qa
+    //    auto-fast-forwards DemoRepo-wt-999999 to C1 (and branch="main" works without primary-branch conflict).
+    let ext_clone = fixture._tmp.path().join("ext-pusher");
+    let origin_bare = fixture._tmp.path().join("origin/DemoRepo.git");
+    git_ok(
+        fixture._tmp.path(),
+        &[
+            "clone",
+            origin_bare.to_str().unwrap(),
+            ext_clone.to_str().unwrap(),
+        ],
+    );
+    git_ok(&ext_clone, &["config", "user.name", "SplitFlow Test"]);
+    git_ok(&ext_clone, &["config", "user.email", "test@splitflow.local"]);
+    fs::write(ext_clone.join("CHANGELOG.md"), "release C1\n").unwrap();
+    git_ok(&ext_clone, &["add", "CHANGELOG.md"]);
+    git_ok(&ext_clone, &["commit", "-m", "advance main to C1"]);
+    let c1_sha = String::from_utf8(
+        std::process::Command::new("git")
+            .args(["-C", ext_clone.to_str().unwrap(), "rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_owned();
+    assert_ne!(c0_sha, c1_sha);
+    git_ok(&ext_clone, &["push", "origin", "main"]);
+
+    for (req_id, branch_arg) in [(4, Value::Null), (5, json!("main"))] {
+        let mut args_obj = json!({
+            "repo": "DemoRepo",
+            "install_deps": false,
+            "wait_seconds": 10,
+            "test_playbook": "Verify fast-forwarded C1"
+        });
+        if let Some(b) = branch_arg.as_str() {
+            args_obj["branch"] = json!(b);
+        }
+        let resp2 = client
+            .post(format!("{base_url}/mcp"))
+            .header("Authorization", bearer)
+            .header("Accept", "application/json, text/event-stream")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "tools/call",
+                "params": {
+                    "name": "dispatch_agy_qa",
+                    "arguments": args_obj
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp2.status(), 200);
+        let j2 = parse_sse_or_json(&resp2.text().await.unwrap());
+        assert!(
+            j2.get("error").is_none() && j2["result"]["isError"] != json!(true),
+            "fast-forward dispatch_agy_qa (req_id={req_id}) failed: {j2}"
+        );
+        let snap2: Value =
+            serde_json::from_str(j2["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(snap2["status"], json!("SUCCEEDED"), "snap2: {snap2}");
+        assert!(
+            snap2["metadata"]["qa_summary"]
+                .as_str()
+                .unwrap_or("")
+                .contains(&c1_sha),
+            "expected fast-forwarded C1 ({c1_sha}) in qa_summary, got {:?}",
+            snap2["metadata"]["qa_summary"]
+        );
+    }
+
+    // 5. Non-existent explicit branch must Fail-Closed (never silently test main) (`DR-62-01`)
+    let bad_branch_resp = client
+        .post(format!("{base_url}/mcp"))
+        .header("Authorization", bearer)
+        .header("Accept", "application/json, text/event-stream")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "dispatch_agy_qa",
+                "arguments": {
+                    "repo": "DemoRepo",
+                    "branch": "feat/nonexistent-qa-branch",
+                    "install_deps": false,
+                    "test_playbook": "Should fail closed"
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_branch_resp.status(), 200);
+    let bad_branch_json = parse_sse_or_json(&bad_branch_resp.text().await.unwrap());
+    assert_eq!(bad_branch_json["result"]["isError"], json!(true));
+    let bad_branch_err: Value = serde_json::from_str(
+        bad_branch_json["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(bad_branch_err["error"], json!("worktree"));
+
+    cancel.cancel();
+    server.abort();
 }
 
 async fn wait_for_pid_file(path: &Path, timeout: Duration) -> i32 {

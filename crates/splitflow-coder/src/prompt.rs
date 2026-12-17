@@ -6,8 +6,6 @@ use splitflow_core::{CoderEngineKind, CoderTaskSpec, SplitFlowError, SplitFlowRe
 use crate::config::{validate_codex_effort_token, validate_hint_token, CoderConfig};
 
 /// Deterministically compile a frozen coding contract prompt from [`CoderTaskSpec`] (`DD-2`).
-///
-/// Produces zero timestamps or random nonces so prompt generation is 100% reproducible.
 pub fn compile_contract_prompt(spec: &CoderTaskSpec) -> String {
     let spec_path = spec.spec_path.trim();
     let mut out = String::new();
@@ -54,9 +52,11 @@ pub fn compile_contract_prompt(spec: &CoderTaskSpec) -> String {
     out
 }
 
-/// Construct the direct executable path and `argv` vector for the requested engine (`DD-2`).
+/// Construct the direct executable path and `argv` vector for the requested engine (`DD-2`, `DD-62-3`).
 ///
-/// Never invokes a shell (`sh -c`).
+/// Never invokes a shell (`sh -c`). For Antigravity (`agy`), passes `--dangerously-skip-permissions`
+/// and `--disable-slash-commands` so non-interactive print mode (`stdin=/dev/null`) inside an
+/// isolated worktree never blocks waiting for interactive tool approval.
 pub fn build_engine_command(
     config: &CoderConfig,
     spec: &CoderTaskSpec,
@@ -76,6 +76,8 @@ pub fn build_engine_command(
                 OsString::from(compiled_prompt),
                 OsString::from("--output-format"),
                 OsString::from("stream-json"),
+                OsString::from("--dangerously-skip-permissions"),
+                OsString::from("--disable-slash-commands"),
             ];
             if let Some(model) = &spec.model_hint {
                 args.push(OsString::from("--model"));

@@ -18,6 +18,8 @@ use tokio::process::Command;
 use tokio::sync::{oneshot, Mutex, RwLock};
 use tokio::time::Instant;
 
+use crate::qa::{AgyQaPostExitOutcome, AgyQaProcessSpawner, AgyQaSpawnRequest};
+
 const MAX_CAPTURED_ATTEMPT_LINES: usize = 256;
 
 /// Ordered fallback command candidate executed within the same `job_id` when
@@ -32,6 +34,10 @@ pub struct FallbackCommandCandidate {
 /// Pure predicate deciding whether a naturally failed attempt should transition to the
 /// next fallback candidate (`DD-48-3`).
 pub type RetryOnFailurePredicate = Arc<dyn Fn(Option<i32>, &[String]) -> bool + Send + Sync>;
+
+/// Callback invoked on natural attempt exit `(attempt_label, exit_code, captured_lines, is_quota)` (`DD-62-2`).
+pub type CoderAttemptOutcomeHook =
+    Arc<dyn Fn(&str, Option<i32>, &[String], bool) + Send + Sync>;
 
 /// Result of the Post-Run Git Diff & Ignored-File Boundary Guard (`DD-4` / `DD-5`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,7 +55,7 @@ pub type CoderPostExitAudit = Box<
     dyn FnOnce(Option<i32>) -> Pin<Box<dyn Future<Output = PostRunAuditOutcome> + Send>> + Send,
 >;
 
-/// Decoupled process spawn contract matching `#12` (`splitflow-supervisor`) 1-to-1 (`DD-5`, `DD-48-3`).
+/// Decoupled process spawn contract matching `splitflow-supervisor` 1-to-1 (`DD-5`, `DD-48-3`, `DD-62-3`).
 pub struct CoderSpawnRequest {
     pub engine: CoderEngineKind,
     pub program: OsString,
@@ -57,15 +63,17 @@ pub struct CoderSpawnRequest {
     pub cwd: PathBuf,
     pub env: BTreeMap<String, String>,
     pub max_runtime: Duration,
+    pub idle_timeout: Option<Duration>,
     pub initial_metadata: BTreeMap<String, serde_json::Value>,
     pub line_filter: CoderLineFilter,
     pub post_exit_audit: CoderPostExitAudit,
     pub attempt_label: Option<String>,
     pub fallback_candidates: Vec<FallbackCommandCandidate>,
     pub retry_on_failure: Option<RetryOnFailurePredicate>,
+    pub attempt_outcome_hook: Option<CoderAttemptOutcomeHook>,
 }
 
-/// Decoupled spawner port keeping `splitflow-coder` independent from `#12` (`DD-5`).
+/// Decoupled spawner port keeping `splitflow-coder` independent from `splitflow-supervisor` (`DD-5`).
 #[async_trait]
 pub trait CoderProcessSpawner: Send + Sync {
     async fn spawn_coder_process(&self, req: CoderSpawnRequest) -> SplitFlowResult<String>;
@@ -77,13 +85,10 @@ struct LocalJobState {
     stop_tx: Option<oneshot::Sender<String>>,
 }
 
-/// Lightweight in-crate reference [`CoderProcessSpawner`] + [`JobSupervisor`] (`DD-5`).
-///
-/// Allows `splitflow-coder` to build and run full offline integration tests independently
-/// of `splitflow-supervisor` (#12).
-#[derive(Default)]
+/// Lightweight in-crate reference [`CoderProcessSpawner`] + [`AgyQaProcessSpawner`] + [`JobSupervisor`].
+#[derive(Default, Clone)]
 pub struct LocalTestSupervisor {
-    counter: AtomicU64,
+    counter: Arc<AtomicU64>,
     jobs: Arc<RwLock<BTreeMap<String, Arc<Mutex<LocalJobState>>>>>,
 }
 
@@ -159,6 +164,7 @@ impl CoderProcessSpawner for LocalTestSupervisor {
             .unwrap_or(engine_str);
         let mut fallback_candidates = VecDeque::from(req.fallback_candidates);
         let retry_on_failure = req.retry_on_failure;
+        let attempt_outcome_hook = req.attempt_outcome_hook;
 
         tokio::spawn(async move {
             let overall_deadline = Instant::now() + max_runtime;
@@ -167,7 +173,9 @@ impl CoderProcessSpawner for LocalTestSupervisor {
             let mut exit_code: Option<i32>;
 
             loop {
-                let raw_capture = if retry_on_failure.is_some() && !fallback_candidates.is_empty() {
+                let need_capture = (retry_on_failure.is_some() && !fallback_candidates.is_empty())
+                    || attempt_outcome_hook.is_some();
+                let raw_capture = if need_capture {
                     Some(Arc::new(Mutex::new(VecDeque::with_capacity(
                         MAX_CAPTURED_ATTEMPT_LINES.min(64),
                     ))))
@@ -262,70 +270,81 @@ impl CoderProcessSpawner for LocalTestSupervisor {
                     }
                 }
 
-                if !forced_termination && exit_code != Some(0) {
-                    if let Ok(reason) = stop_rx.try_recv() {
-                        stopped_reason = Some(reason);
-                        break;
-                    }
+                let captured_lines: Vec<String> = if let Some(ref cap) = raw_capture {
+                    cap.lock().await.iter().cloned().collect()
+                } else {
+                    Vec::new()
+                };
 
-                    let should_retry = if let (Some(ref pred), Some(ref cap)) =
-                        (&retry_on_failure, &raw_capture)
-                    {
-                        if !fallback_candidates.is_empty() && overall_deadline > Instant::now() {
-                            let captured_lines: Vec<String> =
-                                cap.lock().await.iter().cloned().collect();
-                            pred(exit_code, &captured_lines)
-                        } else {
-                            false
+                if !forced_termination {
+                    if exit_code == Some(0) {
+                        if let Some(ref hook) = attempt_outcome_hook {
+                            hook(&current_label, exit_code, &captured_lines, false);
                         }
                     } else {
-                        false
-                    };
+                        if let Ok(reason) = stop_rx.try_recv() {
+                            stopped_reason = Some(reason);
+                            break;
+                        }
 
-                    if should_retry {
-                        if let Some(next_candidate) = fallback_candidates.pop_front() {
-                            let prev_label = current_label.clone();
-                            let transition_line = format!(
-                                "[splitflow] model '{prev_label}' exhausted quota (exit_code={exit_code:?}); falling back to '{}'",
-                                next_candidate.label
-                            );
-                            {
-                                let mut guard = state.lock().await;
-                                guard.logs.push(transition_line);
-                                record_local_fallback_metadata(
-                                    &mut guard.snapshot.metadata,
-                                    &prev_label,
-                                    &next_candidate.label,
-                                    exit_code,
+                        let is_quota = retry_on_failure
+                            .as_ref()
+                            .map(|pred| pred(exit_code, &captured_lines))
+                            .unwrap_or(false);
+
+                        if let Some(ref hook) = attempt_outcome_hook {
+                            hook(&current_label, exit_code, &captured_lines, is_quota);
+                        }
+
+                        let should_retry = is_quota
+                            && !fallback_candidates.is_empty()
+                            && overall_deadline > Instant::now();
+
+                        if should_retry {
+                            if let Some(next_candidate) = fallback_candidates.pop_front() {
+                                let prev_label = current_label.clone();
+                                let transition_line = format!(
+                                    "[splitflow] model '{prev_label}' exhausted quota (exit_code={exit_code:?}); falling back to '{}'",
+                                    next_candidate.label
                                 );
-                            }
-
-                            let mut next_cmd = Command::new(&next_candidate.program);
-                            next_cmd
-                                .args(&next_candidate.args)
-                                .current_dir(&cwd)
-                                .envs(&env)
-                                .stdin(Stdio::null())
-                                .stdout(Stdio::piped())
-                                .stderr(Stdio::piped())
-                                .kill_on_drop(true);
-
-                            match next_cmd.spawn() {
-                                Ok(mut next_child) => {
-                                    stdout = next_child.stdout.take();
-                                    stderr = next_child.stderr.take();
-                                    child = next_child;
-                                    current_label = next_candidate.label;
-                                    continue;
-                                }
-                                Err(err) => {
+                                {
                                     let mut guard = state.lock().await;
-                                    guard
-                                        .snapshot
-                                        .metadata
-                                        .insert("spawn_error".into(), json!(err.to_string()));
-                                    exit_code = None;
-                                    break;
+                                    guard.logs.push(transition_line);
+                                    record_local_fallback_metadata(
+                                        &mut guard.snapshot.metadata,
+                                        &prev_label,
+                                        &next_candidate.label,
+                                        exit_code,
+                                    );
+                                }
+
+                                let mut next_cmd = Command::new(&next_candidate.program);
+                                next_cmd
+                                    .args(&next_candidate.args)
+                                    .current_dir(&cwd)
+                                    .envs(&env)
+                                    .stdin(Stdio::null())
+                                    .stdout(Stdio::piped())
+                                    .stderr(Stdio::piped())
+                                    .kill_on_drop(true);
+
+                                match next_cmd.spawn() {
+                                    Ok(mut next_child) => {
+                                        stdout = next_child.stdout.take();
+                                        stderr = next_child.stderr.take();
+                                        child = next_child;
+                                        current_label = next_candidate.label;
+                                        continue;
+                                    }
+                                    Err(err) => {
+                                        let mut guard = state.lock().await;
+                                        guard
+                                            .snapshot
+                                            .metadata
+                                            .insert("spawn_error".into(), json!(err.to_string()));
+                                        exit_code = None;
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -335,7 +354,6 @@ impl CoderProcessSpawner for LocalTestSupervisor {
                 break;
             }
 
-            // Hold JobStatus::Running until post-exit diff guard finishes (runs once after final attempt)
             let audit = (post_exit_audit)(exit_code).await;
 
             let mut guard = state.lock().await;
@@ -364,6 +382,200 @@ impl CoderProcessSpawner for LocalTestSupervisor {
                 guard.snapshot.status = JobStatus::Succeeded;
             } else {
                 guard.snapshot.status = JobStatus::Failed;
+            }
+        });
+
+        Ok(job_id)
+    }
+}
+
+#[async_trait]
+impl AgyQaProcessSpawner for LocalTestSupervisor {
+    async fn spawn_qa_process(&self, req: AgyQaSpawnRequest) -> SplitFlowResult<String> {
+        let job_id = req.job_id.clone();
+        std::fs::create_dir_all(&req.screenshots_dir)?;
+
+        let mut cmd = Command::new(&req.program);
+        cmd.args(&req.args)
+            .current_dir(&req.cwd)
+            .envs(&req.env)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        let mut child = cmd.spawn().map_err(|err| {
+            SplitFlowError::ProcessSupervision(format!(
+                "failed to spawn QA binary '{}': {err}",
+                req.program.to_string_lossy()
+            ))
+        })?;
+
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let (stop_tx, mut stop_rx) = oneshot::channel::<String>();
+
+        let initial_snapshot = JobSnapshot {
+            job_id: job_id.clone(),
+            channel: crate::qa::QA_CHANNEL_NAME.into(),
+            engine: crate::qa::QA_ENGINE_NAME.into(),
+            status: JobStatus::Running,
+            started_at: now_unix_timestamp(),
+            finished_at: None,
+            exit_code: None,
+            modified_files: Vec::new(),
+            screenshot_paths: Vec::new(),
+            uncaught_exceptions: Vec::new(),
+            console_errors: Vec::new(),
+            log_tail: Vec::new(),
+            metadata: req.initial_metadata,
+        };
+
+        let state = Arc::new(Mutex::new(LocalJobState {
+            snapshot: initial_snapshot,
+            logs: Vec::new(),
+            stop_tx: Some(stop_tx),
+        }));
+
+        self.jobs
+            .write()
+            .await
+            .insert(job_id.clone(), Arc::clone(&state));
+
+        let line_filter = req.line_filter;
+        let post_exit = req.post_exit;
+        let max_runtime = req.max_runtime;
+        let attempt_label = req
+            .attempt_label
+            .unwrap_or_else(|| crate::qa::QA_ENGINE_NAME.to_owned());
+        let attempt_outcome_hook = req.attempt_outcome_hook;
+        let retry_on_failure = req.retry_on_failure;
+
+        tokio::spawn(async move {
+            let overall_deadline = Instant::now() + max_runtime;
+            let raw_capture = Arc::new(Mutex::new(VecDeque::with_capacity(64)));
+
+            let stdout_task = stdout.map(|out| {
+                let state = Arc::clone(&state);
+                let filter = Arc::clone(&line_filter);
+                let cap = Arc::clone(&raw_capture);
+                tokio::spawn(async move {
+                    let mut lines = BufReader::new(out).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        {
+                            let mut buf = cap.lock().await;
+                            if buf.len() >= MAX_CAPTURED_ATTEMPT_LINES {
+                                buf.pop_front();
+                            }
+                            buf.push_back(line.clone());
+                        }
+                        if let Some(condensed) = filter(&line) {
+                            state.lock().await.logs.push(condensed);
+                        }
+                    }
+                })
+            });
+
+            let stderr_task = stderr.map(|err_s| {
+                let state = Arc::clone(&state);
+                let filter = Arc::clone(&line_filter);
+                let cap = Arc::clone(&raw_capture);
+                tokio::spawn(async move {
+                    let mut lines = BufReader::new(err_s).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        {
+                            let mut buf = cap.lock().await;
+                            if buf.len() >= MAX_CAPTURED_ATTEMPT_LINES {
+                                buf.pop_front();
+                            }
+                            buf.push_back(line.clone());
+                        }
+                        if let Some(condensed) = filter(&line) {
+                            state.lock().await.logs.push(condensed);
+                        }
+                    }
+                })
+            });
+
+            let mut stopped_reason: Option<String> = None;
+            let mut timed_out = false;
+            let mut exit_code: Option<i32> = None;
+            let sleep = tokio::time::sleep_until(overall_deadline);
+            tokio::pin!(sleep);
+
+            tokio::select! {
+                wait_res = child.wait() => {
+                    if let Ok(status) = wait_res {
+                        exit_code = status.code();
+                    }
+                }
+                reason = &mut stop_rx => {
+                    stopped_reason = Some(reason.unwrap_or_else(|_| "stopped".into()));
+                    let _ = child.kill().await;
+                    if let Ok(status) = child.wait().await {
+                        exit_code = status.code();
+                    }
+                }
+                _ = &mut sleep => {
+                    timed_out = true;
+                    let _ = child.kill().await;
+                    if let Ok(status) = child.wait().await {
+                        exit_code = status.code();
+                    }
+                }
+            }
+
+            if let Some(h) = stdout_task {
+                let _ = tokio::time::timeout(Duration::from_millis(100), h).await;
+            }
+            if let Some(h) = stderr_task {
+                let _ = tokio::time::timeout(Duration::from_millis(100), h).await;
+            }
+
+            let captured_lines: Vec<String> = raw_capture.lock().await.iter().cloned().collect();
+            if stopped_reason.is_none() && !timed_out {
+                let is_quota = exit_code != Some(0)
+                    && retry_on_failure
+                        .as_ref()
+                        .map(|p| p(exit_code, &captured_lines))
+                        .unwrap_or(false);
+                if let Some(ref hook) = attempt_outcome_hook {
+                    hook(&attempt_label, exit_code, &captured_lines, is_quota);
+                }
+            }
+
+            let outcome: AgyQaPostExitOutcome = (post_exit)(exit_code).await;
+
+            let mut guard = state.lock().await;
+            guard.stop_tx = None;
+            guard.snapshot.exit_code = exit_code;
+            guard.snapshot.modified_files = outcome.modified_files;
+            guard.snapshot.screenshot_paths = outcome.screenshot_paths;
+            guard.snapshot.uncaught_exceptions = outcome.uncaught_exceptions;
+            guard.snapshot.console_errors = outcome.console_errors;
+            guard.snapshot.finished_at = Some(now_unix_timestamp());
+            for (k, v) in outcome.extra_metadata {
+                guard.snapshot.metadata.insert(k, v);
+            }
+            if let Some(reason) = outcome.failure_reason {
+                guard
+                    .snapshot
+                    .metadata
+                    .insert("failure_reason".into(), json!(reason));
+            }
+
+            if let Some(reason) = stopped_reason {
+                guard
+                    .snapshot
+                    .metadata
+                    .insert("stop_reason".into(), json!(reason));
+                guard.snapshot.status = JobStatus::Stopped;
+            } else if timed_out {
+                guard.snapshot.status = JobStatus::TimedOut;
+            } else if outcome.override_failed || exit_code != Some(0) {
+                guard.snapshot.status = JobStatus::Failed;
+            } else {
+                guard.snapshot.status = JobStatus::Succeeded;
             }
         });
 
@@ -404,7 +616,6 @@ impl JobSupervisor for LocalTestSupervisor {
             }
         }
 
-        // Wait briefly for the background task to finish killing + auditing
         for _ in 0..50 {
             let guard = entry.lock().await;
             if guard.snapshot.status != JobStatus::Running {

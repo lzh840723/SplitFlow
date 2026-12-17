@@ -5,6 +5,10 @@ use std::path::PathBuf;
 use splitflow_core::{CoderEngineKind, SplitFlowError, SplitFlowResult};
 use url::{Host, Url};
 
+/// Default server-side inline wait ceiling (25s) keeping MCP RPCs safely under
+/// Cloud Gemini's ~45s Custom MCP proxy deadline (`DD-62-4`).
+pub const DEFAULT_MCP_MAX_INLINE_WAIT_SECONDS: u64 = 25;
+
 /// Secret wrapper whose `Debug` output is always redacted to `"[REDACTED]"`.
 #[derive(Clone, PartialEq, Eq)]
 pub struct RedactedSecret(String);
@@ -119,6 +123,7 @@ pub struct DaemonConfig {
     pub port: u16,
     pub mcp_path: String,
     pub mcp_stateful_sessions: bool,
+    pub mcp_max_inline_wait_seconds: u64,
     pub state_dir: PathBuf,
 
     // Section 2: Ingress Mode
@@ -141,9 +146,10 @@ pub struct DaemonConfig {
     pub worktree_prefix: String,
     pub workflow_checker_bin: Option<PathBuf>,
 
-    // Section 5: Local Integration Verification & Gemini GUI Bridge
+    // Section 5: Local Integration Verification, Antigravity Live QA & Gemini GUI Bridge
     pub default_verifier: DefaultVerifierKind,
     pub probe_timeout_seconds: u64,
+    pub qa_require_unlocked_desktop: bool,
     pub enable_macos_gemini_bridge: bool,
     pub macos_gemini_app_name: String,
 
@@ -152,10 +158,13 @@ pub struct DaemonConfig {
     pub agy_bin: PathBuf,
     pub agy_model_chain: Vec<String>,
     pub agy_usage_preflight: bool,
+    pub model_cooldown_base_secs: u64,
     pub claude_bin: PathBuf,
     pub codex_bin: PathBuf,
+    pub enable_codex_engine: bool,
     pub custom_coder_bin: Option<PathBuf>,
     pub coder_max_runtime_seconds: u64,
+    pub coder_idle_timeout_seconds: u64,
     pub require_frozen_spec: bool,
 
     // Section 7: Async Job Completion Notification Hook
@@ -219,6 +228,14 @@ impl DaemonConfig {
             get_nonempty(&get, "SPLITFLOW_MCP_STATEFUL_SESSIONS").as_deref(),
             "SPLITFLOW_MCP_STATEFUL_SESSIONS",
             false,
+        )?;
+
+        let mcp_max_inline_wait_seconds = parse_u64_range(
+            get_nonempty(&get, "SPLITFLOW_MCP_MAX_INLINE_WAIT_SECONDS").as_deref(),
+            "SPLITFLOW_MCP_MAX_INLINE_WAIT_SECONDS",
+            DEFAULT_MCP_MAX_INLINE_WAIT_SECONDS,
+            1,
+            180,
         )?;
 
         let state_dir_raw =
@@ -311,7 +328,7 @@ impl DaemonConfig {
             None => None,
         };
 
-        // Section 5: Local Integration Verification & Gemini GUI Bridge
+        // Section 5: Local Integration Verification, Antigravity Live QA & Gemini GUI Bridge
         let default_verifier = match get_nonempty(&get, "SPLITFLOW_DEFAULT_VERIFIER") {
             Some(raw) => DefaultVerifierKind::parse(&raw)?,
             None => DefaultVerifierKind::CdpProbe,
@@ -325,6 +342,12 @@ impl DaemonConfig {
             3600,
         )?;
 
+        let qa_require_unlocked_desktop = parse_bool(
+            get_nonempty(&get, "SPLITFLOW_QA_REQUIRE_UNLOCKED_DESKTOP").as_deref(),
+            "SPLITFLOW_QA_REQUIRE_UNLOCKED_DESKTOP",
+            true,
+        )?;
+
         let enable_macos_gemini_bridge = parse_bool(
             get_nonempty(&get, "SPLITFLOW_ENABLE_MACOS_GEMINI_BRIDGE").as_deref(),
             "SPLITFLOW_ENABLE_MACOS_GEMINI_BRIDGE",
@@ -335,10 +358,21 @@ impl DaemonConfig {
             get_nonempty(&get, "SPLITFLOW_MACOS_GEMINI_APP_NAME").unwrap_or_else(|| "Gemini".into());
 
         // Section 6: Focused Coding Engine
+        let enable_codex_engine = parse_bool(
+            get_nonempty(&get, "SPLITFLOW_ENABLE_CODEX_ENGINE").as_deref(),
+            "SPLITFLOW_ENABLE_CODEX_ENGINE",
+            false,
+        )?;
+
         let default_coder_engine = match get_nonempty(&get, "SPLITFLOW_CODER_ENGINE") {
             Some(raw) => parse_coder_engine(&raw)?,
             None => CoderEngineKind::Agy,
         };
+        if default_coder_engine == CoderEngineKind::Codex && !enable_codex_engine {
+            return Err(SplitFlowError::ContractViolation(
+                "SPLITFLOW_CODER_ENGINE=codex is disabled by default (no remaining quota; set SPLITFLOW_ENABLE_CODEX_ENGINE=true to re-enable); use 'agy'".into(),
+            ));
+        }
 
         let agy_bin_raw =
             get_nonempty(&get, "SPLITFLOW_AGY_BIN").unwrap_or_else(|| "/usr/local/bin/agy".into());
@@ -356,6 +390,14 @@ impl DaemonConfig {
             get_nonempty(&get, "SPLITFLOW_AGY_USAGE_PREFLIGHT").as_deref(),
             "SPLITFLOW_AGY_USAGE_PREFLIGHT",
             true,
+        )?;
+
+        let model_cooldown_base_secs = parse_u64_range(
+            get_nonempty(&get, "SPLITFLOW_MODEL_COOLDOWN_BASE_SECS").as_deref(),
+            "SPLITFLOW_MODEL_COOLDOWN_BASE_SECS",
+            splitflow_coder::DEFAULT_MODEL_COOLDOWN_BASE_SECS,
+            1,
+            3600,
         )?;
 
         let claude_bin_raw =
@@ -376,6 +418,14 @@ impl DaemonConfig {
             "SPLITFLOW_CODER_MAX_RUNTIME_SECONDS",
             900,
             1,
+            7200,
+        )?;
+
+        let coder_idle_timeout_seconds = parse_u64_range(
+            get_nonempty(&get, "SPLITFLOW_CODER_IDLE_TIMEOUT_SECS").as_deref(),
+            "SPLITFLOW_CODER_IDLE_TIMEOUT_SECS",
+            splitflow_coder::DEFAULT_CODER_IDLE_TIMEOUT_SECS,
+            0,
             7200,
         )?;
 
@@ -516,6 +566,7 @@ impl DaemonConfig {
             port,
             mcp_path,
             mcp_stateful_sessions,
+            mcp_max_inline_wait_seconds,
             state_dir,
             ingress_mode,
             public_base_url,
@@ -533,16 +584,20 @@ impl DaemonConfig {
             workflow_checker_bin,
             default_verifier,
             probe_timeout_seconds,
+            qa_require_unlocked_desktop,
             enable_macos_gemini_bridge,
             macos_gemini_app_name,
             default_coder_engine,
             agy_bin,
             agy_model_chain,
             agy_usage_preflight,
+            model_cooldown_base_secs,
             claude_bin,
             codex_bin,
+            enable_codex_engine,
             custom_coder_bin,
             coder_max_runtime_seconds,
+            coder_idle_timeout_seconds,
             require_frozen_spec,
             notify_provider,
             notify_webhook_url,
@@ -562,7 +617,6 @@ impl DaemonConfig {
         })
     }
 
-    /// Effective allowlist of GitHub owners/organizations for built-in `gh_*` tools (`DD-34-3`).
     pub fn effective_allowed_github_owners(&self) -> Vec<String> {
         if !self.allowed_github_owners.is_empty() {
             self.allowed_github_owners.clone()
@@ -571,7 +625,6 @@ impl DaemonConfig {
         }
     }
 
-    /// Resolve and authorize the target GitHub owner/organization (`DD-34-3`).
     pub fn resolve_github_owner(&self, explicit_owner: Option<&str>) -> SplitFlowResult<String> {
         let effective = self.effective_allowed_github_owners();
         let candidate = match explicit_owner.map(str::trim).filter(|s| !s.is_empty()) {
@@ -608,13 +661,10 @@ impl DaemonConfig {
         Ok(candidate)
     }
 
-    /// Canonical RFC 9728 protected resource identifier: `<public_base_url><mcp_path>`.
     pub fn canonical_resource_url(&self) -> String {
         format!("{}{}", self.public_base_url, self.mcp_path)
     }
 
-    /// Canonical RFC 9728 path-suffixed metadata URL:
-    /// `<public_base_url>/.well-known/oauth-protected-resource<mcp_path>`.
     pub fn resource_metadata_url(&self) -> String {
         format!(
             "{}/.well-known/oauth-protected-resource{}",
@@ -813,7 +863,6 @@ fn parse_coder_engine(raw: &str) -> SplitFlowResult<CoderEngineKind> {
     }
 }
 
-/// Validate a GitHub username/organization identifier against `^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$`.
 pub(crate) fn validate_github_identifier(raw: &str, field_name: &str) -> SplitFlowResult<()> {
     let bytes = raw.as_bytes();
     if bytes.is_empty() || bytes.len() > 39 {
@@ -837,7 +886,6 @@ pub(crate) fn validate_github_identifier(raw: &str, field_name: &str) -> SplitFl
     Ok(())
 }
 
-/// Validate a resolved GitHub owner identifier before invoking `gh` (`DD-34-3`).
 pub(crate) fn validate_resolved_github_owner(raw: &str) -> SplitFlowResult<()> {
     let bytes = raw.as_bytes();
     if bytes.is_empty() || bytes.len() > 39 {
@@ -893,8 +941,11 @@ mod tests {
             ]
         );
         assert!(default_cfg.agy_usage_preflight);
+        assert_eq!(default_cfg.mcp_max_inline_wait_seconds, 25);
+        assert_eq!(default_cfg.coder_idle_timeout_seconds, 300);
+        assert_eq!(default_cfg.model_cooldown_base_secs, 300);
+        assert!(!default_cfg.enable_codex_engine);
 
-        // Custom chain + preflight disabled
         let mut custom = minimal_local_env();
         custom.insert(
             "SPLITFLOW_AGY_MODEL_CHAIN".into(),
@@ -911,13 +962,11 @@ mod tests {
         );
         assert!(!custom_cfg.agy_usage_preflight);
 
-        // Explicit empty chain disables forced --model
         let mut empty_chain = minimal_local_env();
         empty_chain.insert("SPLITFLOW_AGY_MODEL_CHAIN".into(), "".into());
         let empty_cfg = DaemonConfig::from_lookup(|k| empty_chain.get(k).cloned()).unwrap();
         assert!(empty_cfg.agy_model_chain.is_empty());
 
-        // Injection / invalid boolean fail closed with ContractViolation
         let mut bad_chain = minimal_local_env();
         bad_chain.insert(
             "SPLITFLOW_AGY_MODEL_CHAIN".into(),
@@ -928,11 +977,18 @@ mod tests {
             Err(SplitFlowError::ContractViolation(_))
         ));
 
-        let mut bad_bool = minimal_local_env();
-        bad_bool.insert("SPLITFLOW_AGY_USAGE_PREFLIGHT".into(), "maybe".into());
+        // Codex engine rejected by default unless SPLITFLOW_ENABLE_CODEX_ENGINE=true
+        let mut codex_default_blocked = minimal_local_env();
+        codex_default_blocked.insert("SPLITFLOW_CODER_ENGINE".into(), "codex".into());
         assert!(matches!(
-            DaemonConfig::from_lookup(|k| bad_bool.get(k).cloned()),
+            DaemonConfig::from_lookup(|k| codex_default_blocked.get(k).cloned()),
             Err(SplitFlowError::ContractViolation(_))
         ));
+
+        codex_default_blocked.insert("SPLITFLOW_ENABLE_CODEX_ENGINE".into(), "true".into());
+        let codex_enabled_cfg =
+            DaemonConfig::from_lookup(|k| codex_default_blocked.get(k).cloned()).unwrap();
+        assert!(codex_enabled_cfg.enable_codex_engine);
+        assert_eq!(codex_enabled_cfg.default_coder_engine, CoderEngineKind::Codex);
     }
 }

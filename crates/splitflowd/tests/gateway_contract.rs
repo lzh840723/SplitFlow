@@ -10,6 +10,7 @@ use base64::Engine;
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, ORIGIN};
 use reqwest::{Client, Response};
 use serde_json::{json, Value};
+use splitflow_coder::AgyQaSpec;
 use splitflow_core::{
     AppRuntimeKind, AuthGuardAdapter, CoderEngineAdapter, CoderEngineKind, CoderTaskSpec,
     GuiPlaybookSpec, IntegrationProbeSpec, JobSnapshot, JobStatus, JobSupervisor,
@@ -17,7 +18,8 @@ use splitflow_core::{
     SplitFlowResult, WorkspaceInspection, WorkspaceManagerAdapter, WorktreeContext,
 };
 use splitflowd::{
-    serve_gateway_with_shutdown, CoderEngineKey, DaemonConfig, GatewayAdapters, ShutdownHook,
+    serve_gateway_with_shutdown, AgyQaVerifierAdapter, CoderEngineKey, DaemonConfig,
+    GatewayAdapters, ShutdownHook, DEFAULT_QA_BRANCH, DEFAULT_QA_WORKTREE_ISSUE_NUMBER,
 };
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -212,6 +214,39 @@ impl LocalVerifierAdapter for MockVerifier {
     async fn dispatch_gui_playbook(&self, spec: GuiPlaybookSpec) -> SplitFlowResult<String> {
         self.gui_calls.lock().unwrap().push(spec);
         Ok(self.next_id("gui-job-1"))
+    }
+}
+
+struct MockAgyQaVerifier {
+    next_job_ids: Mutex<Vec<String>>,
+    qa_calls: Mutex<Vec<AgyQaSpec>>,
+}
+
+impl MockAgyQaVerifier {
+    fn new(job_ids: Vec<&str>) -> Self {
+        let mut ids: Vec<String> = job_ids.into_iter().map(ToOwned::to_owned).collect();
+        ids.reverse();
+        Self {
+            next_job_ids: Mutex::new(ids),
+            qa_calls: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+#[async_trait]
+impl AgyQaVerifierAdapter for MockAgyQaVerifier {
+    fn verifier_name(&self) -> &'static str {
+        "agy_live_qa"
+    }
+
+    async fn dispatch_agy_qa(&self, spec: AgyQaSpec) -> SplitFlowResult<String> {
+        self.qa_calls.lock().unwrap().push(spec);
+        Ok(self
+            .next_job_ids
+            .lock()
+            .unwrap()
+            .pop()
+            .unwrap_or_else(|| "job-qa-1".into()))
     }
 }
 
@@ -449,6 +484,7 @@ struct TestServer {
     workspace: Arc<MockWorkspaceManager>,
     probe_verifier: Arc<MockVerifier>,
     gui_verifier: Arc<MockVerifier>,
+    agy_qa_verifier: Arc<MockAgyQaVerifier>,
     agy_coder: Arc<MockCoderEngine>,
     supervisor: Arc<MockJobSupervisor>,
     shutdown_hook: Arc<MockShutdownHook>,
@@ -465,6 +501,7 @@ impl TestServer {
             "macos_gemini_gui",
             vec!["job-gui-1"],
         ));
+        let agy_qa_verifier = Arc::new(MockAgyQaVerifier::new(vec!["job-qa-1", "job-qa-2"]));
         let agy_coder = Arc::new(MockCoderEngine::new(
             CoderEngineKind::Agy,
             vec!["job-running", "job-done"],
@@ -482,8 +519,10 @@ impl TestServer {
         let adapters = GatewayAdapters {
             auth_guard,
             workspace_manager: Arc::clone(&workspace) as Arc<dyn WorkspaceManagerAdapter>,
+            qa_workspace_manager: None,
             probe_verifier: Arc::clone(&probe_verifier) as Arc<dyn LocalVerifierAdapter>,
             gui_verifier: Arc::clone(&gui_verifier) as Arc<dyn LocalVerifierAdapter>,
+            agy_qa_verifier: Some(Arc::clone(&agy_qa_verifier) as Arc<dyn AgyQaVerifierAdapter>),
             coder_engines,
             job_supervisor: Arc::clone(&supervisor) as Arc<dyn JobSupervisor>,
             notification_hook: Arc::new(MockNotificationHook),
@@ -514,6 +553,7 @@ impl TestServer {
             workspace,
             probe_verifier,
             gui_verifier,
+            agy_qa_verifier,
             agy_coder,
             supervisor,
             shutdown_hook,
@@ -923,7 +963,7 @@ async fn tc_06_tools_list_matches_frozen_contract_schema_1_to_1() {
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", schema_path.display()));
     let contract_json: Value = serde_json::from_str(&contract_raw).unwrap();
     let expected_tools = contract_json["tools"].as_array().unwrap();
-    assert_eq!(expected_tools.len(), 8);
+    assert_eq!(expected_tools.len(), 9);
 
     let env = full_env_map();
     let cfg = DaemonConfig::from_lookup(|k| env.get(k).cloned()).unwrap();
@@ -946,7 +986,7 @@ async fn tc_06_tools_list_matches_frozen_contract_schema_1_to_1() {
     let actual_tools = resp["result"]["tools"]
         .as_array()
         .expect("tools/list must return result.tools array");
-    assert_eq!(actual_tools.len(), 8);
+    assert_eq!(actual_tools.len(), 9);
 
     let expected_names: BTreeSet<&str> = expected_tools
         .iter()
@@ -1683,7 +1723,7 @@ async fn tc_34_01_initialize_returns_workflow_instructions() {
 }
 
 // ---------------------------------------------------------------------------
-// TC-34-02: Backward-Compatible 8 Core Tools + poll_job.wait_seconds Schema
+// TC-34-02 / TC-62-08: 9 Core Tools + poll_job.wait_seconds Schema
 // ---------------------------------------------------------------------------
 #[tokio::test]
 async fn tc_34_02_default_config_exposes_8_core_tools_with_wait_seconds() {
@@ -1708,7 +1748,7 @@ async fn tc_34_02_default_config_exposes_8_core_tools_with_wait_seconds() {
     assert_eq!(status, 200);
 
     let tools = resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 8);
+    assert_eq!(tools.len(), 9);
 
     let poll_tool = tools
         .iter()
@@ -1930,7 +1970,7 @@ fn tc_34_04_builtin_github_config_fail_closed_and_owner_resolution() {
 }
 
 // ---------------------------------------------------------------------------
-// TC-38-05: SPLITFLOW_MCP_INSTRUCTIONS Budget, Stage 4a/4b & 1:1 Schema Parity
+// TC-38-05 / TC-62-08: SPLITFLOW_MCP_INSTRUCTIONS Budget, Stage 4a/4b & 9-Tool Parity
 // ---------------------------------------------------------------------------
 #[tokio::test]
 async fn tc_38_05_mcp_instructions_budget_tokens_and_tool_description_parity() {
@@ -1946,7 +1986,7 @@ async fn tc_38_05_mcp_instructions_budget_tokens_and_tool_description_parity() {
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", schema_path.display()));
     let contract_json: Value = serde_json::from_str(&contract_raw).unwrap();
     let expected_tools = contract_json["tools"].as_array().unwrap();
-    assert_eq!(expected_tools.len(), 8);
+    assert_eq!(expected_tools.len(), 9);
 
     let env = full_env_map();
     let cfg = DaemonConfig::from_lookup(|k| env.get(k).cloned()).unwrap();
@@ -1961,7 +2001,8 @@ async fn tc_38_05_mcp_instructions_budget_tokens_and_tool_description_parity() {
     for token in [
         "Stage 4a",
         "Stage 4b",
-        "wait_seconds=120",
+        "dispatch_agy_qa",
+        "wait_seconds=25",
         "gh_pr_wait_review",
         "dplan",
         "dtask",
@@ -1993,7 +2034,7 @@ async fn tc_38_05_mcp_instructions_budget_tokens_and_tool_description_parity() {
     let actual_tools = resp["result"]["tools"]
         .as_array()
         .expect("tools/list must return tools array");
-    assert_eq!(actual_tools.len(), 8);
+    assert_eq!(actual_tools.len(), 9);
 
     let actual_by_name: BTreeMap<&str, &Value> = actual_tools
         .iter()
@@ -2013,7 +2054,7 @@ async fn tc_38_05_mcp_instructions_budget_tokens_and_tool_description_parity() {
 }
 
 // ---------------------------------------------------------------------------
-// TC-38-06: Repository SKILL.md & .splitflow/probe.json Contract Assertions
+// TC-38-06 / TC-62-08: Repository SKILL.md & .splitflow/probe.json Contract Assertions
 // ---------------------------------------------------------------------------
 #[test]
 fn tc_38_06_skill_md_and_probe_json_contract_assertions() {
@@ -2034,6 +2075,7 @@ fn tc_38_06_skill_md_and_probe_json_contract_assertions() {
         "DAccept",
         "dclose",
         "dispatch_coder_job",
+        "dispatch_agy_qa",
         "pnpm verify:release",
         "cargo test --workspace",
         "Stage 4a",
@@ -2398,7 +2440,7 @@ async fn tc_39_05_poll_job_blocks_symlink_cross_job_and_non_png_screenshots() {
 }
 
 // ---------------------------------------------------------------------------
-// TC-39-06: 1:1 Schema Parity, Instructions Budget & SKILL.md Stage 4b Sync
+// TC-39-06 / TC-62-08: 1:1 Schema Parity, Instructions Budget & SKILL.md Sync
 // ---------------------------------------------------------------------------
 #[tokio::test]
 async fn tc_39_06_schema_parity_instructions_and_skill_md_stage4b_visual_contract() {
@@ -2410,8 +2452,9 @@ async fn tc_39_06_schema_parity_instructions_and_skill_md_stage4b_visual_contrac
     for token in [
         "Stage 4a",
         "Stage 4b",
+        "dispatch_agy_qa",
         "include_screenshots",
-        "wait_seconds=120",
+        "wait_seconds=25",
         "gh_pr_wait_review",
         "allowed_paths",
         "gh_*",
@@ -2497,18 +2540,30 @@ async fn tc_39_06_schema_parity_instructions_and_skill_md_stage4b_visual_contrac
 
     let skill_md =
         std::fs::read_to_string(repo_root.join("skills/splitflow-orchestrator/SKILL.md")).unwrap();
-    for token in ["steps", "include_screenshots=true", "ImageContent", "Stage 4b"] {
+    for token in [
+        "steps",
+        "dispatch_agy_qa",
+        "include_screenshots=true",
+        "ImageContent",
+        "Stage 4b",
+    ] {
         assert!(
             skill_md.contains(token),
-            "SKILL.md missing required Issue #39 token '{token}'"
+            "SKILL.md missing required token '{token}'"
         );
     }
 
     let readme_md = std::fs::read_to_string(repo_root.join("README.md")).unwrap();
-    for token in ["steps", "include_screenshots=true", "ImageContent", "Stage 4b"] {
+    for token in [
+        "steps",
+        "dispatch_agy_qa",
+        "include_screenshots=true",
+        "ImageContent",
+        "Stage 4b",
+    ] {
         assert!(
             readme_md.contains(token),
-            "README.md missing required Issue #39 token '{token}'"
+            "README.md missing required token '{token}'"
         );
     }
 
@@ -3578,6 +3633,360 @@ async fn tc_59_07_mcp_tauri_headless_instances_forwarding_and_schema_parity() {
             }),
         )
         .await;
+
+    server.shutdown().await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// TC-62-07: Server-Side Inline Wait Clamp, Codex Disablement & dispatch_agy_qa Contract
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn tc_62_07_mcp_inline_wait_clamp_codex_disabled_and_dispatch_agy_qa_contract() {
+    let mut env = full_env_map();
+    env.insert("SPLITFLOW_MCP_MAX_INLINE_WAIT_SECONDS".into(), "1".into());
+    let cfg = DaemonConfig::from_lookup(|k| env.get(k).cloned()).unwrap();
+    assert_eq!(cfg.mcp_max_inline_wait_seconds, 1);
+    assert!(!cfg.enable_codex_engine);
+
+    let server = TestServer::spawn(cfg, Arc::new(MockAuthGuard::default_users())).await;
+    let (session_id, _) = server.mcp_initialize("tok-lzh").await;
+
+    // 1. poll_job(wait_seconds=120) is clamped server-side to 1s without wire error
+    server
+        .supervisor
+        .set_status("job-long-62", JobStatus::Running);
+    let started = std::time::Instant::now();
+    let (status_clamp, resp_clamp) = server
+        .mcp_rpc(
+            "tok-lzh",
+            &session_id,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 62070,
+                "method": "tools/call",
+                "params": {
+                    "name": "poll_job",
+                    "arguments": {
+                        "job_id": "job-long-62",
+                        "wait_seconds": 120
+                    }
+                }
+            }),
+        )
+        .await;
+    let elapsed = started.elapsed();
+    assert_eq!(status_clamp, 200);
+    assert_ne!(resp_clamp["result"]["isError"], json!(true));
+    assert!(
+        elapsed < Duration::from_millis(2500),
+        "clamped poll_job(120 -> 1s) must return within 2.5s, took {elapsed:?}"
+    );
+    let snap_clamp: Value =
+        serde_json::from_str(resp_clamp["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap();
+    assert_eq!(snap_clamp["status"], json!("RUNNING"));
+    assert_eq!(
+        snap_clamp["metadata"]["wait_clamped_to_seconds"],
+        json!(1)
+    );
+
+    // 2. engine="codex" is rejected by default with structured Unsupported domain error
+    let (status_codex, resp_codex) = server
+        .mcp_rpc(
+            "tok-lzh",
+            &session_id,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 62071,
+                "method": "tools/call",
+                "params": {
+                    "name": "dispatch_coder_job",
+                    "arguments": {
+                        "repo": "SplitFlow",
+                        "issue_number": 62,
+                        "engine": "codex",
+                        "spec_path": "docs/design/issue-62/design.md",
+                        "allowed_paths": ["crates/splitflowd"],
+                        "instruction": "Should be blocked"
+                    }
+                }
+            }),
+        )
+        .await;
+    assert_eq!(status_codex, 200);
+    assert_eq!(resp_codex["result"]["isError"], json!(true));
+    let codex_err: Value =
+        serde_json::from_str(resp_codex["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap();
+    assert_eq!(codex_err["error"], json!("unsupported"));
+    assert!(server.agy_coder.calls.lock().unwrap().is_empty());
+
+    // 3. dispatch_agy_qa rejects flag-injection model_hint / invalid branch with -32602
+    for (idx, bad_args) in [
+        json!({
+            "repo": "SplitFlow",
+            "test_playbook": "Launch app",
+            "model_hint": "--evil-flag"
+        }),
+        json!({
+            "repo": "SplitFlow",
+            "test_playbook": "Launch app",
+            "branch": "-bad-branch"
+        }),
+        json!({
+            "repo": "SplitFlow",
+            "test_playbook": "   "
+        }),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (_, bad_qa) = server
+            .mcp_rpc(
+                "tok-lzh",
+                &session_id,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 62072 + idx,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "dispatch_agy_qa",
+                        "arguments": bad_args
+                    }
+                }),
+            )
+            .await;
+        assert_eq!(
+            bad_qa["error"]["code"],
+            json!(-32602),
+            "bad dispatch_agy_qa case #{idx} must return -32602: {bad_qa}"
+        );
+    }
+    assert!(server.agy_qa_verifier.qa_calls.lock().unwrap().is_empty());
+
+    // 4. dispatch_agy_qa without issue_number auto-prepares slot 999999 & forwards AgyQaSpec
+    server
+        .supervisor
+        .set_status("job-qa-1", JobStatus::Succeeded);
+    let (_, ok_qa) = server
+        .mcp_rpc(
+            "tok-lzh",
+            &session_id,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 62079,
+                "method": "tools/call",
+                "params": {
+                    "name": "dispatch_agy_qa",
+                    "arguments": {
+                        "repo": "SplitFlow",
+                        "test_playbook": "Launch real Tauri app and verify audio deck",
+                        "model_hint": "gemini-4-neon-high"
+                    }
+                }
+            }),
+        )
+        .await;
+    assert_ne!(ok_qa["result"]["isError"], json!(true));
+    let qa_payload: Value =
+        serde_json::from_str(ok_qa["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        qa_payload,
+        json!({
+            "job_id": "job-qa-1",
+            "verifier": "agy_live_qa",
+            "status": "QUEUED"
+        })
+    );
+
+    assert_eq!(
+        *server.workspace.prepare_calls.lock().unwrap(),
+        vec![PrepareCall {
+            repo: "SplitFlow".into(),
+            issue_number: DEFAULT_QA_WORKTREE_ISSUE_NUMBER,
+            branch: DEFAULT_QA_BRANCH.into(),
+            install_deps: true,
+        }]
+    );
+    let qa_calls = server.agy_qa_verifier.qa_calls.lock().unwrap();
+    assert_eq!(qa_calls.len(), 1);
+    assert_eq!(
+        qa_calls[0].worktree.issue_number,
+        DEFAULT_QA_WORKTREE_ISSUE_NUMBER
+    );
+    assert_eq!(qa_calls[0].worktree.branch_name, DEFAULT_QA_BRANCH);
+    assert_eq!(
+        qa_calls[0].model_hint.as_deref(),
+        Some("gemini-4-neon-high")
+    );
+    drop(qa_calls);
+
+    // Poll job-qa-1 to evict before shutdown
+    let _ = server
+        .mcp_rpc(
+            "tok-lzh",
+            &session_id,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 62080,
+                "method": "tools/call",
+                "params": {
+                    "name": "poll_job",
+                    "arguments": { "job_id": "job-qa-1" }
+                }
+            }),
+        )
+        .await;
+
+    // 5. Verify wait_seconds=181 still returns -32602 and inline wait clamping works across
+    //    dispatch_agy_qa, run_integration_probe, and dispatch_coder_job (`TC-62-07` / `DR-62-04`)
+    let (_, bad_wait) = server
+        .mcp_rpc(
+            "tok-lzh",
+            &session_id,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 62081,
+                "method": "tools/call",
+                "params": {
+                    "name": "poll_job",
+                    "arguments": { "job_id": "job-long-62", "wait_seconds": 181 }
+                }
+            }),
+        )
+        .await;
+    assert_eq!(bad_wait["error"]["code"], json!(-32602));
+
+    // Prepare issue 62 worktree once for inline-wait clamp checks on probe & coder
+    let (_, _) = server
+        .mcp_rpc(
+            "tok-lzh",
+            &session_id,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 62082,
+                "method": "tools/call",
+                "params": {
+                    "name": "workspace_prepare",
+                    "arguments": { "repo": "SplitFlow", "issue_number": 62, "branch": "feat/62-clamp" }
+                }
+            }),
+        )
+        .await;
+
+    server.supervisor.set_status("job-qa-2", JobStatus::Running);
+    let t_qa = std::time::Instant::now();
+    let (_, qa_clamped) = server
+        .mcp_rpc(
+            "tok-lzh",
+            &session_id,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 62083,
+                "method": "tools/call",
+                "params": {
+                    "name": "dispatch_agy_qa",
+                    "arguments": {
+                        "repo": "SplitFlow",
+                        "test_playbook": "Clamp test",
+                        "wait_seconds": 120
+                    }
+                }
+            }),
+        )
+        .await;
+    assert!(t_qa.elapsed() < Duration::from_millis(2500));
+    let qa_snap: Value =
+        serde_json::from_str(qa_clamped["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(qa_snap["metadata"]["wait_clamped_to_seconds"], json!(1));
+
+    server
+        .supervisor
+        .set_status("job-probe-1", JobStatus::Running);
+    let t_probe = std::time::Instant::now();
+    let (_, probe_clamped) = server
+        .mcp_rpc(
+            "tok-lzh",
+            &session_id,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 62084,
+                "method": "tools/call",
+                "params": {
+                    "name": "run_integration_probe",
+                    "arguments": {
+                        "repo": "SplitFlow",
+                        "issue_number": 62,
+                        "runtime_kind": "cli",
+                        "wait_seconds": 120
+                    }
+                }
+            }),
+        )
+        .await;
+    assert!(t_probe.elapsed() < Duration::from_millis(2500));
+    let probe_snap: Value = serde_json::from_str(
+        probe_clamped["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(probe_snap["metadata"]["wait_clamped_to_seconds"], json!(1));
+
+    server
+        .supervisor
+        .set_status("job-running", JobStatus::Running);
+    let t_coder = std::time::Instant::now();
+    let (_, coder_clamped) = server
+        .mcp_rpc(
+            "tok-lzh",
+            &session_id,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 62085,
+                "method": "tools/call",
+                "params": {
+                    "name": "dispatch_coder_job",
+                    "arguments": {
+                        "repo": "SplitFlow",
+                        "issue_number": 62,
+                        "spec_path": "docs/design/issue-62/design.md",
+                        "allowed_paths": ["crates/splitflowd"],
+                        "instruction": "Clamp test",
+                        "wait_seconds": 120
+                    }
+                }
+            }),
+        )
+        .await;
+    assert!(t_coder.elapsed() < Duration::from_millis(2500));
+    let coder_snap: Value = serde_json::from_str(
+        coder_clamped["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(coder_snap["metadata"]["wait_clamped_to_seconds"], json!(1));
+
+    // Mark clamped mock jobs terminal & poll so shutdown sees 0 active jobs
+    for (idx, jid) in ["job-qa-2", "job-probe-1", "job-running"]
+        .into_iter()
+        .enumerate()
+    {
+        server.supervisor.set_status(jid, JobStatus::Succeeded);
+        let _ = server
+            .mcp_rpc(
+                "tok-lzh",
+                &session_id,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 62086 + idx,
+                    "method": "tools/call",
+                    "params": { "name": "poll_job", "arguments": { "job_id": jid } }
+                }),
+            )
+            .await;
+    }
 
     server.shutdown().await.unwrap();
 }
