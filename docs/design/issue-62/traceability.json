@@ -1,0 +1,31 @@
+{
+  "issue": 62,
+  "related_issues": [52, 54],
+  "title": "Local Antigravity Live-App QA Delegation (dispatch_agy_qa), Persistent 429 Model Cooldown Ledger (#54), Sliding Idle Watchdog (#52), and MCP Inline-Wait Clamp",
+  "requirements": [
+    {
+      "req_id": "REQ-62-1",
+      "summary": "Delegate live app launch, foreground walkthrough, screenshot capture, and structured bug report to local Mac Antigravity (agy) without prior target-repo code modification or dplan ceremony, enforcing read-only source purity and returning inline MCP ImageContent screenshots.",
+      "design_decisions": ["DD-62-1"],
+      "test_cases": ["TC-62-05", "TC-62-06"]
+    },
+    {
+      "req_id": "REQ-62-2",
+      "summary": "Persist 429 / quota cooldowns across jobs and restarts (model_cooldowns.json, 0o600 atomic write, Resets in XhYmZs & agy 1.5.32 usage --json remaining_fraction/reset_time parsing, O(1) preflight skip, earliest-expiry fail-open, success reset) and disable codex by default.",
+      "design_decisions": ["DD-62-2"],
+      "test_cases": ["TC-62-02", "TC-62-03"]
+    },
+    {
+      "req_id": "REQ-62-3",
+      "summary": "Prevent headless agy silent hangs via non-interactive CLI flags (--dangerously-skip-permissions --disable-slash-commands), Antigravity stream-json event visibility, live raw_output_bytes/last_activity_at telemetry, and sliding idle_timeout + max_runtime watchdog (#52).",
+      "design_decisions": ["DD-62-3"],
+      "test_cases": ["TC-62-01", "TC-62-04"]
+    },
+    {
+      "req_id": "REQ-62-4",
+      "summary": "Clamp server-side MCP inline wait durations to SPLITFLOW_MCP_MAX_INLINE_WAIT_SECONDS (default 25s) below Cloud Gemini's ~45s gateway deadline while maintaining 1:1 9-tool JSON Schema & <=1200-byte instructions parity.",
+      "design_decisions": ["DD-62-4"],
+      "test_cases": ["TC-62-07", "TC-62-08"]
+    }
+  ]
+}
