@@ -3935,7 +3935,7 @@ async fn tc_62_07_mcp_inline_wait_clamp_codex_disabled_and_dispatch_agy_qa_contr
 
     server
         .supervisor
-        .set_status("job-coder-1", JobStatus::Running);
+        .set_status("job-running", JobStatus::Running);
     let t_coder = std::time::Instant::now();
     let (_, coder_clamped) = server
         .mcp_rpc(
@@ -3969,7 +3969,7 @@ async fn tc_62_07_mcp_inline_wait_clamp_codex_disabled_and_dispatch_agy_qa_contr
     assert_eq!(coder_snap["metadata"]["wait_clamped_to_seconds"], json!(1));
 
     // Mark clamped mock jobs terminal & poll so shutdown sees 0 active jobs
-    for (idx, jid) in ["job-qa-2", "job-probe-1", "job-coder-1"]
+    for (idx, jid) in ["job-qa-2", "job-probe-1", "job-running"]
         .into_iter()
         .enumerate()
     {
