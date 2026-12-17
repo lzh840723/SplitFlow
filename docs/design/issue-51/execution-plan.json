@@ -1,0 +1,86 @@
+{
+  "schema_version": 1,
+  "issue": 51,
+  "repo": "lzh840723/SplitFlow",
+  "base_commit": "46198c46cdf8a9e2922f0538803fd4c21c9377ff",
+  "units": [
+    {
+      "id": "U-51-01",
+      "parent_unit_id": null,
+      "task_kind": "bounded",
+      "risk": "medium",
+      "requirements": [
+        "REQ-51-01",
+        "REQ-51-02",
+        "REQ-51-03",
+        "REQ-51-04"
+      ],
+      "designs": [
+        "DD-51-01",
+        "DD-51-02",
+        "DD-51-03",
+        "DD-51-04"
+      ],
+      "tests": [
+        "TC-51-01",
+        "TC-51-02",
+        "TC-51-03",
+        "TC-51-04",
+        "TC-51-05"
+      ],
+      "inputs": [
+        "crates/splitflow-verifier-cdp/src/launcher.rs",
+        "crates/splitflow-verifier-cdp/src/cdp_client.rs",
+        "crates/splitflow-verifier-cdp/src/process_guard.rs",
+        "crates/splitflow-verifier-cdp/src/verifier.rs",
+        "crates/splitflow-verifier-cdp/src/lib.rs",
+        "docs/design/issue-51/design.md",
+        "docs/design/issue-51/test-design.md"
+      ],
+      "outputs": [
+        "crates/splitflow-verifier-cdp/src/launcher.rs",
+        "crates/splitflow-verifier-cdp/src/cdp_client.rs",
+        "crates/splitflow-verifier-cdp/src/process_guard.rs",
+        "crates/splitflow-verifier-cdp/src/verifier.rs",
+        "crates/splitflow-verifier-cdp/src/lib.rs"
+      ],
+      "read_paths": [
+        "Cargo.toml",
+        "crates/splitflow-core/src/",
+        "crates/splitflow-verifier-cdp/src/",
+        "docs/design/issue-51/"
+      ],
+      "write_paths": [
+        "crates/splitflow-verifier-cdp/src/launcher.rs",
+        "crates/splitflow-verifier-cdp/src/cdp_client.rs",
+        "crates/splitflow-verifier-cdp/src/process_guard.rs",
+        "crates/splitflow-verifier-cdp/src/verifier.rs",
+        "crates/splitflow-verifier-cdp/src/lib.rs"
+      ],
+      "allowed_paths": [
+        "crates/splitflow-verifier-cdp/src/launcher.rs",
+        "crates/splitflow-verifier-cdp/src/cdp_client.rs",
+        "crates/splitflow-verifier-cdp/src/process_guard.rs",
+        "crates/splitflow-verifier-cdp/src/verifier.rs",
+        "crates/splitflow-verifier-cdp/src/lib.rs"
+      ],
+      "oracle": "Managed Chromium and Electron CDP probes launch by default with --remote-debugging-port=0 --remote-debugging-address=127.0.0.1 and isolated profile_dir (cleaning stale DevToolsActivePort), parse and validate DevToolsActivePort + strict ws://127.0.0.1:<port>/... consistency, preserve {cdp_port} and fixed-port custom start_command compatibility, execute Browser.close with a 400ms graceful exit window falling back to ProcessGroupGuard SIGTERM/SIGKILL + scratch cleanup, and pass cargo test --workspace with zero regressions.",
+      "oracle_command": [
+        "cargo",
+        "test",
+        "--workspace"
+      ],
+      "starting_evidence": "launcher.rs currently calls allocate_ephemeral_loopback_port() before spawning Chromium/Electron (TOCTOU race) and verifier.rs immediately sends SIGTERM via ProcessGroupGuard::shutdown without attempting CDP Browser.close.",
+      "completion_conditions": [
+        "TC-51-01..05 all pass",
+        "cargo test -p splitflow-verifier-cdp exits 0 with 0 warnings",
+        "cargo test --workspace exits 0"
+      ],
+      "depends_on": [],
+      "exclusive_resources": [
+        "cargo-workspace"
+      ],
+      "status": "pending"
+    }
+  ]
+}
