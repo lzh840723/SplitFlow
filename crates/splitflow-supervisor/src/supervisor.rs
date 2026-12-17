@@ -1303,7 +1303,6 @@ async fn pump_stream<R: AsyncRead + Unpin>(
             if let Some(text) = to_write {
                 let mut guard = writer.lock().await;
                 let _ = guard.write_all(text.as_bytes()).await;
-                let _ = guard.flush().await;
             }
         }
 
