@@ -1,0 +1,63 @@
+{
+  "schema_version": 1,
+  "issue": 64,
+  "repo": "lzh840723/SplitFlow",
+  "base_commit": "e2fd0f3490062c5e2cf54ed128da29d6daed2846",
+  "units": [
+    {
+      "id": "U-64-01",
+      "parent_unit_id": null,
+      "task_kind": "bounded",
+      "risk": "medium",
+      "requirements": ["REQ-64-01", "REQ-64-02", "REQ-64-03", "REQ-64-04"],
+      "designs": ["DD-64-01", "DD-64-02", "DD-64-03", "DD-64-04"],
+      "tests": ["TC-64-01", "TC-64-02", "TC-64-03", "TC-64-04"],
+      "inputs": [
+        "Cargo.toml",
+        "crates/splitflow-verifier-cdp/src/tauri_driver.rs",
+        "docs/design/issue-64/design.md",
+        "docs/design/issue-64/test-design.md"
+      ],
+      "outputs": [
+        "Cargo.toml",
+        "Cargo.lock",
+        "crates/splitflow-tauri-qa/Cargo.toml",
+        "crates/splitflow-tauri-qa/src/lib.rs",
+        "crates/splitflow-tauri-qa/src/protocol.rs",
+        "crates/splitflow-tauri-qa/src/init_script.rs",
+        "crates/splitflow-tauri-qa/src/macos_capture.rs",
+        "crates/splitflow-tauri-qa/tests/verifier_interop.rs",
+        "README.md"
+      ],
+      "read_paths": [
+        "Cargo.toml",
+        "crates/splitflow-verifier-cdp/src/tauri_driver.rs",
+        "README.md"
+      ],
+      "write_paths": [
+        "Cargo.toml",
+        "Cargo.lock",
+        "crates/splitflow-tauri-qa/",
+        "README.md"
+      ],
+      "allowed_paths": [
+        "Cargo.toml",
+        "Cargo.lock",
+        "crates/splitflow-tauri-qa/",
+        "crates/splitflow-verifier-cdp/src/tauri_driver.rs",
+        "README.md"
+      ],
+      "oracle": "crates/splitflow-tauri-qa compiles cleanly in both debug and release modes on macOS with WKWebView takeSnapshot + screencapture fallback, implements /__splitflow/v1/{health,exec,screenshot} + authenticated loopback /_internal/* callbacks compatible with splitflow-verifier-cdp::TauriDriverSession, and both cargo test --workspace and cargo check -p splitflow-tauri-qa --release exit 0.",
+      "oracle_command": ["cargo", "test", "--workspace"],
+      "starting_evidence": "SplitFlow#59 landed client protocol in tauri_driver.rs; no reusable Tauri 2 plugin crate exists yet",
+      "completion_conditions": [
+        "TC-64-01..04 pass",
+        "cargo test --workspace exits 0",
+        "cargo check -p splitflow-tauri-qa --release exits 0"
+      ],
+      "depends_on": [],
+      "exclusive_resources": ["cargo-workspace"],
+      "status": "pending"
+    }
+  ]
+}
