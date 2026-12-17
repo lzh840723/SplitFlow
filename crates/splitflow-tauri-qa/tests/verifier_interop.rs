@@ -251,6 +251,10 @@ async fn tc_64_02_http_protocol_auth_cors_errors_timeouts_and_keepalive_reuse() 
     assert!(opt.starts_with("HTTP/1.1 204 "), "got: {opt}");
     assert!(opt.contains("Access-Control-Allow-Origin: *"));
     assert!(opt.to_ascii_lowercase().contains("x-splitflow-internal-token"));
+    assert!(
+        !opt.to_ascii_lowercase().contains("content-length:"),
+        "204 No Content must omit Content-Length per RFC 9110"
+    );
 
     let bad_int = post_internal(port, "wrong-secret", "heartbeat", &json!({ "label": "deck main" }));
     assert!(bad_int.starts_with("HTTP/1.1 401 "), "got: {bad_int}");

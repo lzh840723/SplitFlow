@@ -200,15 +200,51 @@ pub fn build_init_script(port: u16, internal_secret: &str) -> String {
   }};
   window.__SPLITFLOW_QA__ = qaObj;
 
-  // 3. DOM-ready heartbeat
-  var heartbeatSent = false;
+  // 3. DOM-ready heartbeat with bounded retry on transient network error
+  var heartbeatAcked = false;
+  var heartbeatInFlight = false;
+  var heartbeatAttempts = 0;
   function sendHeartbeat() {{
-    if (heartbeatSent) return;
-    heartbeatSent = true;
-    postInternal('heartbeat', {{
-      label: currentWindowLabel(),
-      url: String(window.location && window.location.href ? window.location.href : '')
-    }});
+    if (heartbeatAcked || heartbeatInFlight || heartbeatAttempts >= 10) return;
+    heartbeatInFlight = true;
+    heartbeatAttempts++;
+    try {{
+      var body = JSON.stringify({{
+        label: currentWindowLabel(),
+        url: String(window.location && window.location.href ? window.location.href : '')
+      }});
+      if (typeof window.fetch === 'function') {{
+        window
+          .fetch(BASE_URL + '/heartbeat', {{
+            method: 'POST',
+            mode: 'cors',
+            credentials: 'omit',
+            headers: {{
+              'Content-Type': 'application/json',
+              'X-Splitflow-Internal-Token': INTERNAL_SECRET
+            }},
+            body: body
+          }})
+          .then(function (resp) {{
+            heartbeatInFlight = false;
+            if (resp && resp.ok) {{
+              heartbeatAcked = true;
+            }} else if (heartbeatAttempts < 10) {{
+              window.setTimeout(sendHeartbeat, 200);
+            }}
+          }})
+          .catch(function () {{
+            heartbeatInFlight = false;
+            if (heartbeatAttempts < 10) {{
+              window.setTimeout(sendHeartbeat, 200);
+            }}
+          }});
+      }} else {{
+        heartbeatInFlight = false;
+      }}
+    }} catch (_) {{
+      heartbeatInFlight = false;
+    }}
   }}
 
   if (typeof document !== 'undefined' && document.readyState !== 'loading') {{
@@ -270,7 +306,7 @@ pub fn build_call_fn_script(
     }} catch (_) {{}}
   }}
   try {{
-    var __fn = new Function('return (' + {fn_decl_json} + ')')();
+    var __fn = new Function('return (' + {fn_decl_json} + '\n)')();
     if (typeof __fn !== 'function') {{
       throw new TypeError('call_fn fn_decl did not evaluate to a function');
     }}
@@ -338,9 +374,9 @@ pub fn build_eval_script(port: u16, internal_secret: &str, req_id: u64, expressi
   try {{
     var __runner;
     try {{
-      __runner = new Function('return (async () => {{ return (' + __expr + '); }})()');
+      __runner = new Function('return (async () => {{ return (' + __expr + '\n); }})()');
     }} catch (_syntaxErr) {{
-      __runner = new Function('return (async () => {{ ' + __expr + ' }})()');
+      __runner = new Function('return (async () => {{ ' + __expr + '\n }})()');
     }}
     var __raw = await __runner();
     var __val = __raw === undefined ? null : __raw;

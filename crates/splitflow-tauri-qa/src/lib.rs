@@ -308,26 +308,26 @@ pub fn init<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
         tauri::plugin::Builder::new("splitflow-tauri-qa")
             .js_init_script(init_js)
             .setup(move |app, _api| {
-                let backend: Arc<dyn QaDriverBackend> = Arc::new(TauriRuntimeBackend {
-                    app: app.clone(),
-                });
-                let listener_state = Arc::clone(&setup_state);
                 let port = cfg.port;
-                std::thread::Builder::new()
-                    .name(format!("splitflow-tauri-qa-{port}"))
-                    .spawn(move || {
-                        match TcpListener::bind(("127.0.0.1", port)) {
-                            Ok(listener) => {
+                match TcpListener::bind(("127.0.0.1", port)) {
+                    Ok(listener) => {
+                        let backend: Arc<dyn QaDriverBackend> = Arc::new(TauriRuntimeBackend {
+                            app: app.clone(),
+                        });
+                        let listener_state = Arc::clone(&setup_state);
+                        std::thread::Builder::new()
+                            .name(format!("splitflow-tauri-qa-{port}"))
+                            .spawn(move || {
                                 protocol::serve_on_listener(listener, listener_state, backend);
-                            }
-                            Err(err) => {
-                                eprintln!(
-                                    "[splitflow-tauri-qa] failed to bind 127.0.0.1:{port}: {err}"
-                                );
-                            }
-                        }
-                    })
-                    .ok();
+                            })
+                            .ok();
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "[splitflow-tauri-qa] failed to bind 127.0.0.1:{port}: {err}"
+                        );
+                    }
+                }
                 Ok(())
             })
             .build()

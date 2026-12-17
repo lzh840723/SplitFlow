@@ -451,18 +451,31 @@ fn handle_connection(
     let _ = write_http_response(&mut stream, &resp);
 }
 
-fn read_http_request(stream: &mut TcpStream) -> Result<ParsedHttpRequest, ParseError> {
-    let mut reader = BufReader::new(stream);
-    let mut request_line = String::new();
-    let n = reader
-        .read_line(&mut request_line)
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Option<String>, ParseError> {
+    let mut buf = Vec::new();
+    let mut limited = reader.by_ref().take((max_bytes + 1) as u64);
+    let n = limited
+        .read_until(b'\n', &mut buf)
         .map_err(|_| ParseError::Eof)?;
     if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > max_bytes {
+        return Err(ParseError::BadRequest("header line exceeds 64 KiB limit"));
+    }
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|_| ParseError::BadRequest("non-UTF-8 HTTP header"))
+}
+
+fn read_http_request(stream: &mut TcpStream) -> Result<ParsedHttpRequest, ParseError> {
+    let mut reader = BufReader::new(stream);
+    let Some(request_line) = read_bounded_line(&mut reader, MAX_HEADER_BYTES)? else {
         return Err(ParseError::Eof);
-    }
-    if request_line.len() > MAX_HEADER_BYTES {
-        return Err(ParseError::BadRequest("request line too large"));
-    }
+    };
 
     let trimmed = request_line.trim_end_matches(['\r', '\n']);
     let mut parts = trimmed.split_whitespace();
@@ -485,14 +498,11 @@ fn read_http_request(stream: &mut TcpStream) -> Result<ParsedHttpRequest, ParseE
     let mut headers = HashMap::new();
     let mut header_bytes = request_line.len();
     loop {
-        let mut line = String::new();
-        let read = reader
-            .read_line(&mut line)
-            .map_err(|_| ParseError::BadRequest("truncated headers"))?;
-        if read == 0 {
+        let remaining = MAX_HEADER_BYTES.saturating_sub(header_bytes);
+        let Some(line) = read_bounded_line(&mut reader, remaining)? else {
             return Err(ParseError::BadRequest("unexpected EOF in headers"));
-        }
-        header_bytes += read;
+        };
+        header_bytes += line.len();
         if header_bytes > MAX_HEADER_BYTES {
             return Err(ParseError::BadRequest("headers exceed 64 KiB limit"));
         }
@@ -558,13 +568,17 @@ fn split_path_and_query(raw_target: &str) -> (String, HashMap<String, String>) {
 }
 
 fn write_http_response(stream: &mut TcpStream, resp: &HttpResponse) -> std::io::Result<()> {
-    let mut head = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
-        resp.status,
-        resp.reason,
-        resp.content_type,
-        resp.body.len()
-    );
+    let mut head = if resp.status == 204 {
+        format!("HTTP/1.1 {} {}\r\nConnection: close\r\n", resp.status, resp.reason)
+    } else {
+        format!(
+            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+            resp.status,
+            resp.reason,
+            resp.content_type,
+            resp.body.len()
+        )
+    };
     for (k, v) in &resp.extra_headers {
         head.push_str(k);
         head.push_str(": ");
@@ -780,6 +794,18 @@ fn handle_exec(body: &[u8], state: &QaDriverState, backend: &dyn QaDriverBackend
             }
             let nav_res = backend.navigate(&target_label, target);
             let (uncaught, console) = state.drain_errors();
+            let resolved_href = url::Url::parse(target)
+                .map(|u| u.to_string())
+                .ok()
+                .or_else(|| {
+                    win_info
+                        .url
+                        .as_deref()
+                        .and_then(|base| url::Url::parse(base).ok())
+                        .and_then(|base| base.join(target).ok())
+                        .map(|u| u.to_string())
+                })
+                .or_else(|| win_info.url.clone());
             match nav_res {
                 Ok(()) => HttpResponse::json(
                     200,
@@ -789,7 +815,7 @@ fn handle_exec(body: &[u8], state: &QaDriverState, backend: &dyn QaDriverBackend
                         value: Value::Null,
                         error: None,
                         active_window: Some(target_label),
-                        location_href: Some(target.to_string()),
+                        location_href: resolved_href,
                         cg_window_id: win_info.cg_window_id,
                         uncaught_exceptions: uncaught,
                         console_errors: console,
