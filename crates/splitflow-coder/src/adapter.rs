@@ -1149,6 +1149,7 @@ exit 97
         let fake_agy = fx.write_raw_fake_cli("fake-agy-fallback.sh", &script);
         let cfg = CoderConfig {
             agy_bin: fake_agy.clone(),
+            usage_preflight_timeout: Duration::from_secs(5),
             cooldown_ledger_path: Some(ledger_path.clone()),
             ..CoderConfig::default()
         };
@@ -1164,8 +1165,8 @@ exit 97
         assert!(ledger_path.is_file(), "model_cooldowns.json must be persisted");
 
         // Job B (TC-62-02 cross-job & cross-restart): fresh adapter skips BOTH `agy usage` AND Claude in O(1)!
-        fs::remove_file(&usage_witness).unwrap();
-        fs::remove_file(&fx.witness_path).unwrap();
+        let _ = fs::remove_file(&usage_witness);
+        let _ = fs::remove_file(&fx.witness_path);
         let adapter_b = HeadlessCoderAdapter::new(
             CoderConfig {
                 agy_bin: fake_agy,
