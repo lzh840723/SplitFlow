@@ -8,6 +8,7 @@ members = [
     "crates/splitflow-coder",
     "crates/splitflow-verifier-cdp",
     "crates/splitflow-verifier-macos",
+    "crates/splitflow-tauri-qa",
     "crates/splitflowd",
 ]
 
