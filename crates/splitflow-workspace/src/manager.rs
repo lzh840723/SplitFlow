@@ -1,13 +1,14 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
-use std::io::SeekFrom;
+use std::io::{ErrorKind, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use splitflow_core::{
-    SplitFlowError, SplitFlowResult, WorkspaceInspection, WorkspaceManagerAdapter, WorktreeContext,
+    SplitFlowError, SplitFlowResult, WorkspaceInspection, WorkspaceManagerAdapter,
+    WorkspacePrepareOutcome, WorktreeContext,
 };
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
@@ -20,6 +21,116 @@ use crate::runner::{CommandOutput, CommandRunner, TokioCommandRunner};
 
 const MAX_LOG_TAIL_LINES: usize = 200;
 const MAX_LOG_TAIL_BYTES: u64 = 1024 * 1024;
+
+/// Strict root-only lockfile allowlist permitted to change during `update_lockfile=true` (`DD-44-02`).
+pub const ALLOWED_LOCKFILE_RELPATHS: &[&str] = &[
+    "Cargo.lock",
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+];
+
+/// Verify `filename` inside `worktree` is an existing, non-symlink regular file that
+/// stays strictly within `worktree` (`DD-44-02`, closes `F-44-01`).
+///
+/// Unlike [`verify_safe_worktree_file`], this rejects symlinks pointing to **in-worktree**
+/// files as well as out-of-worktree symlinks.
+pub fn verify_regular_non_symlink_lockfile(worktree: &Path, filename: &str) -> SplitFlowResult<bool> {
+    let candidate = worktree.join(filename);
+    match std::fs::symlink_metadata(&candidate) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(e) => {
+            return Err(SplitFlowError::ContractViolation(format!(
+                "failed to inspect worktree lockfile/manifest '{}': {e}",
+                candidate.display()
+            )));
+        }
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(SplitFlowError::ContractViolation(format!(
+                    "worktree file '{filename}' must be a regular file, not a symlink"
+                )));
+            }
+            if !meta.file_type().is_file() {
+                return Err(SplitFlowError::ContractViolation(format!(
+                    "worktree file '{filename}' is not a regular file"
+                )));
+            }
+        }
+    }
+    verify_safe_worktree_file(worktree, filename)
+}
+
+/// Audit raw `git status --porcelain=v1 -z -uall` output (WITHOUT trimming leading spaces!)
+/// and return the sorted list of changed root lockfiles (`DD-44-02`).
+///
+/// Fails closed with [`SplitFlowError::ContractViolation`] if any path outside
+/// [`ALLOWED_LOCKFILE_RELPATHS`] changed, or if any entry represents a rename/copy,
+/// deletion, symlink/typechange, or unmerged conflict.
+pub fn audit_lockfile_only_porcelain_z(raw_porcelain_z: &str) -> SplitFlowResult<Vec<String>> {
+    if raw_porcelain_z.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut changed = BTreeSet::new();
+    let mut violations = Vec::new();
+    let mut iter = raw_porcelain_z.split('\0').peekable();
+
+    while let Some(entry) = iter.next() {
+        if entry.is_empty() {
+            if iter.peek().is_none() {
+                break;
+            }
+            violations.push("malformed empty porcelain -z entry".to_string());
+            continue;
+        }
+
+        let bytes = entry.as_bytes();
+        if bytes.len() < 4 || bytes[2] != b' ' {
+            return Err(SplitFlowError::ContractViolation(format!(
+                "malformed git status --porcelain=v1 -z entry '{entry}'"
+            )));
+        }
+
+        let x = bytes[0] as char;
+        let y = bytes[1] as char;
+        let path = &entry[3..];
+
+        if matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C') {
+            let orig_path = iter.next().unwrap_or("<missing-orig>");
+            violations.push(format!(
+                "forbidden rename/copy status '{x}{y}' ('{orig_path}' -> '{path}')"
+            ));
+            continue;
+        }
+
+        if !ALLOWED_LOCKFILE_RELPATHS.contains(&path) {
+            violations.push(format!("non-allowlisted path '{path}' (status '{x}{y}')"));
+            continue;
+        }
+
+        if !matches!(
+            (x, y),
+            (' ', 'M') | ('M', ' ') | ('M', 'M') | ('?', '?') | ('A', ' ') | ('A', 'M')
+        ) {
+            violations.push(format!(
+                "disallowed git status '{x}{y}' on allowlisted lockfile '{path}'"
+            ));
+            continue;
+        }
+
+        changed.insert(path.to_string());
+    }
+
+    if !violations.is_empty() {
+        return Err(SplitFlowError::ContractViolation(format!(
+            "lockfile sync security gate rejected unexpected changes: {}",
+            violations.join("; ")
+        )));
+    }
+
+    Ok(changed.into_iter().collect())
+}
 
 /// Optional hook invoked inside the blocking filesystem probe task before
 /// resolving allowlisted repository paths (for deterministic timeout testing).
@@ -280,6 +391,12 @@ impl GitWorkspaceManager {
             )));
         }
 
+        if matches!(branch_name, "main" | "master") {
+            return Err(SplitFlowError::ContractViolation(format!(
+                "branch_name '{branch_name}' is a protected primary branch"
+            )));
+        }
+
         if let Some(primary_branch) = self.current_branch_opt(canonical_repo).await? {
             if primary_branch == branch_name {
                 return Err(SplitFlowError::ContractViolation(format!(
@@ -475,6 +592,17 @@ impl GitWorkspaceManager {
                     out.stderr.trim()
                 )));
             }
+        } else if verify_safe_worktree_file(target_path, "yarn.lock")? {
+            let out = self
+                .run_cmd("yarn", ["install", "--frozen-lockfile"], target_path)
+                .await?;
+            if !out.success() {
+                return Err(SplitFlowError::Worktree(format!(
+                    "yarn install --frozen-lockfile failed (exit {:?}): {}",
+                    out.status_code,
+                    out.stderr.trim()
+                )));
+            }
         }
 
         if verify_safe_worktree_file(target_path, "uv.lock")? {
@@ -605,6 +733,191 @@ impl GitWorkspaceManager {
             "refusing cleanup: commit '{tip}' is not merged into '{default_base_ref}'"
         )))
     }
+
+    fn select_lockfile_update_commands(
+        target_path: &Path,
+    ) -> SplitFlowResult<Vec<(&'static str, Vec<&'static str>)>> {
+        let mut commands: Vec<(&'static str, Vec<&'static str>)> = Vec::new();
+
+        // Tier 1: existing root lockfiles (regular non-symlink verified).
+        if verify_regular_non_symlink_lockfile(target_path, "Cargo.lock")? {
+            commands.push(("cargo", vec!["generate-lockfile"]));
+        }
+        if verify_regular_non_symlink_lockfile(target_path, "pnpm-lock.yaml")? {
+            commands.push(("pnpm", vec!["install", "--no-frozen-lockfile", "--ignore-scripts"]));
+        } else if verify_regular_non_symlink_lockfile(target_path, "package-lock.json")? {
+            commands.push(("npm", vec!["install", "--package-lock-only", "--ignore-scripts"]));
+        } else if verify_regular_non_symlink_lockfile(target_path, "yarn.lock")? {
+            commands.push(("yarn", vec!["install", "--ignore-scripts"]));
+        }
+
+        // Tier 2: bootstrap fallback only when none of the 4 lockfiles exist yet.
+        if commands.is_empty() {
+            if verify_regular_non_symlink_lockfile(target_path, "Cargo.toml")? {
+                commands.push(("cargo", vec!["generate-lockfile"]));
+            }
+            if verify_regular_non_symlink_lockfile(target_path, "pnpm-workspace.yaml")? {
+                commands.push(("pnpm", vec!["install", "--no-frozen-lockfile", "--ignore-scripts"]));
+            } else if verify_regular_non_symlink_lockfile(target_path, "package.json")? {
+                commands.push(("npm", vec!["install", "--package-lock-only", "--ignore-scripts"]));
+            }
+        }
+
+        if commands.is_empty() {
+            return Err(SplitFlowError::Worktree(
+                "update_lockfile=true found no supported lockfile or manifest (Cargo.lock, pnpm-lock.yaml, package-lock.json, yarn.lock) in worktree".into(),
+            ));
+        }
+
+        Ok(commands)
+    }
+
+    async fn sync_and_seal_lockfiles(
+        &self,
+        target_path: &Path,
+        issue_number: u64,
+        branch_name: &str,
+        default_branch: &str,
+        push_lockfile: bool,
+    ) -> SplitFlowResult<(Vec<String>, Option<String>, bool)> {
+        if matches!(branch_name, "main" | "master") || branch_name == default_branch {
+            return Err(SplitFlowError::ContractViolation(format!(
+                "refusing lockfile sync on protected branch '{branch_name}'"
+            )));
+        }
+
+        let pre_status = self
+            .run_git_ok(
+                target_path,
+                ["status", "--porcelain=v1", "-z", "-uall"],
+                "git status pre-lockfile-sync",
+            )
+            .await?;
+        if !pre_status.is_empty() {
+            return Err(SplitFlowError::Worktree(format!(
+                "worktree '{}' has uncommitted or untracked changes before lockfile sync",
+                target_path.display()
+            )));
+        }
+
+        let commands = Self::select_lockfile_update_commands(target_path)?;
+        for (prog, cmd_args) in commands {
+            let out = self.run_cmd(prog, &cmd_args, target_path).await?;
+            if !out.success() {
+                return Err(SplitFlowError::Worktree(format!(
+                    "{prog} {} failed (exit {:?}): {}",
+                    cmd_args.join(" "),
+                    out.status_code,
+                    out.stderr.trim()
+                )));
+            }
+        }
+
+        let post_status = self
+            .run_git_ok(
+                target_path,
+                ["status", "--porcelain=v1", "-z", "-uall"],
+                "git status post-lockfile-sync",
+            )
+            .await?;
+        let updated_lockfiles = audit_lockfile_only_porcelain_z(&post_status)?;
+        for rel in &updated_lockfiles {
+            if !verify_regular_non_symlink_lockfile(target_path, rel)? {
+                return Err(SplitFlowError::ContractViolation(format!(
+                    "updated lockfile '{rel}' disappeared or is not a regular file"
+                )));
+            }
+        }
+
+        if updated_lockfiles.is_empty() {
+            return Ok((Vec::new(), None, false));
+        }
+
+        let mut add_args = Vec::with_capacity(2 + updated_lockfiles.len());
+        add_args.push("add".to_string());
+        add_args.push("--".to_string());
+        add_args.extend(updated_lockfiles.iter().cloned());
+        self.run_git_ok(target_path, &add_args, "git add allowlisted lockfiles")
+            .await?;
+
+        let cached_raw = self
+            .run_git_ok(
+                target_path,
+                ["diff", "--cached", "--name-only", "-z"],
+                "git diff --cached --name-only",
+            )
+            .await?;
+        let cached_files: Vec<String> = cached_raw
+            .split('\0')
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if cached_files != updated_lockfiles {
+            return Err(SplitFlowError::ContractViolation(format!(
+                "staged lockfile set {cached_files:?} differs from verified lockfile set {updated_lockfiles:?}"
+            )));
+        }
+
+        let name_out = self
+            .run_git(target_path, ["config", "--get", "user.name"])
+            .await?;
+        let email_out = self
+            .run_git(target_path, ["config", "--get", "user.email"])
+            .await?;
+        let has_identity = name_out.success()
+            && !name_out.stdout.trim().is_empty()
+            && email_out.success()
+            && !email_out.stdout.trim().is_empty();
+
+        let commit_msg = format!(
+            "chore(deps): sync lockfile ({}) [Refs #{issue_number}]",
+            updated_lockfiles.join(", ")
+        );
+        let mut commit_args: Vec<String> = Vec::new();
+        if !has_identity {
+            commit_args.push("-c".into());
+            commit_args.push("user.name=splitflowd".into());
+            commit_args.push("-c".into());
+            commit_args.push("user.email=splitflowd@localhost".into());
+        }
+        commit_args.push("commit".into());
+        commit_args.push("-m".into());
+        commit_args.push(commit_msg);
+        self.run_git_ok(target_path, &commit_args, "git commit lockfiles")
+            .await?;
+
+        let commit_sha = assert_40_hex(
+            &self
+                .run_git_ok(
+                    target_path,
+                    ["rev-parse", "--verify", "HEAD^{commit}"],
+                    "git rev-parse lockfile HEAD",
+                )
+                .await?,
+            "lockfile_commit",
+        )?;
+
+        let mut pushed = false;
+        if push_lockfile {
+            if matches!(branch_name, "main" | "master") || branch_name == default_branch {
+                return Err(SplitFlowError::ContractViolation(format!(
+                    "refusing lockfile push to protected branch '{branch_name}'"
+                )));
+            }
+            let refspec = format!("HEAD:refs/heads/{branch_name}");
+            self.run_git_ok(
+                target_path,
+                ["push", "origin", &refspec],
+                "git push lockfile commit",
+            )
+            .await?;
+            pushed = true;
+        }
+
+        Ok((updated_lockfiles, Some(commit_sha), pushed))
+    }
 }
 
 #[async_trait]
@@ -616,6 +929,27 @@ impl WorkspaceManagerAdapter for GitWorkspaceManager {
         branch_name: &str,
         install_deps: bool,
     ) -> SplitFlowResult<WorktreeContext> {
+        let outcome = self
+            .prepare_with_lockfile_sync(repo_name, issue_number, branch_name, install_deps, false, false)
+            .await?;
+        Ok(outcome.worktree)
+    }
+
+    async fn prepare_with_lockfile_sync(
+        &self,
+        repo_name: &str,
+        issue_number: u64,
+        branch_name: &str,
+        install_deps: bool,
+        update_lockfile: bool,
+        push_lockfile: bool,
+    ) -> SplitFlowResult<WorkspacePrepareOutcome> {
+        if push_lockfile && !update_lockfile {
+            return Err(SplitFlowError::ContractViolation(
+                "push_lockfile=true requires update_lockfile=true".into(),
+            ));
+        }
+
         let resolved = self.resolve_allowlisted_repo_with_timeout(repo_name).await?;
         let repo_lock = self.repo_mutex(&resolved.canonical_repo);
         let _repo_guard = repo_lock.lock().await;
@@ -637,9 +971,14 @@ impl WorkspaceManagerAdapter for GitWorkspaceManager {
             "git fetch --prune origin",
         )
         .await?;
-        let (default_base_ref, _) = self
+        let (default_base_ref, default_branch) = self
             .resolve_default_base_ref(&resolved.canonical_repo)
             .await?;
+        if branch_name == default_branch {
+            return Err(SplitFlowError::ContractViolation(format!(
+                "branch_name '{branch_name}' matches remote default branch '{default_branch}'"
+            )));
+        }
 
         if !target_path.exists() {
             self.run_git_ok(
@@ -805,6 +1144,19 @@ impl WorkspaceManagerAdapter for GitWorkspaceManager {
             }
         }
 
+        let (updated_lockfiles, lockfile_commit, lockfile_pushed) = if update_lockfile {
+            self.sync_and_seal_lockfiles(
+                &target_path,
+                issue_number,
+                branch_name,
+                &default_branch,
+                push_lockfile,
+            )
+            .await?
+        } else {
+            (Vec::new(), None, false)
+        };
+
         let head_commit = assert_40_hex(
             &self
                 .run_git_ok(
@@ -860,13 +1212,18 @@ impl WorkspaceManagerAdapter for GitWorkspaceManager {
             }
         }
 
-        Ok(WorktreeContext {
-            repo_name: repo_name.to_string(),
-            issue_number,
-            branch_name: branch_name.to_string(),
-            worktree_path: target_path,
-            base_commit,
-            head_commit,
+        Ok(WorkspacePrepareOutcome {
+            worktree: WorktreeContext {
+                repo_name: repo_name.to_string(),
+                issue_number,
+                branch_name: branch_name.to_string(),
+                worktree_path: target_path,
+                base_commit,
+                head_commit,
+            },
+            updated_lockfiles,
+            lockfile_commit,
+            lockfile_pushed,
         })
     }
 

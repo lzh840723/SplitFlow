@@ -14,7 +14,10 @@ pub use config::{
     ValidatedWorkspaceConfig, WorkspaceConfig, DEFAULT_COMMAND_TIMEOUT_SECS,
     DEFAULT_FS_PROBE_TIMEOUT_SECS, DEFAULT_WORKTREE_PREFIX,
 };
-pub use manager::{FsProbeHook, GitWorkspaceManager};
+pub use manager::{
+    audit_lockfile_only_porcelain_z, verify_regular_non_symlink_lockfile, FsProbeHook,
+    GitWorkspaceManager, ALLOWED_LOCKFILE_RELPATHS,
+};
 pub use paths::ResolvedRepo;
 pub use runner::{CommandOutput, CommandRunner, TokioCommandRunner};
 
@@ -869,6 +872,583 @@ mod tests {
                 );
             }
             other => panic!("expected SplitFlowError::Worktree, got {other:?}"),
+        }
+    }
+
+    type HookFn = Arc<dyn Fn(&str, &[String], &Path) -> SplitFlowResult<()> + Send + Sync>;
+
+    struct ScriptedPkgRunner {
+        recorded: Mutex<Vec<(String, Vec<String>, PathBuf)>>,
+        isolate_global_git_config: bool,
+        on_pkg_cmd: HookFn,
+    }
+
+    impl ScriptedPkgRunner {
+        fn new(
+            isolate_global_git_config: bool,
+            f: impl Fn(&str, &[String], &Path) -> SplitFlowResult<()> + Send + Sync + 'static,
+        ) -> Self {
+            Self {
+                recorded: Mutex::new(Vec::new()),
+                isolate_global_git_config,
+                on_pkg_cmd: Arc::new(f),
+            }
+        }
+
+        fn recorded_commands(&self) -> Vec<(String, Vec<String>, PathBuf)> {
+            self.recorded.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl CommandRunner for ScriptedPkgRunner {
+        async fn run(
+            &self,
+            program: &OsStr,
+            args: &[OsString],
+            cwd: &Path,
+            timeout: Duration,
+        ) -> SplitFlowResult<CommandOutput> {
+            let prog = program.to_string_lossy().into_owned();
+            let str_args: Vec<String> = args
+                .iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            if matches!(prog.as_str(), "cargo" | "pnpm" | "npm" | "yarn" | "uv") {
+                self.recorded
+                    .lock()
+                    .unwrap()
+                    .push((prog.clone(), str_args.clone(), cwd.to_path_buf()));
+                (self.on_pkg_cmd)(&prog, &str_args, cwd)?;
+                return Ok(CommandOutput {
+                    status_code: Some(0),
+                    stdout: String::new(),
+                    stderr: String::new(),
+                });
+            }
+
+            if self.isolate_global_git_config && prog == "git" {
+                let mut cmd = tokio::process::Command::new(program);
+                cmd.args(args)
+                    .current_dir(cwd)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .kill_on_drop(true)
+                    .env("GIT_TERMINAL_PROMPT", "0")
+                    .env("CI", "true")
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                    .env("GIT_CONFIG_NOSYSTEM", "1");
+                let child = cmd
+                    .spawn()
+                    .map_err(|e| SplitFlowError::Worktree(format!("spawn git failed: {e}")))?;
+                let out = tokio::time::timeout(timeout, child.wait_with_output())
+                    .await
+                    .map_err(|_| SplitFlowError::Worktree("git timed out".into()))?
+                    .map_err(|e| SplitFlowError::Worktree(format!("wait git failed: {e}")))?;
+                return Ok(CommandOutput {
+                    status_code: out.status.code(),
+                    stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+                    stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+                });
+            }
+
+            TokioCommandRunner.run(program, args, cwd, timeout).await
+        }
+    }
+
+    #[tokio::test]
+    async fn tc44_01_zero_token_lockfile_sync_commit_push_and_idempotent_reentry() {
+        let fx = GitFixture::new();
+
+        // Seed main with package.json, pnpm-lock.yaml, and Cargo.lock
+        std::fs::write(
+            fx.repo_dir.join("package.json"),
+            "{\"name\":\"demo\",\"dependencies\":{}}\n",
+        )
+        .unwrap();
+        std::fs::write(fx.repo_dir.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
+        std::fs::write(fx.repo_dir.join("Cargo.lock"), "# cargo lock v1\n").unwrap();
+        git_ok(
+            &fx.repo_dir,
+            &["add", "package.json", "pnpm-lock.yaml", "Cargo.lock"],
+        );
+        git_ok(&fx.repo_dir, &["commit", "-m", "seed manifests and lockfiles"]);
+        git_ok(&fx.repo_dir, &["push", "origin", "main"]);
+
+        // Simulate Cloud Brain gh_branch_push updating package.json on feat/44-livekit
+        let cloud = fx.fresh_clone("cloud-push");
+        git_ok(&cloud, &["checkout", "-b", "feat/44-livekit"]);
+        std::fs::write(
+            cloud.join("package.json"),
+            "{\"name\":\"demo\",\"dependencies\":{\"livekit-client\":\"^2.9.1\"}}\n",
+        )
+        .unwrap();
+        git_ok(&cloud, &["add", "package.json"]);
+        git_ok(&cloud, &["commit", "-m", "feat: add livekit-client"]);
+        let c_pkg = git_rev_parse(&cloud, "HEAD");
+        git_ok(&cloud, &["push", "-u", "origin", "feat/44-livekit"]);
+
+        let new_pnpm_lock =
+            "lockfileVersion: '9.0'\npackages:\n  livekit-client@2.9.1: {}\n";
+        let runner = Arc::new(ScriptedPkgRunner::new(false, move |prog, args, cwd| {
+            if prog == "pnpm"
+                && args
+                    == &[
+                        "install".to_string(),
+                        "--no-frozen-lockfile".to_string(),
+                        "--ignore-scripts".to_string(),
+                    ]
+            {
+                std::fs::write(cwd.join("pnpm-lock.yaml"), new_pnpm_lock).unwrap();
+            }
+            Ok(())
+        }));
+        let mgr = GitWorkspaceManager::with_runner(
+            WorkspaceConfig::new(vec![fx.roots_dir.clone()]),
+            runner.clone(),
+        )
+        .unwrap();
+
+        // 1. First call: generates lockfile, audits, commits, pushes, and installs frozen deps
+        let outcome = mgr
+            .prepare_with_lockfile_sync("DemoRepo", 44, "feat/44-livekit", true, true, true)
+            .await
+            .expect("lockfile sync should succeed");
+
+        assert_eq!(outcome.updated_lockfiles, vec!["pnpm-lock.yaml".to_string()]);
+        assert!(outcome.lockfile_pushed);
+        assert_ne!(outcome.worktree.head_commit, c_pkg);
+        assert_eq!(
+            outcome.lockfile_commit.as_deref(),
+            Some(outcome.worktree.head_commit.as_str())
+        );
+
+        assert_eq!(
+            runner.recorded_commands(),
+            vec![
+                (
+                    "cargo".into(),
+                    vec!["generate-lockfile".into()],
+                    outcome.worktree.worktree_path.clone()
+                ),
+                (
+                    "pnpm".into(),
+                    vec![
+                        "install".into(),
+                        "--no-frozen-lockfile".into(),
+                        "--ignore-scripts".into()
+                    ],
+                    outcome.worktree.worktree_path.clone()
+                ),
+                (
+                    "cargo".into(),
+                    vec!["fetch".into(), "--locked".into()],
+                    outcome.worktree.worktree_path.clone()
+                ),
+                (
+                    "pnpm".into(),
+                    vec!["install".into(), "--frozen-lockfile".into()],
+                    outcome.worktree.worktree_path.clone()
+                ),
+            ]
+        );
+
+        // Independent Git oracle against bare origin repository
+        let remote_sha = git_rev_parse(&fx.origin_bare, "refs/heads/feat/44-livekit");
+        assert_eq!(remote_sha, outcome.worktree.head_commit);
+        let changed_in_commit = git_ok(
+            &fx.origin_bare,
+            &[
+                "diff-tree",
+                "--no-commit-id",
+                "--name-only",
+                "-r",
+                &remote_sha,
+            ],
+        );
+        assert_eq!(changed_in_commit.trim(), "pnpm-lock.yaml");
+        let commit_subject =
+            git_ok(&fx.origin_bare, &["show", "-s", "--format=%B", &remote_sha]);
+        assert!(commit_subject.contains("chore(deps): sync lockfile (pnpm-lock.yaml) [Refs #44]"));
+        assert!(!commit_subject.contains("Closes"));
+
+        // 2. Second call (idempotent re-entry): zero diff -> no extra commit, no push
+        let outcome2 = mgr
+            .prepare_with_lockfile_sync("DemoRepo", 44, "feat/44-livekit", true, true, true)
+            .await
+            .expect("idempotent re-entry");
+        assert_eq!(outcome2.worktree.head_commit, outcome.worktree.head_commit);
+        assert!(outcome2.updated_lockfiles.is_empty());
+        assert_eq!(outcome2.lockfile_commit, None);
+        assert!(!outcome2.lockfile_pushed);
+        assert_eq!(
+            git_rev_parse(&fx.origin_bare, "refs/heads/feat/44-livekit"),
+            outcome.worktree.head_commit
+        );
+
+        // 3. Headless fallback git identity when local & global user.name/user.email are absent
+        git_ok(&fx.repo_dir, &["config", "--unset", "user.name"]);
+        git_ok(&fx.repo_dir, &["config", "--unset", "user.email"]);
+        let no_id_runner = Arc::new(ScriptedPkgRunner::new(true, move |prog, args, cwd| {
+            if prog == "cargo" && args == &["generate-lockfile".to_string()] {
+                std::fs::write(cwd.join("Cargo.lock"), "# cargo lock v2\n").unwrap();
+            }
+            Ok(())
+        }));
+        let no_id_mgr = GitWorkspaceManager::with_runner(
+            WorkspaceConfig::new(vec![fx.roots_dir.clone()]),
+            no_id_runner,
+        )
+        .unwrap();
+        let fb_outcome = no_id_mgr
+            .prepare_with_lockfile_sync("DemoRepo", 4401, "feat/4401-noid", false, true, true)
+            .await
+            .expect("fallback identity commit should succeed");
+        let author = git_ok(
+            &fx.origin_bare,
+            &["show", "-s", "--format=%an <%ae>", &fb_outcome.worktree.head_commit],
+        );
+        assert_eq!(author.trim(), "splitflowd <splitflowd@localhost>");
+    }
+
+    #[tokio::test]
+    async fn tc44_02_multi_package_manager_detection_and_leading_space_porcelain() {
+        // 1. package-lock.json -> npm install --package-lock-only --ignore-scripts + npm ci (push_lockfile=false)
+        let fx_npm = GitFixture::new();
+        std::fs::write(fx_npm.repo_dir.join("package.json"), "{\"name\":\"npm-app\"}\n").unwrap();
+        std::fs::write(fx_npm.repo_dir.join("package-lock.json"), "{\"lockfileVersion\":3}\n")
+            .unwrap();
+        git_ok(&fx_npm.repo_dir, &["add", "package.json", "package-lock.json"]);
+        git_ok(&fx_npm.repo_dir, &["commit", "-m", "seed npm"]);
+        git_ok(&fx_npm.repo_dir, &["push", "origin", "main"]);
+
+        let npm_runner = Arc::new(ScriptedPkgRunner::new(false, |prog, args, cwd| {
+            if prog == "npm"
+                && args
+                    == &[
+                        "install".to_string(),
+                        "--package-lock-only".to_string(),
+                        "--ignore-scripts".to_string(),
+                    ]
+            {
+                std::fs::write(
+                    cwd.join("package-lock.json"),
+                    "{\"lockfileVersion\":3,\"packages\":{}}\n",
+                )
+                .unwrap();
+            }
+            Ok(())
+        }));
+        let npm_mgr = GitWorkspaceManager::with_runner(
+            WorkspaceConfig::new(vec![fx_npm.roots_dir.clone()]),
+            npm_runner.clone(),
+        )
+        .unwrap();
+        let npm_out = npm_mgr
+            .prepare_with_lockfile_sync("DemoRepo", 4402, "feat/4402-npm", true, true, false)
+            .await
+            .expect("npm lockfile sync");
+        assert_eq!(npm_out.updated_lockfiles, vec!["package-lock.json"]);
+        assert!(!npm_out.lockfile_pushed);
+        assert_eq!(
+            npm_runner.recorded_commands(),
+            vec![
+                (
+                    "npm".into(),
+                    vec![
+                        "install".into(),
+                        "--package-lock-only".into(),
+                        "--ignore-scripts".into()
+                    ],
+                    npm_out.worktree.worktree_path.clone()
+                ),
+                (
+                    "npm".into(),
+                    vec!["ci".into()],
+                    npm_out.worktree.worktree_path.clone()
+                ),
+            ]
+        );
+        // Remote bare repo must NOT have feat/4402-npm when push_lockfile=false
+        let remote_refs = git_ok(&fx_npm.origin_bare, &["branch", "--list", "feat/4402-npm"]);
+        assert!(remote_refs.trim().is_empty());
+
+        // 2. yarn.lock -> yarn install --ignore-scripts + yarn install --frozen-lockfile
+        let fx_yarn = GitFixture::new();
+        std::fs::write(fx_yarn.repo_dir.join("package.json"), "{\"name\":\"yarn-app\"}\n").unwrap();
+        std::fs::write(fx_yarn.repo_dir.join("yarn.lock"), "# yarn lockfile v1\n").unwrap();
+        git_ok(&fx_yarn.repo_dir, &["add", "package.json", "yarn.lock"]);
+        git_ok(&fx_yarn.repo_dir, &["commit", "-m", "seed yarn"]);
+        git_ok(&fx_yarn.repo_dir, &["push", "origin", "main"]);
+
+        let yarn_runner = Arc::new(ScriptedPkgRunner::new(false, |prog, args, cwd| {
+            if prog == "yarn"
+                && args == &["install".to_string(), "--ignore-scripts".to_string()]
+            {
+                std::fs::write(cwd.join("yarn.lock"), "# yarn lockfile v1\nreact@^19: {}\n")
+                    .unwrap();
+            }
+            Ok(())
+        }));
+        let yarn_mgr = GitWorkspaceManager::with_runner(
+            WorkspaceConfig::new(vec![fx_yarn.roots_dir.clone()]),
+            yarn_runner.clone(),
+        )
+        .unwrap();
+        let yarn_out = yarn_mgr
+            .prepare_with_lockfile_sync("DemoRepo", 4403, "feat/4403-yarn", true, true, false)
+            .await
+            .expect("yarn lockfile sync");
+        assert_eq!(yarn_out.updated_lockfiles, vec!["yarn.lock"]);
+        assert_eq!(
+            yarn_runner.recorded_commands(),
+            vec![
+                (
+                    "yarn".into(),
+                    vec!["install".into(), "--ignore-scripts".into()],
+                    yarn_out.worktree.worktree_path.clone()
+                ),
+                (
+                    "yarn".into(),
+                    vec!["install".into(), "--frozen-lockfile".into()],
+                    yarn_out.worktree.worktree_path.clone()
+                ),
+            ]
+        );
+
+        // 3. Tier-2 bootstrap: package.json without existing lockfile -> creates ?? package-lock.json
+        let fx_boot = GitFixture::new();
+        std::fs::write(fx_boot.repo_dir.join("package.json"), "{\"name\":\"boot\"}\n").unwrap();
+        git_ok(&fx_boot.repo_dir, &["add", "package.json"]);
+        git_ok(&fx_boot.repo_dir, &["commit", "-m", "seed manifest only"]);
+        git_ok(&fx_boot.repo_dir, &["push", "origin", "main"]);
+
+        let boot_runner = Arc::new(ScriptedPkgRunner::new(false, |prog, _args, cwd| {
+            if prog == "npm" {
+                std::fs::write(cwd.join("package-lock.json"), "{\"lockfileVersion\":3}\n").unwrap();
+            }
+            Ok(())
+        }));
+        let boot_mgr = GitWorkspaceManager::with_runner(
+            WorkspaceConfig::new(vec![fx_boot.roots_dir.clone()]),
+            boot_runner,
+        )
+        .unwrap();
+        let boot_out = boot_mgr
+            .prepare_with_lockfile_sync("DemoRepo", 4404, "feat/4404-boot", false, true, false)
+            .await
+            .expect("tier-2 bootstrap");
+        assert_eq!(boot_out.updated_lockfiles, vec!["package-lock.json"]);
+
+        // 4. Empty repo without any lockfile or manifest fails closed with Worktree error
+        let fx_empty = GitFixture::new();
+        let empty_mgr = fx_empty.manager();
+        assert!(matches!(
+            empty_mgr
+                .prepare_with_lockfile_sync("DemoRepo", 4405, "feat/4405-none", false, true, false)
+                .await,
+            Err(SplitFlowError::Worktree(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn tc44_03_lockfile_security_gate_rejects_non_lockfiles_symlinks_and_protected_branches() {
+        let fx = GitFixture::new();
+        std::fs::write(fx.repo_dir.join("package.json"), "{\"name\":\"sec\"}\n").unwrap();
+        std::fs::write(fx.repo_dir.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
+        git_ok(&fx.repo_dir, &["add", "package.json", "pnpm-lock.yaml"]);
+        git_ok(&fx.repo_dir, &["commit", "-m", "seed sec"]);
+        git_ok(&fx.repo_dir, &["push", "origin", "main"]);
+        let base_sha = git_rev_parse(&fx.repo_dir, "HEAD");
+
+        // 1. push_lockfile=true with update_lockfile=false rejected before spawning anything
+        let noop_runner = Arc::new(ScriptedPkgRunner::new(false, |_p, _a, _c| Ok(())));
+        let mgr = GitWorkspaceManager::with_runner(
+            WorkspaceConfig::new(vec![fx.roots_dir.clone()]),
+            noop_runner.clone(),
+        )
+        .unwrap();
+        assert!(matches!(
+            mgr.prepare_with_lockfile_sync("DemoRepo", 4410, "feat/4410", false, false, true)
+                .await,
+            Err(SplitFlowError::ContractViolation(_))
+        ));
+        assert!(noop_runner.recorded_commands().is_empty());
+
+        // 2. Protected branches: "main", "master", and custom origin/HEAD "trunk" even when primary is on "develop"
+        for bad_branch in ["main", "master"] {
+            assert!(matches!(
+                mgr.prepare_with_lockfile_sync("DemoRepo", 4411, bad_branch, false, true, true)
+                    .await,
+                Err(SplitFlowError::ContractViolation(_))
+            ));
+        }
+        git_ok(&fx.repo_dir, &["checkout", "-b", "develop"]);
+        assert!(matches!(
+            mgr.prepare_with_lockfile_sync("DemoRepo", 4412, "main", false, true, true)
+                .await,
+            Err(SplitFlowError::ContractViolation(_))
+        ));
+        git_ok(&fx.repo_dir, &["push", "origin", "HEAD:refs/heads/trunk"]);
+        git_ok(&fx.origin_bare, &["symbolic-ref", "HEAD", "refs/heads/trunk"]);
+        git_ok(&fx.repo_dir, &["remote", "set-head", "origin", "trunk"]);
+        assert!(matches!(
+            mgr.prepare_with_lockfile_sync("DemoRepo", 4413, "trunk", false, true, true)
+                .await,
+            Err(SplitFlowError::ContractViolation(_))
+        ));
+        git_ok(&fx.origin_bare, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        git_ok(&fx.repo_dir, &["remote", "set-head", "origin", "main"]);
+        git_ok(&fx.repo_dir, &["checkout", "main"]);
+        assert!(noop_runner.recorded_commands().is_empty());
+
+        // 3f. Pure porcelain -z parser unit assertions (including leading space & 2-token rename/copy)
+        assert_eq!(
+            audit_lockfile_only_porcelain_z(" M Cargo.lock\0?? pnpm-lock.yaml\0").unwrap(),
+            vec!["Cargo.lock".to_string(), "pnpm-lock.yaml".to_string()]
+        );
+        for bad_porcelain in [
+            "R  pnpm-lock.yaml\0old.txt\0",
+            "C  Cargo.lock\0src/lib.rs\0",
+            "D  Cargo.lock\0",
+            " D pnpm-lock.yaml\0",
+            "T  pnpm-lock.yaml\0",
+            "UU Cargo.lock\0",
+            "?? sub/Cargo.lock\0",
+            " M Cargo.lock\0 M package.json\0",
+        ] {
+            assert!(
+                matches!(
+                    audit_lockfile_only_porcelain_z(bad_porcelain),
+                    Err(SplitFlowError::ContractViolation(_))
+                ),
+                "expected ContractViolation for porcelain '{bad_porcelain:?}'"
+            );
+        }
+
+        // 3a..3e1: Fault-injected side effects on existing lockfile repo
+        let outside_secret = fx.outside_secret.clone();
+        for (idx, side_effect) in [
+            "tracked_source",
+            "untracked_nested",
+            "subdir_lockfile",
+            "deleted_lockfile",
+            "external_symlink",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let secret_clone = outside_secret.clone();
+            let issue_no = 4420 + idx as u64;
+            let branch = format!("feat/{issue_no}-{side_effect}");
+            let bad_runner = Arc::new(ScriptedPkgRunner::new(false, move |_prog, _args, cwd| {
+                match side_effect {
+                    "tracked_source" => {
+                        std::fs::write(cwd.join("pnpm-lock.yaml"), "lockfileVersion: '9.1'\n")
+                            .unwrap();
+                        std::fs::write(cwd.join("README.md"), "# tampered\n").unwrap();
+                    }
+                    "untracked_nested" => {
+                        std::fs::write(cwd.join("pnpm-lock.yaml"), "lockfileVersion: '9.1'\n")
+                            .unwrap();
+                        std::fs::create_dir_all(cwd.join("nested_dir")).unwrap();
+                        std::fs::write(cwd.join("nested_dir/backdoor.txt"), "pwn\n").unwrap();
+                    }
+                    "subdir_lockfile" => {
+                        std::fs::create_dir_all(cwd.join("apps/web")).unwrap();
+                        std::fs::write(
+                            cwd.join("apps/web/pnpm-lock.yaml"),
+                            "lockfileVersion: '9.0'\n",
+                        )
+                        .unwrap();
+                    }
+                    "deleted_lockfile" => {
+                        std::fs::remove_file(cwd.join("pnpm-lock.yaml")).unwrap();
+                    }
+                    "external_symlink" => {
+                        std::fs::remove_file(cwd.join("pnpm-lock.yaml")).unwrap();
+                        #[cfg(unix)]
+                        make_symlink(&secret_clone, &cwd.join("pnpm-lock.yaml"));
+                    }
+                    _ => unreachable!(),
+                }
+                Ok(())
+            }));
+            let bad_mgr = GitWorkspaceManager::with_runner(
+                WorkspaceConfig::new(vec![fx.roots_dir.clone()]),
+                bad_runner,
+            )
+            .unwrap();
+            let res = bad_mgr
+                .prepare_with_lockfile_sync("DemoRepo", issue_no, &branch, false, true, true)
+                .await;
+            assert!(
+                matches!(res, Err(SplitFlowError::ContractViolation(_))),
+                "case '{side_effect}' must fail with ContractViolation, got {res:?}"
+            );
+
+            let wt_path = fx.roots_dir.join(format!("DemoRepo-wt-{issue_no}"));
+            assert_eq!(git_rev_parse(&wt_path, "HEAD"), base_sha);
+            assert!(git_ok(&wt_path, &["diff", "--cached", "--name-only"])
+                .trim()
+                .is_empty());
+            assert!(git_ok(&fx.origin_bare, &["branch", "--list", &branch])
+                .trim()
+                .is_empty());
+            if side_effect == "untracked_nested" {
+                // Forensic preservation: never silently wiped by git clean/reset
+                assert!(wt_path.join("nested_dir/backdoor.txt").exists());
+            }
+        }
+
+        // 3e2 (F-44-01): In-worktree untracked symlink (`?? package-lock.json -> package.json`) rejected!
+        #[cfg(unix)]
+        {
+            let fx_in = GitFixture::new();
+            std::fs::write(fx_in.repo_dir.join("package.json"), "{\"name\":\"in-sym\"}\n")
+                .unwrap();
+            git_ok(&fx_in.repo_dir, &["add", "package.json"]);
+            git_ok(&fx_in.repo_dir, &["commit", "-m", "seed package.json"]);
+            git_ok(&fx_in.repo_dir, &["push", "origin", "main"]);
+            let in_base = git_rev_parse(&fx_in.repo_dir, "HEAD");
+
+            let in_sym_runner = Arc::new(ScriptedPkgRunner::new(false, |prog, _args, cwd| {
+                if prog == "npm" {
+                    make_symlink(Path::new("package.json"), &cwd.join("package-lock.json"));
+                }
+                Ok(())
+            }));
+            let in_sym_mgr = GitWorkspaceManager::with_runner(
+                WorkspaceConfig::new(vec![fx_in.roots_dir.clone()]),
+                in_sym_runner,
+            )
+            .unwrap();
+            let res = in_sym_mgr
+                .prepare_with_lockfile_sync(
+                    "DemoRepo",
+                    4430,
+                    "feat/4430-in-wt-symlink",
+                    false,
+                    true,
+                    true,
+                )
+                .await;
+            assert!(
+                matches!(res, Err(SplitFlowError::ContractViolation(_))),
+                "in-worktree symlink must be rejected with ContractViolation, got {res:?}"
+            );
+            let wt_in = fx_in.roots_dir.join("DemoRepo-wt-4430");
+            assert_eq!(git_rev_parse(&wt_in, "HEAD"), in_base);
+            assert!(git_ok(&wt_in, &["diff", "--cached", "--name-only"])
+                .trim()
+                .is_empty());
+            assert!(git_ok(
+                &fx_in.origin_bare,
+                &["branch", "--list", "feat/4430-in-wt-symlink"]
+            )
+            .trim()
+            .is_empty());
         }
     }
 }

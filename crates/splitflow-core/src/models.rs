@@ -50,6 +50,37 @@ pub struct WorktreeContext {
     pub head_commit: String,
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Result returned by `workspace_prepare` (`DD-44-01`).
+///
+/// Flattens [`WorktreeContext`] and omits lockfile sync fields when inactive so default
+/// `update_lockfile=false` responses remain byte-for-byte identical to [`WorktreeContext`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkspacePrepareOutcome {
+    #[serde(flatten)]
+    pub worktree: WorktreeContext,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub updated_lockfiles: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lockfile_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub lockfile_pushed: bool,
+}
+
+impl WorkspacePrepareOutcome {
+    pub fn from_worktree(worktree: WorktreeContext) -> Self {
+        Self {
+            worktree,
+            updated_lockfiles: Vec::new(),
+            lockfile_commit: None,
+            lockfile_pushed: false,
+        }
+    }
+}
+
 /// Frozen coding contract passed to the headless coding engine (Channel 3).
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct CoderTaskSpec {
@@ -444,5 +475,31 @@ mod tests {
         assert_eq!(tauri_spec.runtime_kind, AppRuntimeKind::Tauri);
         assert_eq!(tauri_spec.headless, Some(false));
         assert_eq!(tauri_spec.instances, Some(2));
+    }
+
+    #[test]
+    fn workspace_prepare_outcome_preserves_wire_parity_when_lockfile_sync_inactive() {
+        let wt = fixture_worktree();
+        let plain = WorkspacePrepareOutcome::from_worktree(wt.clone());
+        assert_eq!(
+            serde_json::to_value(&plain).unwrap(),
+            serde_json::to_value(&wt).unwrap()
+        );
+
+        let synced = WorkspacePrepareOutcome {
+            worktree: wt,
+            updated_lockfiles: vec!["pnpm-lock.yaml".into()],
+            lockfile_commit: Some("fedcba9876543210fedcba9876543210fedcba98".into()),
+            lockfile_pushed: true,
+        };
+        let val = serde_json::to_value(&synced).unwrap();
+        assert_eq!(val["updated_lockfiles"], serde_json::json!(["pnpm-lock.yaml"]));
+        assert_eq!(
+            val["lockfile_commit"],
+            serde_json::json!("fedcba9876543210fedcba9876543210fedcba98")
+        );
+        assert_eq!(val["lockfile_pushed"], serde_json::json!(true));
+        let roundtrip: WorkspacePrepareOutcome = serde_json::from_value(val).unwrap();
+        assert_eq!(roundtrip, synced);
     }
 }

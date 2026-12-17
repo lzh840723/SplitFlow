@@ -16,7 +16,7 @@ pub use error::{SplitFlowError, SplitFlowResult};
 pub use models::{
     AppRuntimeKind, CoderEngineKind, CoderTaskSpec, GuiPlaybookSpec, IntegrationProbeSpec,
     JobSnapshot, JobStatus, ProbeActionKind, ProbeActionStep, WorkspaceInspection,
-    WorktreeContext,
+    WorkspacePrepareOutcome, WorktreeContext,
 };
 pub use traits::{
     AuthGuardAdapter, CoderEngineAdapter, JobSupervisor, LocalVerifierAdapter,
