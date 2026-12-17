@@ -4,7 +4,7 @@
 - **基线提交**：`46198c46cdf8a9e2922f0538803fd4c21c9377ff`
 - **独立审查角色**：`design-reviewer`（只读 `research` 子代理 `f7ea38e3-4791-4f00-a6c6-bf149f3ea8b1`，`allowed_paths: []`）
 - **Scope SHA-256 (`scope.md`)**：`e6597d50a6be4e074a126dafe2d40b96a7a086339052548a4e33c5d17996a3af`
-- **Approved Design Bundle Digest (`v3`)**：`d37d6103ade05055d67cc99031c0e738fbbc1ea786d3ee576e2ef5f79ed6dae1`
+- **Approved Design Bundle Digest (`v3`)**：`44c9d0ae71c8cec53e63be54553bae5cacd42bdcbd558adf736122236af08bff`
 - **Round-2 Role Bundle SHA-256**：`7030ccd80e107f4d20651a95b615cbba64a53aa4e72c0f3dd7718a3f170bc215`
 
 ## 受审产物固定摘要
@@ -12,10 +12,10 @@
 | 角色 | 路径 | SHA-256 |
 |---|---|---|
 | `scope` | `docs/design/issue-44/scope.md` | `e6597d50a6be4e074a126dafe2d40b96a7a086339052548a4e33c5d17996a3af` |
-| `design` | `docs/design/issue-44/design.md` | `4bfbe8d3e320b8f9b0487d77bdd74e93cfb99fff17ba8e7ddc865922fb683288` |
-| `test-design` | `docs/design/issue-44/test-design.md` | `4c464156a6766370485e2f3aaf2703ac44749dbdb8a87fe598aba5407faf184e` |
-| `traceability` | `docs/design/issue-44/traceability.json` | `ff11492ddc192171b2a2c2a8e7bb7e3e01a133aed7a347fa32ad00f94c6061c5` |
-| `dependency` | `contracts/mcp-tools.schema.json` | `63cb859920d497575a0334e4263379f7494df01ba10caa742abb5e0ba5f8e04e` |
+| `design`（入 bundle） | `docs/design/issue-44/design.md` | `4bfbe8d3e320b8f9b0487d77bdd74e93cfb99fff17ba8e7ddc865922fb683288` |
+| `test-design`（入 bundle） | `docs/design/issue-44/test-design.md` | `4c464156a6766370485e2f3aaf2703ac44749dbdb8a87fe598aba5407faf184e` |
+| `traceability`（入 bundle） | `docs/design/issue-44/traceability.json` | `ff11492ddc192171b2a2c2a8e7bb7e3e01a133aed7a347fa32ad00f94c6061c5` |
+| `baseline-schema`（`U-44-03` 待更新目标，不入冻结只读 bundle） | `contracts/mcp-tools.schema.json` | `63cb859920d497575a0334e4263379f7494df01ba10caa742abb5e0ba5f8e04e` |
 | `execution-plan`（独立工程计划） | `docs/design/issue-44/execution-plan.json` | `baba08e7006e87aa06ff435542956550991da8207c35de54c8275dfbcbbba371` |
 
 ## 审查轮次汇总
