@@ -1,0 +1,181 @@
+{
+  "schema_version": 1,
+  "issue": 62,
+  "repo": "lzh840723/SplitFlow",
+  "base_commit": "46198c46cdf8a9e2922f0538803fd4c21c9377ff",
+  "units": [
+    {
+      "id": "U-62-01",
+      "parent_unit_id": null,
+      "task_kind": "bounded",
+      "risk": "medium",
+      "requirements": [
+        "REQ-62-01",
+        "REQ-62-02",
+        "REQ-62-03"
+      ],
+      "designs": [
+        "DD-62-01",
+        "DD-62-02",
+        "DD-62-03"
+      ],
+      "tests": [
+        "TC-62-01",
+        "TC-62-02",
+        "TC-62-04",
+        "TC-62-05"
+      ],
+      "inputs": [
+        "docs/design/issue-62/design.md",
+        "docs/design/issue-62/test-design.md",
+        "crates/splitflow-supervisor/src/supervisor.rs",
+        "crates/splitflow-coder/src/quota.rs",
+        "crates/splitflow-coder/src/adapter.rs"
+      ],
+      "outputs": [
+        "crates/splitflow-supervisor/src/lib.rs",
+        "crates/splitflow-supervisor/src/supervisor.rs",
+        "crates/splitflow-coder/Cargo.toml",
+        "crates/splitflow-coder/src/lib.rs",
+        "crates/splitflow-coder/src/config.rs",
+        "crates/splitflow-coder/src/diff_guard.rs",
+        "crates/splitflow-coder/src/prompt.rs",
+        "crates/splitflow-coder/src/qa.rs",
+        "crates/splitflow-coder/src/quota.rs",
+        "crates/splitflow-coder/src/spawner.rs",
+        "crates/splitflow-coder/src/stream_filter.rs",
+        "crates/splitflow-coder/src/adapter.rs"
+      ],
+      "read_paths": [
+        "docs/design/issue-62",
+        "crates/splitflow-core/src",
+        "crates/splitflow-supervisor/src",
+        "crates/splitflow-coder/src"
+      ],
+      "write_paths": [
+        "Cargo.lock",
+        "crates/splitflow-supervisor/src",
+        "crates/splitflow-coder"
+      ],
+      "allowed_paths": [
+        "Cargo.lock",
+        "crates/splitflow-supervisor/src",
+        "crates/splitflow-coder"
+      ],
+      "oracle": "UnixProcessSupervisor enforces sliding idle_timeout + max_runtime with live raw_output_bytes/last_activity_at and fallback idle reset; splitflow-coder implements 0o600 atomic ModelCooldownLedger, agy 1.5.32 usage/Resets-in parsing, default codex disablement, non-interactive agy flags, stream-json condenser, and AgyLiveQaAdapter with fail-closed missing-report & read-only diff guards; cargo test -p splitflow-supervisor -p splitflow-coder exits 0.",
+      "oracle_command": [
+        "cargo",
+        "test",
+        "-p",
+        "splitflow-supervisor",
+        "-p",
+        "splitflow-coder"
+      ],
+      "starting_evidence": "Supervisor currently only supports single max_runtime; quota.rs lacks persistent cooldown ledger and remaining_fraction multi-group support; stream_filter drops Antigravity tool events; no AgyLiveQaAdapter exists on main.",
+      "completion_conditions": [
+        "TC-62-01, TC-62-02, TC-62-04, TC-62-05 pass",
+        "cargo test -p splitflow-supervisor -p splitflow-coder exits 0"
+      ],
+      "depends_on": [],
+      "exclusive_resources": [
+        "cargo-workspace"
+      ],
+      "status": "pending"
+    },
+    {
+      "id": "U-62-02",
+      "parent_unit_id": null,
+      "task_kind": "bounded",
+      "risk": "medium",
+      "requirements": [
+        "REQ-62-01",
+        "REQ-62-02",
+        "REQ-62-03",
+        "REQ-62-04"
+      ],
+      "designs": [
+        "DD-62-01",
+        "DD-62-02",
+        "DD-62-03",
+        "DD-62-04"
+      ],
+      "tests": [
+        "TC-62-03",
+        "TC-62-06",
+        "TC-62-07",
+        "TC-62-08"
+      ],
+      "inputs": [
+        "docs/design/issue-62/design.md",
+        "docs/design/issue-62/test-design.md",
+        "crates/splitflowd/src/tools.rs",
+        "crates/splitflowd/src/assembly.rs",
+        "contracts/mcp-tools.schema.json",
+        "README.md"
+      ],
+      "outputs": [
+        "crates/splitflowd/src/lib.rs",
+        "crates/splitflowd/src/config.rs",
+        "crates/splitflowd/src/state.rs",
+        "crates/splitflowd/src/assembly.rs",
+        "crates/splitflowd/src/doctor.rs",
+        "crates/splitflowd/src/tools.rs",
+        "crates/splitflowd/src/github_tools.rs",
+        "crates/splitflowd/tests/cli_and_assembly.rs",
+        "crates/splitflowd/tests/gateway_contract.rs",
+        "crates/splitflowd/tests/github_tools_e2e.rs",
+        "crates/splitflowd/tests/ops_tools_e2e.rs",
+        "contracts/mcp-tools.schema.json",
+        "skills/splitflow-orchestrator/SKILL.md",
+        ".env.example",
+        "README.md"
+      ],
+      "read_paths": [
+        "docs/design/issue-62",
+        "crates/splitflow-core/src",
+        "crates/splitflow-supervisor/src",
+        "crates/splitflow-coder/src",
+        "crates/splitflow-workspace/src",
+        "crates/splitflowd",
+        "contracts/mcp-tools.schema.json",
+        "skills/splitflow-orchestrator/SKILL.md",
+        ".env.example",
+        "README.md"
+      ],
+      "write_paths": [
+        "Cargo.lock",
+        "crates/splitflowd",
+        "contracts/mcp-tools.schema.json",
+        "skills/splitflow-orchestrator/SKILL.md",
+        ".env.example",
+        "README.md"
+      ],
+      "allowed_paths": [
+        "Cargo.lock",
+        "crates/splitflowd",
+        "contracts/mcp-tools.schema.json",
+        "skills/splitflow-orchestrator/SKILL.md",
+        ".env.example",
+        "README.md"
+      ],
+      "oracle": "splitflowd exposes 9th core MCP tool dispatch_agy_qa with zero-ceremony auto-worktree fast-forward and poll_job ImageContent bridge, enforces SPLITFLOW_MCP_MAX_INLINE_WAIT_SECONDS=25 clamp, disables codex by default, keeps 1:1 9-tool schema parity and <=1200-byte instructions, surgically updates README.md/SKILL.md/.env.example without losing existing documentation, and passes cargo test --workspace.",
+      "oracle_command": [
+        "cargo",
+        "test",
+        "--workspace"
+      ],
+      "starting_evidence": "splitflowd currently exposes 8 core tools without dispatch_agy_qa or inline wait clamping and registers codex by default.",
+      "completion_conditions": [
+        "TC-62-03, TC-62-06, TC-62-07, TC-62-08 pass",
+        "cargo test --workspace exits 0"
+      ],
+      "depends_on": [
+        "U-62-01"
+      ],
+      "exclusive_resources": [
+        "cargo-workspace"
+      ],
+      "status": "pending"
+    }
+  ]
+}
