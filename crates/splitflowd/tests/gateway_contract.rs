@@ -896,7 +896,7 @@ async fn tc_05_origin_rebinding_and_session_hijack_rejected_with_403() {
     for bad_origin in ["https://evil.example", "null"] {
         let resp = server
             .client
-            .post(self.mcp_url_helper(&server))
+            .post(server.mcp_url())
             .header(AUTHORIZATION, "Bearer tok-lzh")
             .header(ORIGIN, bad_origin)
             .header(CONTENT_TYPE, "application/json")
