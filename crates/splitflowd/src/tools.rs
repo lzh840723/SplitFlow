@@ -753,7 +753,11 @@ impl SplitFlowMcpHandler {
 
                 match self.state.adapters.probe_verifier.dispatch_probe(spec).await {
                     Ok(job_id) => {
-                        self.state.track_active_job(job_id.clone());
+                        self.state.track_active_job_for_worktree(
+                            job_id.clone(),
+                            args.repo.clone(),
+                            args.issue_number,
+                        );
                         if args.wait_seconds == 0 {
                             ok_json(&json!({
                                 "job_id": job_id,
@@ -1016,7 +1020,11 @@ impl SplitFlowMcpHandler {
                     .await
                 {
                     Ok(job_id) => {
-                        self.state.track_active_job(job_id.clone());
+                        self.state.track_active_job_for_worktree(
+                            job_id.clone(),
+                            args.repo.clone(),
+                            args.issue_number,
+                        );
                         ok_json(&json!({
                             "job_id": job_id,
                             "verifier": self.state.adapters.gui_verifier.verifier_name(),
@@ -1099,7 +1107,11 @@ impl SplitFlowMcpHandler {
 
                 match adapter.dispatch_coding(spec).await {
                     Ok(job_id) => {
-                        self.state.track_active_job(job_id.clone());
+                        self.state.track_active_job_for_worktree(
+                            job_id.clone(),
+                            args.repo.clone(),
+                            args.issue_number,
+                        );
                         if args.wait_seconds == 0 {
                             return ok_json(&json!({
                                 "job_id": job_id,
@@ -1159,7 +1171,11 @@ impl SplitFlowMcpHandler {
                                         .await
                                     {
                                         Ok(probe_job_id) => {
-                                            self.state.track_active_job(probe_job_id.clone());
+                                            self.state.track_active_job_for_worktree(
+                                                probe_job_id.clone(),
+                                                args.repo.clone(),
+                                                args.issue_number,
+                                            );
                                             coder_snapshot.metadata.insert(
                                                 "cli_probe_triggered".into(),
                                                 json!(true),

@@ -1412,7 +1412,12 @@ impl GhCliControlPlane {
                     return Ok(last_fetched
                         .take()
                         .expect("last_fetched checked above")
-                        .into_timed_out_response(args.pull_number, started, clamped_to));
+                        .into_timed_out_response(
+                        args.pull_number,
+                        started,
+                        effective_wait_seconds,
+                        clamped_to,
+                    ));
                 }
                 Some(deadline)
             } else {
@@ -1432,7 +1437,12 @@ impl GhCliControlPlane {
                 return Ok(last_fetched
                     .take()
                     .expect("budget expiry only occurs on subsequent polls")
-                    .into_timed_out_response(args.pull_number, started, clamped_to));
+                    .into_timed_out_response(
+                        args.pull_number,
+                        started,
+                        effective_wait_seconds,
+                        clamped_to,
+                    ));
             };
 
             let Some((reviews, review_comments)) = self
@@ -1447,7 +1457,12 @@ impl GhCliControlPlane {
                 return Ok(last_fetched
                     .take()
                     .expect("budget expiry only occurs on subsequent polls")
-                    .into_timed_out_response(args.pull_number, started, clamped_to));
+                    .into_timed_out_response(
+                        args.pull_number,
+                        started,
+                        effective_wait_seconds,
+                        clamped_to,
+                    ));
             };
 
             polls_executed += 1;
@@ -1525,6 +1540,7 @@ impl GhCliControlPlane {
                     is_timed_out,
                     polls_executed,
                     started,
+                    effective_wait_seconds,
                     clamped_to,
                 ));
             }
@@ -1587,7 +1603,12 @@ impl GhCliControlPlane {
                 return Ok(last_fetched
                     .take()
                     .expect("last_fetched saved before sleeping")
-                    .into_timed_out_response(args.pull_number, started, clamped_to));
+                    .into_timed_out_response(
+                        args.pull_number,
+                        started,
+                        effective_wait_seconds,
+                        clamped_to,
+                    ));
             }
         }
     }
@@ -1675,6 +1696,7 @@ impl PrWaitFetchedState {
         self,
         pull_number: u64,
         started: tokio::time::Instant,
+        effective_wait_seconds: u64,
         clamped_to: Option<u64>,
     ) -> Value {
         build_pr_wait_review_response(
@@ -1689,6 +1711,7 @@ impl PrWaitFetchedState {
             true,
             self.polls_executed,
             started,
+            effective_wait_seconds,
             clamped_to,
         )
     }
@@ -1707,6 +1730,7 @@ fn build_pr_wait_review_response(
     is_timed_out: bool,
     polls_executed: u64,
     started: tokio::time::Instant,
+    effective_wait_seconds: u64,
     clamped_to: Option<u64>,
 ) -> Value {
     let elapsed_ms = started.elapsed().as_millis() as u64;
@@ -1726,6 +1750,7 @@ fn build_pr_wait_review_response(
         "pr_closed": is_pr_closed,
         "polls_executed": polls_executed,
         "elapsed_ms": elapsed_ms,
+        "effective_wait_seconds": effective_wait_seconds,
         "matched_reviews": matched_reviews,
         "matched_review_comments": matched_review_comments,
         "reviews": reviews,

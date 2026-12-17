@@ -1737,6 +1737,7 @@ async fn tc_62_07_gh_pr_wait_review_clamps_wait_seconds_server_side() {
     let elapsed = started.elapsed();
 
     assert_eq!(res["timed_out"], json!(true));
+    assert_eq!(res["effective_wait_seconds"], json!(1));
     assert_eq!(res["wait_clamped_to_seconds"], json!(1));
     assert!(
         elapsed < Duration::from_millis(2800),
