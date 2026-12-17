@@ -9,7 +9,11 @@ use serde_json::json;
 use splitflow_auth::{
     AuthConfig, AuthProviderMode, IngressMode as AuthIngressMode, SplitFlowAuthGuard,
 };
-use splitflow_coder::{CoderConfig, CoderProcessSpawner, CoderSpawnRequest, HeadlessCoderAdapter};
+use splitflow_coder::{
+    AgyLiveQaAdapter, AgyQaConfig, AgyQaProcessSpawner, AgyQaSpawnRequest, AgyQaSpec, CoderConfig,
+    CoderProcessSpawner, CoderSpawnRequest, HeadlessCoderAdapter, MODEL_COOLDOWNS_FILENAME,
+    QA_CHANNEL_NAME, QA_ENGINE_NAME, QA_VERIFIER_NAME,
+};
 use splitflow_core::{
     CoderEngineAdapter, CoderEngineKind, GuiPlaybookSpec, IntegrationProbeSpec, JobSnapshot,
     JobStatus, JobSupervisor, LocalVerifierAdapter, NotificationHookAdapter, SplitFlowError,
@@ -31,14 +35,15 @@ use crate::github_tools::{GhCliControlPlane, GitHubControlPlaneAdapter};
 use crate::livekit_tools::{LiveKitCliOps, LiveKitOpsAdapter};
 use crate::railway_tools::{RailwayCliOps, RailwayOpsAdapter};
 use crate::shutdown::ShutdownHook;
-use crate::state::{CoderEngineKey, GatewayAdapters};
+use crate::state::{AgyQaVerifierAdapter, CoderEngineKey, GatewayAdapters};
 
-/// Channel ownership tag for O(1) active-job routing in [`CompositeJobSupervisor`] (`DD-2`).
+/// Channel ownership tag for O(1) active-job routing in [`CompositeJobSupervisor`] (`DD-2`, `DD-62-1`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JobChannelOwner {
     Coder,
     CdpProbe,
     MacOsGui,
+    AgyQa,
 }
 
 /// Shared in-memory `job_id -> JobChannelOwner` registry (`DD-2`).
@@ -228,7 +233,10 @@ impl CoderProcessSpawner for SupervisorCoderSpawner {
                     Some(if outcome.violations.is_empty() {
                         "post-run boundary audit failed".to_owned()
                     } else {
-                        format!("post-run boundary violation: {}", outcome.violations.join("; "))
+                        format!(
+                            "post-run boundary violation: {}",
+                            outcome.violations.join("; ")
+                        )
                     })
                 } else {
                     None
@@ -257,6 +265,8 @@ impl CoderProcessSpawner for SupervisorCoderSpawner {
             .collect();
 
         let spawn_req = SpawnJobRequest {
+            job_id: None,
+            create_subdirs: Vec::new(),
             channel: "coder".to_owned(),
             engine: engine_label.to_owned(),
             program: req.program,
@@ -265,12 +275,14 @@ impl CoderProcessSpawner for SupervisorCoderSpawner {
             env: req.env,
             clear_env: false,
             max_runtime: req.max_runtime,
+            idle_timeout: req.idle_timeout,
             initial_metadata: req.initial_metadata,
             line_transform: Some(req.line_filter),
             post_exit_hook: Some(post_exit_hook),
             attempt_label: req.attempt_label,
             fallback_candidates,
             retry_on_failure: req.retry_on_failure,
+            attempt_outcome_hook: req.attempt_outcome_hook,
         };
 
         let job_id = self.supervisor.spawn_job(spawn_req).await?;
@@ -282,6 +294,97 @@ impl CoderProcessSpawner for SupervisorCoderSpawner {
             guard.insert(job_id.clone(), JobChannelOwner::Coder);
         }
         Ok(job_id)
+    }
+}
+
+/// Bridge from `splitflow-coder`'s [`AgyQaProcessSpawner`] to `UnixProcessSupervisor`
+/// backed by `<state_dir>/qa` under [`JobChannelOwner::AgyQa`] (`DD-62-1`).
+#[derive(Clone)]
+pub struct SupervisorQaSpawner {
+    supervisor: Arc<UnixProcessSupervisor>,
+    job_owners: JobOwnerRegistry,
+}
+
+impl SupervisorQaSpawner {
+    pub fn new(supervisor: Arc<UnixProcessSupervisor>, job_owners: JobOwnerRegistry) -> Self {
+        Self {
+            supervisor,
+            job_owners,
+        }
+    }
+}
+
+#[async_trait]
+impl AgyQaProcessSpawner for SupervisorQaSpawner {
+    async fn spawn_qa_process(&self, req: AgyQaSpawnRequest) -> SplitFlowResult<String> {
+        let post_exit = req.post_exit;
+        let post_exit_hook = Box::new(move |ctx: PostExitContext| {
+            Box::pin(async move {
+                let outcome = post_exit(ctx.exit_code).await;
+                PostExitOutcome {
+                    override_failed: outcome.override_failed,
+                    failure_reason: outcome.failure_reason,
+                    modified_files: outcome.modified_files,
+                    screenshot_paths: outcome.screenshot_paths,
+                    uncaught_exceptions: outcome.uncaught_exceptions,
+                    console_errors: outcome.console_errors,
+                    extra_metadata: outcome.extra_metadata,
+                }
+            })
+                as std::pin::Pin<Box<dyn std::future::Future<Output = PostExitOutcome> + Send>>
+        });
+
+        let fallback_candidates = req
+            .fallback_candidates
+            .into_iter()
+            .map(|cand| FallbackCommandCandidate {
+                label: cand.label,
+                program: cand.program,
+                args: cand.args,
+            })
+            .collect();
+
+        let spawn_req = SpawnJobRequest {
+            job_id: Some(req.job_id),
+            create_subdirs: vec!["screenshots".to_owned()],
+            channel: QA_CHANNEL_NAME.to_owned(),
+            engine: QA_ENGINE_NAME.to_owned(),
+            program: req.program,
+            args: req.args,
+            cwd: req.cwd,
+            env: req.env,
+            clear_env: false,
+            max_runtime: req.max_runtime,
+            idle_timeout: req.idle_timeout,
+            initial_metadata: req.initial_metadata,
+            line_transform: Some(req.line_filter),
+            post_exit_hook: Some(post_exit_hook),
+            attempt_label: req.attempt_label,
+            fallback_candidates,
+            retry_on_failure: req.retry_on_failure,
+            attempt_outcome_hook: req.attempt_outcome_hook,
+        };
+
+        let job_id = self.supervisor.spawn_job(spawn_req).await?;
+        {
+            let mut guard = self
+                .job_owners
+                .write()
+                .expect("job_owners lock poisoned");
+            guard.insert(job_id.clone(), JobChannelOwner::AgyQa);
+        }
+        Ok(job_id)
+    }
+}
+
+#[async_trait]
+impl<S: AgyQaProcessSpawner + 'static> AgyQaVerifierAdapter for AgyLiveQaAdapter<S> {
+    fn verifier_name(&self) -> &'static str {
+        QA_VERIFIER_NAME
+    }
+
+    async fn dispatch_agy_qa(&self, spec: AgyQaSpec) -> SplitFlowResult<String> {
+        self.dispatch_qa(spec).await
     }
 }
 
@@ -325,14 +428,17 @@ impl<V: LocalVerifierAdapter + 'static> LocalVerifierAdapter for OwnedVerifierWr
 }
 
 /// Ownership-aware, per-channel-isolated [`JobSupervisor`] unifying Coder (`UnixProcessSupervisor`),
-/// Track A CDP (`StandaloneProbeSupervisor`), and Track B macOS GUI (`GuiJobSupervisor`) (`DD-2`).
+/// Track A CDP (`StandaloneProbeSupervisor`), Track B macOS GUI (`GuiJobSupervisor`),
+/// and Local Antigravity Live QA (`qa_supervisor`) (`DD-2`, `DD-62-1`).
 pub struct CompositeJobSupervisor {
     coder_supervisor: Arc<UnixProcessSupervisor>,
     cdp_supervisor: Arc<dyn JobSupervisor>,
     gui_supervisor: Arc<dyn JobSupervisor>,
+    qa_supervisor: Option<Arc<UnixProcessSupervisor>>,
     coder_state_dir: PathBuf,
     cdp_state_dir: PathBuf,
     gui_state_dir: PathBuf,
+    qa_state_dir: Option<PathBuf>,
     job_owners: JobOwnerRegistry,
     notification_hook: Arc<dyn NotificationHookAdapter>,
     notified_jobs: Arc<Mutex<HashSet<String>>>,
@@ -354,13 +460,25 @@ impl CompositeJobSupervisor {
             coder_supervisor,
             cdp_supervisor,
             gui_supervisor,
+            qa_supervisor: None,
             coder_state_dir,
             cdp_state_dir,
             gui_state_dir,
+            qa_state_dir: None,
             job_owners,
             notification_hook,
             notified_jobs: Arc::new(Mutex::new(HashSet::new())),
         }
+    }
+
+    pub fn with_qa_supervisor(
+        mut self,
+        qa_supervisor: Arc<UnixProcessSupervisor>,
+        qa_state_dir: PathBuf,
+    ) -> Self {
+        self.qa_supervisor = Some(qa_supervisor);
+        self.qa_state_dir = Some(qa_state_dir);
+        self
     }
 
     fn lookup_owner(&self, job_id: &str) -> Option<JobChannelOwner> {
@@ -369,8 +487,8 @@ impl CompositeJobSupervisor {
     }
 
     fn maybe_notify_terminal(&self, owner: JobChannelOwner, snapshot: &JobSnapshot) {
-        // Coder jobs are already notified by `UnixProcessSupervisor`.
-        if owner == JobChannelOwner::Coder {
+        // Coder and AgyQa jobs are already notified by `UnixProcessSupervisor`.
+        if matches!(owner, JobChannelOwner::Coder | JobChannelOwner::AgyQa) {
             return;
         }
         if !is_terminal(snapshot.status) {
@@ -398,8 +516,6 @@ impl CompositeJobSupervisor {
         }
     }
 
-    /// Discover which disjoint channel directory holds `<job_id>/snapshot.json` on disk
-    /// (rejecting symlinks via `symlink_metadata`) (`DD-2`).
     fn discover_disk_owner(&self, job_id: &str) -> SplitFlowResult<Option<JobChannelOwner>> {
         if has_non_symlink_snapshot(&self.coder_state_dir, job_id)? {
             return Ok(Some(JobChannelOwner::Coder));
@@ -410,11 +526,14 @@ impl CompositeJobSupervisor {
         if has_non_symlink_snapshot(&self.gui_state_dir, job_id)? {
             return Ok(Some(JobChannelOwner::MacOsGui));
         }
+        if let Some(ref qa_dir) = self.qa_state_dir {
+            if has_non_symlink_snapshot(qa_dir, job_id)? {
+                return Ok(Some(JobChannelOwner::AgyQa));
+            }
+        }
         Ok(None)
     }
 
-    /// Fail-closed crash reconciliation for orphaned `Queued`/`Running` verifier snapshots
-    /// discovered on disk after a daemon restart (`DD-2`).
     fn reconcile_stale_verifier_snapshot_if_needed(
         &self,
         channel_dir: &Path,
@@ -448,18 +567,22 @@ impl JobSupervisor for CompositeJobSupervisor {
     async fn poll(&self, job_id: &str, tail_lines: usize) -> SplitFlowResult<JobSnapshot> {
         validate_job_id(job_id)?;
 
-        // Step 1: O(1) in-memory ownership fast path.
         if let Some(owner) = self.lookup_owner(job_id) {
             let snap = match owner {
                 JobChannelOwner::Coder => self.coder_supervisor.poll(job_id, tail_lines).await?,
                 JobChannelOwner::CdpProbe => self.cdp_supervisor.poll(job_id, tail_lines).await?,
                 JobChannelOwner::MacOsGui => self.gui_supervisor.poll(job_id, tail_lines).await?,
+                JobChannelOwner::AgyQa => {
+                    let qa_sup = self.qa_supervisor.as_ref().ok_or_else(|| {
+                        SplitFlowError::JobNotFound(job_id.to_owned())
+                    })?;
+                    qa_sup.poll(job_id, tail_lines).await?
+                }
             };
             self.maybe_notify_terminal(owner, &snap);
             return Ok(snap);
         }
 
-        // Step 2: Post-restart per-channel disk discovery & fail-closed stale reconciliation.
         match self.discover_disk_owner(job_id)? {
             Some(JobChannelOwner::Coder) => self.coder_supervisor.poll(job_id, tail_lines).await,
             Some(JobChannelOwner::CdpProbe) => {
@@ -470,6 +593,12 @@ impl JobSupervisor for CompositeJobSupervisor {
                 self.reconcile_stale_verifier_snapshot_if_needed(&self.gui_state_dir, job_id)?;
                 self.gui_supervisor.poll(job_id, tail_lines).await
             }
+            Some(JobChannelOwner::AgyQa) => {
+                let qa_sup = self.qa_supervisor.as_ref().ok_or_else(|| {
+                    SplitFlowError::JobNotFound(job_id.to_owned())
+                })?;
+                qa_sup.poll(job_id, tail_lines).await
+            }
             None => Err(SplitFlowError::JobNotFound(job_id.to_owned())),
         }
     }
@@ -477,18 +606,22 @@ impl JobSupervisor for CompositeJobSupervisor {
     async fn stop(&self, job_id: &str, reason: &str) -> SplitFlowResult<JobSnapshot> {
         validate_job_id(job_id)?;
 
-        // Step 1: O(1) in-memory ownership fast path.
         if let Some(owner) = self.lookup_owner(job_id) {
             let snap = match owner {
                 JobChannelOwner::Coder => self.coder_supervisor.stop(job_id, reason).await?,
                 JobChannelOwner::CdpProbe => self.cdp_supervisor.stop(job_id, reason).await?,
                 JobChannelOwner::MacOsGui => self.gui_supervisor.stop(job_id, reason).await?,
+                JobChannelOwner::AgyQa => {
+                    let qa_sup = self.qa_supervisor.as_ref().ok_or_else(|| {
+                        SplitFlowError::JobNotFound(job_id.to_owned())
+                    })?;
+                    qa_sup.stop(job_id, reason).await?
+                }
             };
             self.maybe_notify_terminal(owner, &snap);
             return Ok(snap);
         }
 
-        // Step 2: Post-restart per-channel disk discovery & fail-closed stale reconciliation.
         match self.discover_disk_owner(job_id)? {
             Some(JobChannelOwner::Coder) => self.coder_supervisor.stop(job_id, reason).await,
             Some(JobChannelOwner::CdpProbe) => {
@@ -498,6 +631,12 @@ impl JobSupervisor for CompositeJobSupervisor {
             Some(JobChannelOwner::MacOsGui) => {
                 self.reconcile_stale_verifier_snapshot_if_needed(&self.gui_state_dir, job_id)?;
                 self.gui_supervisor.stop(job_id, reason).await
+            }
+            Some(JobChannelOwner::AgyQa) => {
+                let qa_sup = self.qa_supervisor.as_ref().ok_or_else(|| {
+                    SplitFlowError::JobNotFound(job_id.to_owned())
+                })?;
+                qa_sup.stop(job_id, reason).await
             }
             None => Err(SplitFlowError::JobNotFound(job_id.to_owned())),
         }
@@ -542,10 +681,7 @@ impl ShutdownHook for CompositeShutdownHook {
     }
 }
 
-/// Assemble the full production adapter graph from [`DaemonConfig`] (`DD-2`).
-///
-/// Returns `(GatewayAdapters, Option<Arc<SplitFlowAuthGuard>>)` where the typed OAuth guard
-/// is `Some` when running in `GitHubOAuth` mode so HTTP OAuth 2.1 endpoints can be mounted.
+/// Assemble the full production adapter graph from [`DaemonConfig`] (`DD-2`, `DD-62-1`).
 pub fn build_production_adapters(
     config: &DaemonConfig,
 ) -> SplitFlowResult<(GatewayAdapters, Option<Arc<SplitFlowAuthGuard>>)> {
@@ -554,16 +690,23 @@ pub fn build_production_adapters(
     build_production_adapters_with_auth_guard(config, auth_guard)
 }
 
-/// Same as [`build_production_adapters`] but accepts a pre-built [`SplitFlowAuthGuard`]
-/// (useful for offline integration tests injecting a loopback GitHub OAuth client stub).
 pub fn build_production_adapters_with_auth_guard(
     config: &DaemonConfig,
     auth_guard: Arc<SplitFlowAuthGuard>,
 ) -> SplitFlowResult<(GatewayAdapters, Option<Arc<SplitFlowAuthGuard>>)> {
-    // 1. Disjoint 0o700 per-channel state subdirectories (`DD-2`).
+    // 1. Disjoint 0o700 per-channel state subdirectories (`DD-2`, `DD-62-1`).
     let coder_state_dir = ensure_channel_state_dir(&config.state_dir, "coder")?;
     let cdp_state_dir = ensure_channel_state_dir(&config.state_dir, "cdp")?;
     let gui_state_dir = ensure_channel_state_dir(&config.state_dir, "gui")?;
+    let qa_state_dir = ensure_channel_state_dir(&config.state_dir, "qa")?;
+    let canonical_base_state = fs::canonicalize(&config.state_dir)?;
+    let cooldown_ledger_path = canonical_base_state.join(MODEL_COOLDOWNS_FILENAME);
+
+    let idle_timeout = if config.coder_idle_timeout_seconds == 0 {
+        None
+    } else {
+        Some(Duration::from_secs(config.coder_idle_timeout_seconds))
+    };
 
     // 2. Notification hook.
     let notification_hook = build_notification_hook(config)?;
@@ -578,10 +721,14 @@ pub fn build_production_adapters_with_auth_guard(
     let workspace_manager: Arc<dyn splitflow_core::WorkspaceManagerAdapter> =
         Arc::new(GitWorkspaceManager::new(ws_cfg)?);
 
-    // 4. Shared job ownership table + UnixProcessSupervisor + Channel 3 Coder adapters.
+    // 4. Shared job ownership table + UnixProcessSupervisors + Channel 3 Coder adapters.
     let job_owners: JobOwnerRegistry = Arc::new(RwLock::new(HashMap::new()));
     let process_supervisor = Arc::new(UnixProcessSupervisor::new(
         SupervisorConfig::with_state_dir(&coder_state_dir),
+        Arc::clone(&notification_hook),
+    )?);
+    let qa_process_supervisor = Arc::new(UnixProcessSupervisor::new(
+        SupervisorConfig::with_state_dir(&qa_state_dir),
         Arc::clone(&notification_hook),
     )?);
 
@@ -589,11 +736,11 @@ pub fn build_production_adapters_with_auth_guard(
         SupervisorCoderSpawner::new(Arc::clone(&process_supervisor), Arc::clone(&job_owners));
 
     let mut coder_engines: BTreeMap<CoderEngineKey, Arc<dyn CoderEngineAdapter>> = BTreeMap::new();
-    for engine in [
-        CoderEngineKind::Agy,
-        CoderEngineKind::Claude,
-        CoderEngineKind::Codex,
-    ] {
+    let mut enabled_engines = vec![CoderEngineKind::Agy, CoderEngineKind::Claude];
+    if config.enable_codex_engine {
+        enabled_engines.push(CoderEngineKind::Codex);
+    }
+    for engine in enabled_engines {
         let coder_cfg = CoderConfig {
             engine,
             agy_bin: config.agy_bin.clone(),
@@ -604,6 +751,10 @@ pub fn build_production_adapters_with_auth_guard(
             require_frozen_spec: config.require_frozen_spec,
             agy_model_chain: config.agy_model_chain.clone(),
             agy_usage_preflight: config.agy_usage_preflight,
+            idle_timeout,
+            cooldown_ledger_path: Some(cooldown_ledger_path.clone()),
+            model_cooldown_base_secs: config.model_cooldown_base_secs,
+            enable_codex_engine: config.enable_codex_engine,
             ..CoderConfig::default()
         };
         coder_engines.insert(
@@ -622,6 +773,10 @@ pub fn build_production_adapters_with_auth_guard(
             require_frozen_spec: config.require_frozen_spec,
             agy_model_chain: config.agy_model_chain.clone(),
             agy_usage_preflight: config.agy_usage_preflight,
+            idle_timeout,
+            cooldown_ledger_path: Some(cooldown_ledger_path.clone()),
+            model_cooldown_base_secs: config.model_cooldown_base_secs,
+            enable_codex_engine: config.enable_codex_engine,
             ..CoderConfig::default()
         };
         coder_engines.insert(
@@ -630,7 +785,7 @@ pub fn build_production_adapters_with_auth_guard(
         );
     }
 
-    // 5. Channel 2: Track A CDP Verifier + Track B macOS Gemini GUI Verifier.
+    // 5. Channel 2: Track A CDP Verifier, Track B macOS Gemini GUI Verifier & Local Antigravity Live QA Verifier.
     let mut cdp_cfg = CdpVerifierConfig::with_state_dir(cdp_state_dir.clone())?;
     cdp_cfg.default_timeout = Duration::from_secs(config.probe_timeout_seconds);
     let cdp_verifier = CdpProbeVerifier::new(cdp_cfg);
@@ -654,17 +809,33 @@ pub fn build_production_adapters_with_auth_guard(
         Arc::clone(&job_owners),
     ));
 
+    let qa_spawner =
+        SupervisorQaSpawner::new(Arc::clone(&qa_process_supervisor), Arc::clone(&job_owners));
+    let mut qa_cfg = AgyQaConfig::with_state_dir(qa_state_dir.clone());
+    qa_cfg.agy_bin = config.agy_bin.clone();
+    qa_cfg.agy_model_chain = config.agy_model_chain.clone();
+    qa_cfg.agy_usage_preflight = config.agy_usage_preflight;
+    qa_cfg.idle_timeout = idle_timeout;
+    qa_cfg.cooldown_ledger_path = Some(cooldown_ledger_path);
+    qa_cfg.model_cooldown_base_secs = config.model_cooldown_base_secs;
+    qa_cfg.require_unlocked_desktop = config.qa_require_unlocked_desktop;
+    let agy_qa_verifier: Arc<dyn AgyQaVerifierAdapter> =
+        Arc::new(AgyLiveQaAdapter::new(qa_cfg, qa_spawner));
+
     // 6. Ownership-aware CompositeJobSupervisor + CompositeShutdownHook.
-    let composite_supervisor = Arc::new(CompositeJobSupervisor::new(
-        process_supervisor,
-        cdp_supervisor,
-        gui_supervisor,
-        coder_state_dir,
-        cdp_state_dir,
-        gui_state_dir,
-        Arc::clone(&job_owners),
-        Arc::clone(&notification_hook),
-    ));
+    let composite_supervisor = Arc::new(
+        CompositeJobSupervisor::new(
+            process_supervisor,
+            cdp_supervisor,
+            gui_supervisor,
+            coder_state_dir,
+            cdp_state_dir,
+            gui_state_dir,
+            Arc::clone(&job_owners),
+            Arc::clone(&notification_hook),
+        )
+        .with_qa_supervisor(qa_process_supervisor, qa_state_dir),
+    );
     let shutdown_hook: Arc<dyn ShutdownHook> = Arc::new(CompositeShutdownHook::new(
         Arc::clone(&composite_supervisor),
         job_owners,
@@ -700,6 +871,7 @@ pub fn build_production_adapters_with_auth_guard(
         workspace_manager,
         probe_verifier,
         gui_verifier,
+        agy_qa_verifier: Some(agy_qa_verifier),
         coder_engines,
         job_supervisor: composite_supervisor,
         notification_hook,

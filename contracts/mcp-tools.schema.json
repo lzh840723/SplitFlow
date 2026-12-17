@@ -91,7 +91,7 @@
             "default": 0,
             "minimum": 0,
             "maximum": 180,
-            "description": "Optional inline wait duration in seconds (0..=180). When 0, returns job_id immediately; when > 0, waits up to wait_seconds with MCP progress heartbeats and returns JobSnapshot JSON."
+            "description": "Optional inline wait duration in seconds (0..=180, clamped server-side by SPLITFLOW_MCP_MAX_INLINE_WAIT_SECONDS). When 0, returns job_id immediately; when > 0, waits and returns JobSnapshot JSON."
           },
           "tail_lines": {
             "type": "integer",
@@ -102,6 +102,37 @@
           }
         },
         "required": ["repo", "issue_number", "runtime_kind"]
+      }
+    },
+    {
+      "name": "dispatch_agy_qa",
+      "channel": "local_verification",
+      "description": "Delegate live foreground application launch, interactive QA walkthrough, macOS screenshot capture, and structured bug/verification reporting directly to local Mac Antigravity (`agy`) inside an isolated read-only worktree—without requiring `dplan` frozen specs or target-repo code modifications first. Captured PNG screenshots can be retrieved inline via `poll_job(include_screenshots=true)`.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "repo": { "type": "string", "description": "Local repository directory name." },
+          "issue_number": { "type": "integer", "minimum": 1, "description": "Optional target issue worktree slot. When omitted, auto-prepares an isolated QA worktree (issue slot 999999) from the remote default branch or 'branch'." },
+          "branch": { "type": "string", "description": "Optional git branch to prepare/checkout for QA (defaults to 'qa/splitflow-live-verify' when issue_number is omitted)." },
+          "install_deps": { "type": "boolean", "default": true, "description": "Whether to install frozen lockfile dependencies when auto-preparing the QA worktree." },
+          "test_playbook": { "type": "string", "description": "Step-by-step live app launch, UI/audio walkthrough, and bug-hunting instructions for local Mac Antigravity." },
+          "model_hint": { "type": "string", "description": "Optional per-job model override (e.g. 'gemini-4-neon-high'). When omitted, uses SPLITFLOW_AGY_MODEL_CHAIN with persistent 429 cooldown ledger and fallback." },
+          "wait_seconds": {
+            "type": "integer",
+            "default": 0,
+            "minimum": 0,
+            "maximum": 180,
+            "description": "Optional inline wait duration in seconds (0..=180, clamped server-side by SPLITFLOW_MCP_MAX_INLINE_WAIT_SECONDS)."
+          },
+          "tail_lines": {
+            "type": "integer",
+            "default": 40,
+            "minimum": 0,
+            "maximum": 200,
+            "description": "Maximum log tail lines included when wait_seconds > 0 (0..=200)."
+          }
+        },
+        "required": ["repo", "test_playbook"]
       }
     },
     {
@@ -145,7 +176,7 @@
             "default": 0,
             "minimum": 0,
             "maximum": 180,
-            "description": "Optional inline wait duration in seconds (0..=180). When 0, returns job_id immediately; when > 0, waits up to wait_seconds with MCP progress heartbeats and returns JobSnapshot JSON."
+            "description": "Optional inline wait duration in seconds (0..=180, clamped server-side by SPLITFLOW_MCP_MAX_INLINE_WAIT_SECONDS). When 0, returns job_id immediately; when > 0, waits and returns JobSnapshot JSON."
           },
           "tail_lines": {
             "type": "integer",
@@ -183,7 +214,7 @@
             "default": 0,
             "minimum": 0,
             "maximum": 180,
-            "description": "Optional server-side long-poll duration in seconds (0..=180) with MCP progress heartbeats every 15s before returning if the job is still QUEUED or RUNNING."
+            "description": "Optional server-side long-poll duration in seconds (0..=180, clamped server-side by SPLITFLOW_MCP_MAX_INLINE_WAIT_SECONDS) with MCP progress heartbeats every 15s before returning if the job is still QUEUED or RUNNING."
           },
           "include_screenshots": {
             "type": "boolean",

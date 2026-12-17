@@ -18,13 +18,15 @@ use rmcp::service::{Peer, RequestContext};
 use rmcp::RoleServer;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use splitflow_coder::AgyQaSpec;
 use splitflow_core::{
     AppRuntimeKind, CoderEngineKind, CoderTaskSpec, GuiPlaybookSpec, IntegrationProbeSpec,
     JobSnapshot, JobStatus, ProbeActionStep, SplitFlowError, WorktreeContext,
 };
 
 use crate::github_tools::{
-    build_github_tool_definitions, is_github_tool_name, GhProgressCallback, GitHubToolError,
+    build_github_tool_definitions, is_github_tool_name, validate_git_ref_or_branch,
+    GhProgressCallback, GitHubToolError,
 };
 use crate::livekit_tools::{
     build_livekit_tool_definitions, is_livekit_tool_name, LiveKitToolError,
@@ -35,24 +37,30 @@ use crate::railway_tools::{
 use crate::state::GatewayState;
 
 /// Concise SplitFlow 5-stage workflow instructions injected via MCP
-/// `InitializeResult.instructions` (`DD-34-1`, `DD-38-3`, `DD-39-4`, `DD-56-1`, `DD-59-5`, <= 1,200 bytes).
+/// `InitializeResult.instructions` (`DD-34-1`, `DD-38-3`, `DD-39-4`, `DD-56-1`, `DD-59-5`, `DD-62-4`, <= 1,200 bytes).
 pub const SPLITFLOW_MCP_INSTRUCTIONS: &str = "\
 SplitFlow 5-stage workflow (Cloud Brain + local macOS splitflowd):
 1. Issue: align scope & AC, open structured GitHub Issue.
 2. dplan: freeze docs/design/issue-<N>/{design.md,test-design.md,traceability.json,review.md} via docs-only PR (Refs #<N>) & merge.
 3. dtask: workspace_prepare, then dispatch_coder_job (frozen spec_path + allowed_paths; supports wait_seconds & auto_run_cli_probe) for code/unit-test files only (no full tests/builds in agy); open PR.
-4. DAccept (0 Agy tokens): review PR (gh_pr_wait_review), run Stage 4a run_integration_probe(cli) gate -> Stage 4b real-host probe (tauri/electron/web, headless/instances/steps + poll_job(include_screenshots=true)); narrow hotfix on failure.
+4. DAccept: review PR (gh_pr_wait_review), run Stage 4a run_integration_probe(cli) gate -> Stage 4b real-host probe (tauri/electron/web) or dispatch_agy_qa (live Mac Agy QA) + poll_job(include_screenshots=true); hotfix on fail.
 5. dclose: squash-merge PR, workspace_cleanup, post summary, close Issue.
 
 Hard invariants:
-- Require frozen spec_path (docs/design/issue-<N>/design.md) & non-empty allowed_paths (no docs/design/) for dispatch_coder_job.
-- Loop poll_job(wait_seconds=120, tail_lines=10) in-turn until terminal; never use timer subagents.
+- Frozen spec_path & allowed_paths (no docs/design/) required for dispatch_coder_job; use dispatch_agy_qa for zero-mod live app QA.
+- Loop poll_job(wait_seconds=25, tail_lines=10) in-turn until terminal; never use timer subagents.
 - Never merge/close until probes pass (uncaught_exceptions==[], console_errors==[]) & reviews resolve.
 - Use built-in gh_* tools directly when listed in tools/list.";
 
 const _: () = assert!(SPLITFLOW_MCP_INSTRUCTIONS.len() <= 1200);
 
-/// Maximum allowed `wait_seconds` for `poll_job` and inline waits (`DD-34-2`, `DD-56-1`).
+/// Reserved isolated worktree issue slot used by `dispatch_agy_qa` when `issue_number` is omitted (`DD-62-1`).
+pub const DEFAULT_QA_WORKTREE_ISSUE_NUMBER: u64 = 999_999;
+
+/// Default local branch name checked out from remote default branch for zero-ceremony QA runs (`DD-62-1`).
+pub const DEFAULT_QA_BRANCH: &str = "qa/splitflow-live-verify";
+
+/// Maximum wire-allowed `wait_seconds` for `poll_job` and inline waits (`DD-34-2`, `DD-56-1`).
 pub const MAX_POLL_WAIT_SECONDS: u64 = 180;
 
 /// Internal poll granularity in milliseconds for server-side waits (`DD-56-1`, `<200ms` wakeup).
@@ -111,8 +119,7 @@ impl From<WireRuntimeKind> for AppRuntimeKind {
     }
 }
 
-/// Wire coder engine enum matching `contracts/mcp-tools.schema.json` strictly
-/// (`agy | claude | codex`, never leaking `CoderEngineKind::Custom` onto the wire).
+/// Wire coder engine enum matching `contracts/mcp-tools.schema.json` strictly (`agy | claude | codex`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum WireCoderEngine {
@@ -180,6 +187,24 @@ pub struct RunIntegrationProbeArgs {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct DispatchAgyQaArgs {
+    pub repo: String,
+    #[serde(default)]
+    pub issue_number: Option<u64>,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default = "default_true")]
+    pub install_deps: bool,
+    pub test_playbook: String,
+    #[serde(default)]
+    pub model_hint: Option<String>,
+    #[serde(default)]
+    pub wait_seconds: u64,
+    #[serde(default = "default_poll_tail")]
+    pub tail_lines: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct DispatchLocalGeminiGuiArgs {
     pub repo: String,
     pub issue_number: u64,
@@ -235,7 +260,7 @@ fn schema_object(value: Value) -> Arc<JsonObject> {
     Arc::new(map)
 }
 
-/// Build the 8 standard three-channel MCP tool definitions aligned 1:1 with
+/// Build the 9 standard three-channel MCP tool definitions aligned 1:1 with
 /// `contracts/mcp-tools.schema.json`.
 pub fn build_tool_definitions() -> Vec<Tool> {
     vec![
@@ -323,7 +348,7 @@ pub fn build_tool_definitions() -> Vec<Tool> {
                         "default": 0,
                         "minimum": 0,
                         "maximum": 180,
-                        "description": "Optional inline wait duration in seconds (0..=180). When 0, returns job_id immediately; when > 0, waits up to wait_seconds with MCP progress heartbeats and returns JobSnapshot JSON."
+                        "description": "Optional inline wait duration in seconds (0..=180, clamped server-side by SPLITFLOW_MCP_MAX_INLINE_WAIT_SECONDS). When 0, returns job_id immediately; when > 0, waits and returns JobSnapshot JSON."
                     },
                     "tail_lines": {
                         "type": "integer",
@@ -334,6 +359,36 @@ pub fn build_tool_definitions() -> Vec<Tool> {
                     }
                 },
                 "required": ["repo", "issue_number", "runtime_kind"]
+            })),
+        ),
+        Tool::new(
+            Cow::Borrowed("dispatch_agy_qa"),
+            Cow::Borrowed("Delegate live foreground application launch, interactive QA walkthrough, macOS screenshot capture, and structured bug/verification reporting directly to local Mac Antigravity (`agy`) inside an isolated read-only worktree—without requiring `dplan` frozen specs or target-repo code modifications first. Captured PNG screenshots can be retrieved inline via `poll_job(include_screenshots=true)`."),
+            schema_object(json!({
+                "type": "object",
+                "properties": {
+                    "repo": { "type": "string", "description": "Local repository directory name." },
+                    "issue_number": { "type": "integer", "minimum": 1, "description": "Optional target issue worktree slot. When omitted, auto-prepares an isolated QA worktree (issue slot 999999) from the remote default branch or 'branch'." },
+                    "branch": { "type": "string", "description": "Optional git branch to prepare/checkout for QA (defaults to 'qa/splitflow-live-verify' when issue_number is omitted)." },
+                    "install_deps": { "type": "boolean", "default": true, "description": "Whether to install frozen lockfile dependencies when auto-preparing the QA worktree." },
+                    "test_playbook": { "type": "string", "description": "Step-by-step live app launch, UI/audio walkthrough, and bug-hunting instructions for local Mac Antigravity." },
+                    "model_hint": { "type": "string", "description": "Optional per-job model override (e.g. 'gemini-4-neon-high'). When omitted, uses SPLITFLOW_AGY_MODEL_CHAIN with persistent 429 cooldown ledger and fallback." },
+                    "wait_seconds": {
+                        "type": "integer",
+                        "default": 0,
+                        "minimum": 0,
+                        "maximum": 180,
+                        "description": "Optional inline wait duration in seconds (0..=180, clamped server-side by SPLITFLOW_MCP_MAX_INLINE_WAIT_SECONDS)."
+                    },
+                    "tail_lines": {
+                        "type": "integer",
+                        "default": 40,
+                        "minimum": 0,
+                        "maximum": 200,
+                        "description": "Maximum log tail lines included when wait_seconds > 0 (0..=200)."
+                    }
+                },
+                "required": ["repo", "test_playbook"]
             })),
         ),
         Tool::new(
@@ -375,7 +430,7 @@ pub fn build_tool_definitions() -> Vec<Tool> {
                         "default": 0,
                         "minimum": 0,
                         "maximum": 180,
-                        "description": "Optional inline wait duration in seconds (0..=180). When 0, returns job_id immediately; when > 0, waits up to wait_seconds with MCP progress heartbeats and returns JobSnapshot JSON."
+                        "description": "Optional inline wait duration in seconds (0..=180, clamped server-side by SPLITFLOW_MCP_MAX_INLINE_WAIT_SECONDS). When 0, returns job_id immediately; when > 0, waits and returns JobSnapshot JSON."
                     },
                     "tail_lines": {
                         "type": "integer",
@@ -412,7 +467,7 @@ pub fn build_tool_definitions() -> Vec<Tool> {
                         "default": 0,
                         "minimum": 0,
                         "maximum": 180,
-                        "description": "Optional server-side long-poll duration in seconds (0..=180) with MCP progress heartbeats every 15s before returning if the job is still QUEUED or RUNNING."
+                        "description": "Optional server-side long-poll duration in seconds (0..=180, clamped server-side by SPLITFLOW_MCP_MAX_INLINE_WAIT_SECONDS) with MCP progress heartbeats every 15s before returning if the job is still QUEUED or RUNNING."
                     },
                     "include_screenshots": {
                         "type": "boolean",
@@ -445,8 +500,6 @@ pub fn build_tool_definitions() -> Vec<Tool> {
     ]
 }
 
-/// Best-effort MCP `notifications/progress` reporter extracted from a tool call's
-/// `RequestContext<RoleServer>` (`DD-56-1`).
 #[derive(Clone)]
 struct ProgressReporter {
     peer: Peer<RoleServer>,
@@ -482,7 +535,7 @@ impl ProgressReporter {
     }
 }
 
-/// RMCP `ServerHandler` implementation exposing the 8 core SplitFlow three-channel tools
+/// RMCP `ServerHandler` implementation exposing the 9 core SplitFlow three-channel tools
 /// and (when enabled) the 10 built-in slim `gh_*` GitHub control-plane tools.
 #[derive(Clone)]
 pub struct SplitFlowMcpHandler {
@@ -510,9 +563,17 @@ impl SplitFlowMcpHandler {
         }
     }
 
-    /// Poll a job until it reaches a terminal state or `deadline` expires, sleeping in
-    /// `POLL_STEP_MILLIS` (100ms) steps for `<200ms` wakeup and emitting best-effort
-    /// MCP `notifications/progress` heartbeats every `PROGRESS_HEARTBEAT_INTERVAL_SECS` (15s).
+    /// Clamp a non-zero wire `wait_seconds` (`0..=180`) to `config.mcp_max_inline_wait_seconds`
+    /// (`DD-62-4`) so MCP RPCs return before Cloud Gemini's ~45s gateway deadline.
+    fn clamp_effective_wait(&self, requested_wait_seconds: u64) -> (u64, bool) {
+        let cap = self.state.config.mcp_max_inline_wait_seconds;
+        if requested_wait_seconds > cap {
+            (cap, true)
+        } else {
+            (requested_wait_seconds, false)
+        }
+    }
+
     async fn wait_for_job_snapshot_until(
         &self,
         job_id: &str,
@@ -700,20 +761,164 @@ impl SplitFlowMcpHandler {
                                 "status": "QUEUED"
                             }))
                         } else {
+                            let (effective_wait, clamped) =
+                                self.clamp_effective_wait(args.wait_seconds);
                             let deadline = tokio::time::Instant::now()
-                                + Duration::from_secs(args.wait_seconds);
+                                + Duration::from_secs(effective_wait);
                             match self
                                 .wait_for_job_snapshot_until(
                                     &job_id,
                                     args.tail_lines,
                                     Some(deadline),
-                                    Some(args.wait_seconds as f64),
+                                    Some(effective_wait as f64),
                                     &progress,
                                     "probe",
                                 )
                                 .await
                             {
-                                Ok(snapshot) => ok_json(&snapshot),
+                                Ok(mut snapshot) => {
+                                    if clamped {
+                                        snapshot.metadata.insert(
+                                            "wait_clamped_to_seconds".into(),
+                                            json!(effective_wait),
+                                        );
+                                    }
+                                    ok_json(&snapshot)
+                                }
+                                Err(err) => Ok(domain_error_result(err)),
+                            }
+                        }
+                    }
+                    Err(err) => Ok(domain_error_result(err)),
+                }
+            }
+            "dispatch_agy_qa" => {
+                let args: DispatchAgyQaArgs = parse_args(raw_args)?;
+                require_nonempty(&args.repo, "repo")?;
+                if let Some(issue) = args.issue_number {
+                    require_issue_number(issue)?;
+                }
+                if let Some(ref raw_branch) = args.branch {
+                    if let Err(GitHubToolError::InvalidParams(msg)) =
+                        validate_git_ref_or_branch(raw_branch, "branch")
+                    {
+                        return Err(ErrorData::invalid_params(msg, None));
+                    }
+                }
+                require_nonempty(&args.test_playbook, "test_playbook")?;
+                if args.test_playbook.contains('\0') {
+                    return Err(ErrorData::invalid_params(
+                        "parameter 'test_playbook' must not contain NUL bytes",
+                        None,
+                    ));
+                }
+                if let Some(ref model_hint) = args.model_hint {
+                    if let Err(err) =
+                        splitflow_coder::validate_hint_token(model_hint, "model_hint")
+                    {
+                        return Err(ErrorData::invalid_params(err.to_string(), None));
+                    }
+                }
+                require_wait_seconds(args.wait_seconds)?;
+                require_tail_lines(args.tail_lines)?;
+
+                let Some(ref qa_verifier) = self.state.adapters.agy_qa_verifier else {
+                    return Ok(domain_error_result(SplitFlowError::Unsupported(
+                        "local Antigravity live QA verifier is not registered in this gateway"
+                            .into(),
+                    )));
+                };
+
+                let worktree = match (args.issue_number, args.branch.as_deref()) {
+                    (Some(issue), Some(branch)) => {
+                        match self
+                            .state
+                            .adapters
+                            .workspace_manager
+                            .prepare(&args.repo, issue, branch, args.install_deps)
+                            .await
+                        {
+                            Ok(wt) => {
+                                self.state.record_prepared_worktree(wt.clone());
+                                wt
+                            }
+                            Err(err) => return Ok(domain_error_result(err)),
+                        }
+                    }
+                    (Some(issue), None) => {
+                        match self.state.get_prepared_worktree(&args.repo, issue) {
+                            Ok(wt) => wt,
+                            Err(err) => return Ok(domain_error_result(err)),
+                        }
+                    }
+                    (None, maybe_branch) => {
+                        let branch = maybe_branch.unwrap_or(DEFAULT_QA_BRANCH);
+                        match self
+                            .state
+                            .adapters
+                            .workspace_manager
+                            .prepare(
+                                &args.repo,
+                                DEFAULT_QA_WORKTREE_ISSUE_NUMBER,
+                                branch,
+                                args.install_deps,
+                            )
+                            .await
+                        {
+                            Ok(wt) => {
+                                self.state.record_prepared_worktree(wt.clone());
+                                wt
+                            }
+                            Err(err) => return Ok(domain_error_result(err)),
+                        }
+                    }
+                };
+
+                let spec = AgyQaSpec {
+                    worktree,
+                    test_playbook: args.test_playbook,
+                    model_hint: args.model_hint,
+                    timeout_seconds: self
+                        .state
+                        .config
+                        .coder_max_runtime_seconds
+                        .max(self.state.config.probe_timeout_seconds),
+                };
+
+                match qa_verifier.dispatch_agy_qa(spec).await {
+                    Ok(job_id) => {
+                        self.state.track_active_job(job_id.clone());
+                        if args.wait_seconds == 0 {
+                            ok_json(&json!({
+                                "job_id": job_id,
+                                "verifier": qa_verifier.verifier_name(),
+                                "status": "QUEUED"
+                            }))
+                        } else {
+                            let (effective_wait, clamped) =
+                                self.clamp_effective_wait(args.wait_seconds);
+                            let deadline = tokio::time::Instant::now()
+                                + Duration::from_secs(effective_wait);
+                            match self
+                                .wait_for_job_snapshot_until(
+                                    &job_id,
+                                    args.tail_lines,
+                                    Some(deadline),
+                                    Some(effective_wait as f64),
+                                    &progress,
+                                    "agy_qa",
+                                )
+                                .await
+                            {
+                                Ok(mut snapshot) => {
+                                    if clamped {
+                                        snapshot.metadata.insert(
+                                            "wait_clamped_to_seconds".into(),
+                                            json!(effective_wait),
+                                        );
+                                    }
+                                    ok_json(&snapshot)
+                                }
                                 Err(err) => Ok(domain_error_result(err)),
                             }
                         }
@@ -788,8 +993,6 @@ impl SplitFlowMcpHandler {
                     }
                 }
 
-                // Evaluate CoderTaskSpec::validate_contract() BEFORE worktree or engine lookup
-                // so malformed/escaping allowed_paths or docs/design/ overlaps always return -32602.
                 let placeholder_spec = CoderTaskSpec {
                     worktree: WorktreeContext {
                         repo_name: args.repo.clone(),
@@ -812,6 +1015,12 @@ impl SplitFlowMcpHandler {
                     placeholder_spec.validate_contract()
                 {
                     return Err(ErrorData::invalid_params(msg, None));
+                }
+
+                if engine_kind == CoderEngineKind::Codex && !self.state.config.enable_codex_engine {
+                    return Ok(domain_error_result(SplitFlowError::Unsupported(
+                        "codex engine is disabled by default (no remaining quota; set SPLITFLOW_ENABLE_CODEX_ENGINE=true to re-enable); use engine='agy'".into(),
+                    )));
                 }
 
                 let worktree = match self.state.get_prepared_worktree(&args.repo, args.issue_number)
@@ -843,9 +1052,11 @@ impl SplitFlowMcpHandler {
                             }));
                         }
 
+                        let (effective_wait, clamped) =
+                            self.clamp_effective_wait(args.wait_seconds);
                         let deadline =
-                            tokio::time::Instant::now() + Duration::from_secs(args.wait_seconds);
-                        let total_wait = Some(args.wait_seconds as f64);
+                            tokio::time::Instant::now() + Duration::from_secs(effective_wait);
+                        let total_wait = Some(effective_wait as f64);
                         let mut coder_snapshot = match self
                             .wait_for_job_snapshot_until(
                                 &job_id,
@@ -860,6 +1071,13 @@ impl SplitFlowMcpHandler {
                             Ok(snap) => snap,
                             Err(err) => return Ok(domain_error_result(err)),
                         };
+
+                        if clamped {
+                            coder_snapshot.metadata.insert(
+                                "wait_clamped_to_seconds".into(),
+                                json!(effective_wait),
+                            );
+                        }
 
                         if args.auto_run_cli_probe {
                             match coder_snapshot.status {
@@ -984,13 +1202,15 @@ impl SplitFlowMcpHandler {
                     ));
                 }
 
-                let (deadline, total_wait) = if args.wait_seconds > 0 {
+                let (deadline, total_wait, clamped_to) = if args.wait_seconds > 0 {
+                    let (effective_wait, clamped) = self.clamp_effective_wait(args.wait_seconds);
                     (
-                        Some(tokio::time::Instant::now() + Duration::from_secs(args.wait_seconds)),
-                        Some(args.wait_seconds as f64),
+                        Some(tokio::time::Instant::now() + Duration::from_secs(effective_wait)),
+                        Some(effective_wait as f64),
+                        clamped.then_some(effective_wait),
                     )
                 } else {
-                    (None, None)
+                    (None, None, None)
                 };
 
                 let mut snapshot = match self
@@ -1007,6 +1227,13 @@ impl SplitFlowMcpHandler {
                     Ok(snap) => snap,
                     Err(err) => return Ok(domain_error_result(err)),
                 };
+
+                if let Some(clamped_secs) = clamped_to {
+                    snapshot.metadata.insert(
+                        "wait_clamped_to_seconds".into(),
+                        json!(clamped_secs),
+                    );
+                }
 
                 if args.include_screenshots && is_terminal_status(snapshot.status) {
                     let image_blocks = load_terminal_screenshot_blocks(
@@ -1218,7 +1445,7 @@ fn check_real_non_symlink_dir(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Terminal-only sandboxed PNG loader for `poll_job(include_screenshots=true)` (`DD-39-3`).
+/// Terminal-only sandboxed PNG loader for `poll_job(include_screenshots=true)` (`DD-39-3`, `DD-62-1`).
 fn load_terminal_screenshot_blocks(
     state_dir: &Path,
     snapshot: &mut JobSnapshot,
@@ -1227,6 +1454,7 @@ fn load_terminal_screenshot_blocks(
     let Some(channel_subdir) = (match snapshot.channel.as_str() {
         "verifier_cdp" => Some("cdp"),
         "verifier_macos_gui" => Some("gui"),
+        "verifier_agy_qa" => Some("qa"),
         _ => None,
     }) else {
         snapshot

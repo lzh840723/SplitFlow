@@ -1,0 +1,11 @@
+        let started = tokio::time::Instant::now();
+        let effective_wait_seconds = if args.wait_seconds > 0 {
+            args.wait_seconds
+                .min(self.config.mcp_max_inline_wait_seconds)
+        } else {
+            0
+        };
+        let deadline = started + Duration::from_secs(effective_wait_seconds);
+        let poll_interval = Duration::from_secs(args.poll_interval_seconds);
+        let heartbeat_chunk = Duration::from_secs(PR_WAIT_HEARTBEAT_INTERVAL_SECS);
+        let total_wait = Some(effective_wait_seconds as f64);
