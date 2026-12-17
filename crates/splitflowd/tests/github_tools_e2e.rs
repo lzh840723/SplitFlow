@@ -484,11 +484,19 @@ struct GhTestServer {
 
 impl GhTestServer {
     async fn spawn(gh_bin: &Path) -> Self {
-        Self::spawn_with_gh_timeout(gh_bin, None).await
+        Self::spawn_with_options(gh_bin, None, None).await
     }
 
     async fn spawn_with_gh_timeout(gh_bin: &Path, gh_timeout: Option<Duration>) -> Self {
-        let env: BTreeMap<String, String> = BTreeMap::from([
+        Self::spawn_with_options(gh_bin, gh_timeout, None).await
+    }
+
+    async fn spawn_with_options(
+        gh_bin: &Path,
+        gh_timeout: Option<Duration>,
+        max_inline_wait_seconds: Option<u64>,
+    ) -> Self {
+        let mut env: BTreeMap<String, String> = BTreeMap::from([
             ("HOME".into(), "/Users/tester".into()),
             ("SPLITFLOW_HOST".into(), "127.0.0.1".into()),
             ("SPLITFLOW_PORT".into(), "8765".into()),
@@ -511,6 +519,12 @@ impl GhTestServer {
             ("SPLITFLOW_ENABLE_BUILTIN_GITHUB_TOOLS".into(), "true".into()),
             ("SPLITFLOW_GH_BIN".into(), gh_bin.display().to_string()),
         ]);
+        if let Some(cap) = max_inline_wait_seconds {
+            env.insert(
+                "SPLITFLOW_MCP_MAX_INLINE_WAIT_SECONDS".into(),
+                cap.to_string(),
+            );
+        }
 
         let cfg = DaemonConfig::from_lookup(|k| env.get(k).cloned()).unwrap();
         let mut plane = GhCliControlPlane::new(&cfg);
@@ -524,6 +538,7 @@ impl GhTestServer {
             workspace_manager: Arc::new(StubWorkspace),
             probe_verifier: Arc::new(StubVerifier),
             gui_verifier: Arc::new(StubVerifier),
+            agy_qa_verifier: None,
             coder_engines: BTreeMap::new(),
             job_supervisor: Arc::new(StubSupervisor),
             notification_hook: Arc::new(StubNotify),
@@ -694,7 +709,7 @@ fn unwrap_tool_ok_json(resp: &Value, tool_name: &str) -> Value {
 }
 
 // ---------------------------------------------------------------------------
-// TC-34-05 / TC-56-06: 18-Tool Registration (8 core + 10 gh_*) & Schema Parity
+// TC-34-05 / TC-56-06 / TC-62-08: 19-Tool Registration (9 core + 10 gh_*) & Schema Parity
 // ---------------------------------------------------------------------------
 #[tokio::test]
 async fn tc_34_05_17_tools_registration_and_schema_parity() {
@@ -704,7 +719,7 @@ async fn tc_34_05_17_tools_registration_and_schema_parity() {
         serde_json::from_str(&fs::read_to_string(&schema_path).unwrap()).unwrap();
     let expected_core = contract_json["tools"].as_array().unwrap();
     let expected_gh = contract_json["optionalGithubTools"].as_array().unwrap();
-    assert_eq!(expected_core.len(), 8);
+    assert_eq!(expected_core.len(), 9);
     assert_eq!(expected_gh.len(), 10);
 
     let harness = FakeGhHarness::new();
@@ -725,7 +740,7 @@ async fn tc_34_05_17_tools_registration_and_schema_parity() {
     assert_eq!(status, 200);
 
     let actual_tools = resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(actual_tools.len(), 18);
+    assert_eq!(actual_tools.len(), 19);
 
     let actual_by_name: BTreeMap<&str, &Value> = actual_tools
         .iter()
@@ -1690,4 +1705,42 @@ async fn tc_56_08_gh_pr_wait_review_bounds_subsequent_poll_by_remaining_budget()
     );
 
     server_timeout.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// TC-62-07 (GitHub Control Plane): gh_pr_wait_review Server-Side Inline Wait Clamp
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn tc_62_07_gh_pr_wait_review_clamps_wait_seconds_server_side() {
+    let harness = FakeGhHarness::new();
+    let server = GhTestServer::spawn_with_options(&harness.gh_bin, None, Some(1)).await;
+    let session_id = server.mcp_initialize().await;
+
+    let started = Instant::now();
+    let res = unwrap_tool_ok_json(
+        &server
+            .call_tool(
+                &session_id,
+                62070,
+                "gh_pr_wait_review",
+                json!({
+                    "repo": "SplitFlow",
+                    "pull_number": 39,
+                    "wait_seconds": 120,
+                    "poll_interval_seconds": 15
+                }),
+            )
+            .await,
+        "gh_pr_wait_review(clamped)",
+    );
+    let elapsed = started.elapsed();
+
+    assert_eq!(res["timed_out"], json!(true));
+    assert_eq!(res["wait_clamped_to_seconds"], json!(1));
+    assert!(
+        elapsed < Duration::from_millis(2800),
+        "clamped gh_pr_wait_review(120 -> 1s) must return quickly, took {elapsed:?}"
+    );
+
+    server.shutdown().await;
 }

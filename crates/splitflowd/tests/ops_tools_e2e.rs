@@ -217,6 +217,7 @@ fn build_stub_adapters(
         workspace_manager: Arc::new(StubWorkspace),
         probe_verifier: Arc::new(StubVerifier),
         gui_verifier: Arc::new(StubVerifier),
+        agy_qa_verifier: None,
         coder_engines: BTreeMap::new(),
         job_supervisor: Arc::new(StubSupervisor),
         notification_hook: Arc::new(StubNotify),
