@@ -12,6 +12,7 @@ use splitflow_core::{
 use tracing::warn;
 use uuid::Uuid;
 
+use crate::cdp_client::DEFAULT_BROWSER_CLOSE_TIMEOUT;
 use crate::config::{
     resolve_effective_headless, resolve_effective_instances, validate_isolated_worktree,
     validate_target_and_routes, CdpVerifierConfig,
@@ -236,9 +237,17 @@ async fn execute_probe_session(
         }
     }
 
-    // Always tear down every spawned process group cleanly before worktree purity audit (`DD-4`).
-    for guard in &mut guards {
-        if let Err(err) = guard.shutdown(config.kill_grace_period).await {
+    // Always tear down every spawned process group cleanly before worktree purity audit (`DD-4`, `DD-51-04`).
+    // Reverse spawn order ensures browser clients attempt `Browser.close` before local web servers exit.
+    for guard in guards.iter_mut().rev() {
+        let res = if stopped_reason.is_none() && guard.has_cdp_graceful_shutdown() {
+            guard
+                .shutdown_with_cdp_grace(DEFAULT_BROWSER_CLOSE_TIMEOUT, config.kill_grace_period)
+                .await
+        } else {
+            guard.shutdown(config.kill_grace_period).await
+        };
+        if let Err(err) = res {
             warn!(pgid = guard.pgid(), error = %err, "process group shutdown error");
         }
     }

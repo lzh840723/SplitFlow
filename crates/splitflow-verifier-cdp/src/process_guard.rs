@@ -12,7 +12,10 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
-use tracing::warn;
+use tracing::{debug, warn};
+use url::Url;
+
+use crate::cdp_client::{send_browser_close_to_endpoint, BrowserCloseOutcome, CdpSession};
 
 const GRACE_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const PIPE_DRAIN_TIMEOUT: Duration = Duration::from_millis(200);
@@ -36,7 +39,15 @@ pub const EXEMPT_IGNORED_BUILD_DIRS: &[&str] = &[
 
 const MAX_NON_EXEMPT_IGNORED_ENTRIES: usize = 4096;
 
-/// Kernel-pinned Unix process-group (`process_group(0)` / `-pgid`) cleanup guard (`DD-4`).
+/// Optional CDP graceful-close descriptor bound to a managed Chromium / Electron process group (`DD-51-04`).
+#[derive(Clone)]
+pub struct CdpGracefulShutdown {
+    pub session: Option<Arc<CdpSession>>,
+    pub browser_ws_url: Option<Url>,
+    pub expected_port: u16,
+}
+
+/// Kernel-pinned Unix process-group (`process_group(0)` / `-pgid`) cleanup guard (`DD-4`, `DD-51-04`).
 ///
 /// Uses `waitid(P_PID, pgid, ..., WEXITED | WNOWAIT)` so `pgid` remains reserved by the kernel
 /// until all `SIGTERM -> grace -> SIGKILL` signals complete, preventing PID reuse races.
@@ -48,6 +59,7 @@ pub struct ProcessGroupGuard {
     leader_rx: Option<oneshot::Receiver<Result<(), i32>>>,
     drain_handles: Vec<JoinHandle<()>>,
     scratch_dirs: Vec<PathBuf>,
+    cdp_graceful_shutdown: Option<CdpGracefulShutdown>,
 }
 
 impl ProcessGroupGuard {
@@ -115,11 +127,44 @@ impl ProcessGroupGuard {
             leader_rx,
             drain_handles,
             scratch_dirs,
+            cdp_graceful_shutdown: None,
         })
     }
 
     pub fn pgid(&self) -> i32 {
         self.pgid
+    }
+
+    /// Register or refresh the active CDP graceful-shutdown hook for a managed browser/Electron
+    /// process group (`DD-51-04`).
+    pub fn set_cdp_graceful_shutdown(&mut self, hook: CdpGracefulShutdown) {
+        self.cdp_graceful_shutdown = Some(hook);
+    }
+
+    /// Return whether a CDP `Browser.close` graceful-shutdown hook is registered (`DD-51-04`).
+    pub fn has_cdp_graceful_shutdown(&self) -> bool {
+        self.cdp_graceful_shutdown.is_some()
+    }
+
+    /// Non-blocking check whether the leader process has exited, without yet reaping or deleting
+    /// `scratch_dirs` (allowing callers to inspect crash/handshake artifacts in `profile_dir`
+    /// prior to invoking [`Self::shutdown`]) (`DD-51-02`).
+    pub fn poll_leader_exited(&mut self) -> bool {
+        if self.reaped || self.leader_exited {
+            return true;
+        }
+        let exited = match self.leader_rx.as_mut() {
+            Some(rx) => match rx.try_recv() {
+                Ok(_) | Err(oneshot::error::TryRecvError::Closed) => true,
+                Err(oneshot::error::TryRecvError::Empty) => false,
+            },
+            None => self.leader_exited,
+        };
+        if exited {
+            self.leader_exited = true;
+            self.leader_rx = None;
+        }
+        exited
     }
 
     /// Non-blocking check whether the leader process has already exited unexpectedly.
@@ -130,19 +175,9 @@ impl ProcessGroupGuard {
         if self.reaped {
             return Ok(Some(None));
         }
-        let exited = match self.leader_rx.as_mut() {
-            Some(rx) => match rx.try_recv() {
-                Ok(_) => true,
-                Err(oneshot::error::TryRecvError::Empty) => false,
-                Err(oneshot::error::TryRecvError::Closed) => true,
-            },
-            None => self.leader_exited,
-        };
-        if !exited {
+        if !self.poll_leader_exited() {
             return Ok(None);
         }
-        self.leader_exited = true;
-        self.leader_rx = None;
         let code = self.shutdown(grace).await?;
         Ok(Some(code))
     }
@@ -174,9 +209,169 @@ impl ProcessGroupGuard {
         self.reap_and_drain().await
     }
 
+    /// Poll up to `grace` (without sending any Unix signals) for the leader and all members of
+    /// `-pgid` to exit naturally; if they exit, reap, drain pipes, remove scratch dirs, and return
+    /// `Ok(Some(exit_code))`, otherwise leave `pgid` kernel-pinned and return `Ok(None)` (`DD-51-04`).
+    pub async fn wait_graceful_exit(
+        &mut self,
+        grace: Duration,
+    ) -> SplitFlowResult<Option<Option<i32>>> {
+        if self.reaped {
+            self.cdp_graceful_shutdown = None;
+            self.cleanup_scratch_dirs();
+            return Ok(Some(None));
+        }
+
+        let deadline = Instant::now() + grace;
+        loop {
+            if !self.leader_exited {
+                match self.leader_rx.as_mut() {
+                    Some(rx) => match rx.try_recv() {
+                        Ok(_) | Err(oneshot::error::TryRecvError::Closed) => {
+                            self.leader_exited = true;
+                            self.leader_rx = None;
+                        }
+                        Err(oneshot::error::TryRecvError::Empty) => {}
+                    },
+                    None => {
+                        self.leader_exited = true;
+                    }
+                }
+            }
+
+            if self.leader_exited && !has_live_non_zombie_members(self.pgid) {
+                self.cdp_graceful_shutdown = None;
+                let exit_code = self.reap_and_drain().await?;
+                self.cleanup_scratch_dirs();
+                return Ok(Some(exit_code));
+            }
+
+            if Instant::now() >= deadline {
+                return Ok(None);
+            }
+
+            let step = deadline
+                .saturating_duration_since(Instant::now())
+                .min(GRACE_POLL_INTERVAL);
+            if step.is_zero() {
+                return Ok(None);
+            }
+
+            if !self.leader_exited {
+                if let Some(rx) = self.leader_rx.as_mut() {
+                    tokio::select! {
+                        biased;
+                        _ = rx => {
+                            self.leader_exited = true;
+                            self.leader_rx = None;
+                        }
+                        _ = tokio::time::sleep(step) => {}
+                    }
+                } else {
+                    self.leader_exited = true;
+                }
+            } else {
+                tokio::time::sleep(step).await;
+            }
+        }
+    }
+
+    /// Attempt graceful CDP `Browser.close` teardown within `browser_close_timeout` (with
+    /// automatic fallback to `browser_ws_url`), falling back to `self.shutdown(kill_grace)`
+    /// (`SIGTERM -> kill_grace -> SIGKILL`) if any member of `-pgid` remains alive (`DD-51-04`).
+    pub async fn shutdown_with_cdp_grace(
+        &mut self,
+        browser_close_timeout: Duration,
+        kill_grace: Duration,
+    ) -> SplitFlowResult<Option<i32>> {
+        if self.reaped {
+            self.cdp_graceful_shutdown = None;
+            self.cleanup_scratch_dirs();
+            return Ok(None);
+        }
+
+        if let Some(mut hook) = self.cdp_graceful_shutdown.take() {
+            if let Some(exit_code) = self.wait_graceful_exit(Duration::ZERO).await? {
+                drop(hook);
+                return Ok(exit_code);
+            }
+
+            let deadline = Instant::now() + browser_close_timeout;
+            let has_browser_ws = hook.browser_ws_url.is_some();
+
+            // Step A: Prefer active page CdpSession, capping sub-budget when browser_ws_url exists.
+            let mut need_browser_ws_fallback = true;
+            if let Some(sess) = hook.session.take() {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                let step_a_budget = if has_browser_ws {
+                    let cap = (browser_close_timeout * 3 / 8).max(Duration::from_millis(1));
+                    rem.min(cap)
+                } else {
+                    rem
+                };
+                let primary_res = sess.request_browser_close(step_a_budget).await;
+                drop(sess);
+
+                match primary_res {
+                    Ok(BrowserCloseOutcome::Acknowledged) => {
+                        need_browser_ws_fallback = false;
+                    }
+                    Ok(BrowserCloseOutcome::SocketClosedAfterSend) => {
+                        if has_browser_ws {
+                            let probe_wait = Duration::from_millis(50)
+                                .min(deadline.saturating_duration_since(Instant::now()));
+                            if let Some(exit_code) = self.wait_graceful_exit(probe_wait).await? {
+                                return Ok(exit_code);
+                            }
+                            need_browser_ws_fallback = true;
+                        } else {
+                            need_browser_ws_fallback = false;
+                        }
+                    }
+                    Err(_) => {
+                        need_browser_ws_fallback = true;
+                    }
+                }
+            }
+
+            // Step B: Fall back to DevToolsActivePort / /json/version browser-level WebSocket.
+            if need_browser_ws_fallback {
+                if let Some(browser_ws) = hook.browser_ws_url.take() {
+                    if let Some(exit_code) = self.wait_graceful_exit(Duration::ZERO).await? {
+                        return Ok(exit_code);
+                    }
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if !rem.is_zero() {
+                        let _ = send_browser_close_to_endpoint(
+                            &browser_ws,
+                            Some(hook.expected_port),
+                            rem,
+                        )
+                        .await;
+                    }
+                }
+            }
+
+            // Step C: Wait remaining graceful budget for clean profile flush & process-group exit.
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if let Some(exit_code) = self.wait_graceful_exit(rem).await? {
+                return Ok(exit_code);
+            }
+
+            debug!(
+                pgid = self.pgid,
+                "CDP Browser.close grace window expired; falling back to signal shutdown"
+            );
+        }
+
+        // Step D: Deterministic SIGTERM -> kill_grace -> SIGKILL fallback.
+        self.shutdown(kill_grace).await
+    }
+
     /// Gracefully shut down the entire Unix process group (`SIGTERM -> grace -> SIGKILL`),
     /// reap the leader, drain `stdout`/`stderr` pipes up to `200ms`, and remove scratch dirs.
     pub async fn shutdown(&mut self, grace: Duration) -> SplitFlowResult<Option<i32>> {
+        self.cdp_graceful_shutdown = None;
         if self.reaped {
             self.cleanup_scratch_dirs();
             return Ok(None);
@@ -270,6 +465,7 @@ impl ProcessGroupGuard {
 
 impl Drop for ProcessGroupGuard {
     fn drop(&mut self) {
+        self.cdp_graceful_shutdown = None;
         if !self.reaped {
             send_pgid_signal(self.pgid, libc::SIGKILL);
         }
