@@ -9,13 +9,15 @@ use tokio::process::Command;
 
 use crate::spawner::PostRunAuditOutcome;
 
-/// Ignored build-cache directories exempted in O(1) when they are NOT symlinks (`DD-4`).
+/// Ignored build-cache directories exempted in O(1) when they are NOT symlinks (`DD-4`, `DD-62-1`).
 pub const EXEMPT_IGNORED_BUILD_DIRS: &[&str] = &[
     "target",
     "node_modules",
     ".next",
     "dist",
     "build",
+    "out",
+    ".vite",
     "__pycache__",
     ".pytest_cache",
     ".mypy_cache",
@@ -44,7 +46,7 @@ pub struct PreEntryFingerprint {
     pub disk_state: DiskFingerprint,
 }
 
-/// Pre-spawn worktree snapshot used to isolate changes made during a single coder job (`DD-4`).
+/// Pre-spawn worktree snapshot used to isolate changes made during a single coder or QA job (`DD-4`).
 #[derive(Debug, Clone)]
 pub struct WorktreeBaseline {
     pub pre_head: String,
@@ -58,8 +60,6 @@ struct StatusScan {
 }
 
 impl WorktreeBaseline {
-    /// Capture `HEAD` and fingerprints of all dirty, untracked, and non-exempt ignored paths
-    /// immediately before spawning the headless coding CLI (`DD-4`).
     pub async fn capture(canonical_worktree: &Path) -> SplitFlowResult<Self> {
         let pre_head = git_rev_parse_head(canonical_worktree).await?;
         let scan = scan_worktree_status(canonical_worktree).await?;
@@ -86,7 +86,6 @@ pub async fn audit_post_run_changes(
         };
     }
 
-    // 1. Read post-run HEAD (fail-closed if git integrity is compromised)
     let post_head = match git_rev_parse_head(canonical_worktree).await {
         Ok(sha) => sha,
         Err(err) => {
@@ -100,7 +99,6 @@ pub async fn audit_post_run_changes(
         }
     };
 
-    // 2. History-rewrite lockout & rename-safe committed touch collection
     let mut committed_touches: BTreeSet<String> = BTreeSet::new();
     if post_head != baseline.pre_head {
         match git_is_ancestor(canonical_worktree, &baseline.pre_head, &post_head).await {
@@ -140,7 +138,6 @@ pub async fn audit_post_run_changes(
         }
     }
 
-    // 3. Uncommitted, untracked, and non-exempt ignored scan
     let scan = match scan_worktree_status(canonical_worktree).await {
         Ok(s) => s,
         Err(err) => {
@@ -165,7 +162,6 @@ pub async fn audit_post_run_changes(
         ));
     }
 
-    // 4. Compute exact modified_files touched during this job
     let mut candidate_paths: BTreeSet<String> = BTreeSet::new();
     candidate_paths.extend(committed_touches.iter().cloned());
     candidate_paths.extend(scan.entries.keys().cloned());
@@ -187,7 +183,6 @@ pub async fn audit_post_run_changes(
                 modified_set.insert(path);
             }
             (Some(_), None) => {
-                // Previously dirty/ignored file was cleaned, committed, or removed
                 modified_set.insert(path);
             }
             _ => {}
@@ -196,7 +191,6 @@ pub async fn audit_post_run_changes(
 
     let modified_files: Vec<String> = modified_set.into_iter().collect();
 
-    // 5. Component-wise allowlist & symlink escape audit
     let normalized_allowed: Vec<PathBuf> = allowed_paths
         .iter()
         .map(|raw| Path::new(raw.trim()).components().collect())
@@ -229,13 +223,10 @@ pub async fn audit_post_run_changes(
             .iter()
             .any(|prefix| rel_path.starts_with(prefix));
         if !allowed {
-            violations.push(format!(
-                "{rel_str}: path is outside allowed_paths"
-            ));
+            violations.push(format!("{rel_str}: path is outside allowed_paths"));
             continue;
         }
 
-        // Symlink target escape check (file itself or any intermediate symlink inside worktree)
         if let Some(reason) =
             check_symlink_containment(canonical_worktree, rel_path, &frozen_design_abs)
         {
@@ -267,10 +258,7 @@ fn check_symlink_containment(
                     has_symlink = true;
                 }
             }
-            Err(_) => {
-                // Path was deleted; no on-disk symlink exists
-                return None;
-            }
+            Err(_) => return None,
         }
     }
 
@@ -360,7 +348,6 @@ async fn collect_committed_touches(
 ) -> SplitFlowResult<BTreeSet<String>> {
     let mut touched = BTreeSet::new();
 
-    // 1. Net diff across pre_head..post_head with --no-renames
     let diff_out = Command::new("git")
         .arg("-C")
         .arg(worktree)
@@ -386,7 +373,6 @@ async fn collect_committed_touches(
     }
     collect_nul_paths(&diff_out.stdout, &mut touched)?;
 
-    // 2. Per-commit log across pre_head..post_head with --no-renames (catches modify-then-revert commits)
     let range = format!("{pre_head}..{post_head}");
     let log_out = Command::new("git")
         .arg("-C")

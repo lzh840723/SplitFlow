@@ -1,7 +1,8 @@
 //! # splitflow-supervisor
 //!
 //! Unix process-group (`pgid`) asynchronous job supervisor, streaming log persistence,
-//! and pluggable completion notification hooks for **SplitFlow**.
+//! sliding `idle_timeout` + `max_runtime` dual-layer watchdog, and pluggable completion
+//! notification hooks for **SplitFlow**.
 
 pub mod config;
 pub mod notify;
@@ -16,8 +17,8 @@ pub use notify::{
 };
 pub use store::{JobStore, MAX_LOG_TAIL_LINES, OUTPUT_LOG_FILENAME, SNAPSHOT_FILENAME};
 pub use supervisor::{
-    FallbackCommandCandidate, LineTransform, PostExitContext, PostExitHook, PostExitOutcome,
-    RetryOnFailurePredicate, SpawnJobRequest, UnixProcessSupervisor,
+    AttemptOutcomeHook, FallbackCommandCandidate, LineTransform, PostExitContext, PostExitHook,
+    PostExitOutcome, RetryOnFailurePredicate, SpawnJobRequest, UnixProcessSupervisor,
 };
 
 #[cfg(test)]
@@ -45,6 +46,8 @@ mod tests {
 
     fn sh_request(cwd: &Path, script: &str, max_runtime: Duration) -> SpawnJobRequest {
         SpawnJobRequest {
+            job_id: None,
+            create_subdirs: Vec::new(),
             channel: "test-channel".into(),
             engine: "sh".into(),
             program: OsString::from("/bin/sh"),
@@ -53,12 +56,14 @@ mod tests {
             env: BTreeMap::new(),
             clear_env: false,
             max_runtime,
+            idle_timeout: None,
             initial_metadata: BTreeMap::new(),
             line_transform: None,
             post_exit_hook: None,
             attempt_label: None,
             fallback_candidates: Vec::new(),
             retry_on_failure: None,
+            attempt_outcome_hook: None,
         }
     }
 
@@ -218,7 +223,6 @@ mod tests {
         )
         .unwrap();
 
-        // 1. Malformed / traversal job_ids fail closed with ContractViolation.
         for bad_id in ["", ".", "..", "../escape", "job/../../etc", "job id"] {
             assert!(
                 matches!(
@@ -236,7 +240,6 @@ mod tests {
             );
         }
 
-        // 2. Valid unknown job_id returns JobNotFound.
         assert!(matches!(
             supervisor.poll("job-nonexistent-0000", 40).await,
             Err(SplitFlowError::JobNotFound(_))
@@ -246,7 +249,6 @@ mod tests {
             Err(SplitFlowError::JobNotFound(_))
         ));
 
-        // 3. Symlinked job directory fails closed with ProcessSupervision.
         let symlink_job = supervisor.state_dir().join("job-symlink-1");
         symlink(Path::new("/tmp"), &symlink_job).unwrap();
         assert!(matches!(
@@ -254,7 +256,6 @@ mod tests {
             Err(SplitFlowError::ProcessSupervision(_))
         ));
 
-        // 4. Webhook URL validation & Debug token redaction.
         let bad_http = WebhookNotificationConfig::generic(
             Url::parse("http://example.com/hook?secret=abc").unwrap(),
         );
@@ -278,7 +279,6 @@ mod tests {
             WebhookNotificationConfig::generic(Url::parse("http://127.0.0.1:9999/hook").unwrap());
         assert!(WebhookNotificationHook::new(good_loopback).is_ok());
 
-        // Verify transport error strips sensitive URL path & query parameters (e.g. Telegram bot token).
         let secret_hook = WebhookNotificationHook::new(WebhookNotificationConfig {
             endpoint_url: Url::parse("http://127.0.0.1:1/bot123456:TOPSECRET/sendMessage?k=v999")
                 .unwrap(),
@@ -337,7 +337,6 @@ mod tests {
             witness = witness_file.display(),
         );
 
-        // Open FIFO reader in non-blocking task concurrently so grandchild write-open succeeds immediately.
         let fifo_path_clone = witness_fifo.clone();
         let fifo_open_task =
             tokio::spawn(async move { tokio::fs::File::open(fifo_path_clone).await.unwrap() });
@@ -371,7 +370,6 @@ mod tests {
         assert_eq!(terminal.status, JobStatus::Succeeded);
         assert_eq!(terminal.exit_code, Some(0));
 
-        // Detached background grandchild must have been swept during natural exit while leader was WNOWAIT-pinned.
         assert_pid_terminated(gpid, Some(fifo_reader)).await;
 
         let polled = supervisor.poll(&job_id, 2).await.unwrap();
@@ -547,13 +545,15 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(700)).await;
         let polled = supervisor.poll(&job_id, 20).await.unwrap();
         assert_eq!(polled.status, JobStatus::TimedOut);
+        assert_eq!(
+            polled.metadata.get("timeout_reason"),
+            Some(&serde_json::json!("max_runtime"))
+        );
         assert_pid_terminated(gpid, Some(fifo_reader)).await;
 
-        // Post-terminal stop on TIMED_OUT preserves TIMED_OUT.
         let late_stop = supervisor.stop(&job_id, "late_stop").await.unwrap();
         assert_eq!(late_stop.status, JobStatus::TimedOut);
 
-        // Post-terminal stop on SUCCEEDED preserves SUCCEEDED.
         let ok_job_id = supervisor
             .spawn_job(sh_request(&work_dir, "echo ok", Duration::from_secs(5)))
             .await
@@ -577,7 +577,6 @@ mod tests {
         )
         .unwrap();
 
-        // 1. 0-exit command with 80ms PostExitHook that downgrades to Failed.
         let mut req1 = sh_request(&work_dir, "exit 0", Duration::from_secs(5));
         req1.post_exit_hook = Some(Box::new(|_ctx| {
             Box::pin(async move {
@@ -595,7 +594,6 @@ mod tests {
         }));
 
         let job1 = supervisor.spawn_job(req1).await.unwrap();
-        // Poll during the 80ms hook window: must still report Running (never premature Succeeded).
         tokio::time::sleep(Duration::from_millis(25)).await;
         let mid = supervisor.poll(&job1, 10).await.unwrap();
         assert_eq!(mid.status, JobStatus::Running);
@@ -606,7 +604,6 @@ mod tests {
         assert_eq!(term1.modified_files, vec!["src/a.rs"]);
         assert_eq!(term1.uncaught_exceptions, vec!["ReferenceError"]);
 
-        // 2. Failing (exit 1) and Stopped jobs cannot be upgraded to Succeeded by PostExitHook.
         let mut req2 = sh_request(&work_dir, "exit 1", Duration::from_secs(5));
         req2.post_exit_hook = Some(Box::new(|_ctx| {
             Box::pin(async move {
@@ -675,7 +672,6 @@ mod tests {
 
         let hook_url = Url::parse(&format!("http://{addr}/hook")).unwrap();
 
-        // 1a. GenericJson + Bearer token
         let hook_generic = WebhookNotificationHook::new(WebhookNotificationConfig {
             endpoint_url: hook_url.clone(),
             format: WebhookPayloadFormat::GenericJson,
@@ -699,7 +695,6 @@ mod tests {
             JobStatus::Succeeded
         );
 
-        // 1b. LINE Messaging API
         let hook_line = WebhookNotificationHook::new(WebhookNotificationConfig {
             endpoint_url: hook_url.clone(),
             format: WebhookPayloadFormat::LineMessagingApi {
@@ -725,7 +720,6 @@ mod tests {
             JobStatus::Succeeded
         );
 
-        // 1c. Telegram Bot
         let hook_tg = WebhookNotificationHook::new(WebhookNotificationConfig {
             endpoint_url: hook_url,
             format: WebhookPayloadFormat::TelegramBot {
@@ -751,7 +745,6 @@ mod tests {
             JobStatus::Succeeded
         );
 
-        // Wait for all 3 async webhook deliveries.
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
             if captured.requests.lock().await.len() >= 3 {
@@ -781,7 +774,6 @@ mod tests {
                 && body["text"].is_string()
         }));
 
-        // 2. HTTP 500 & connection-refused endpoints must never alter job outcome.
         for bad_url in [
             format!("http://{addr}/fail500"),
             "http://127.0.0.1:1/unreachable".to_string(),
@@ -861,7 +853,6 @@ done
         let work_dir = temp.path().join("work");
         fs::create_dir_all(&work_dir).unwrap();
 
-        // 1. Complete a Succeeded job with Supervisor A, drop A, poll from fresh Supervisor B.
         let job_id = {
             let sup_a = UnixProcessSupervisor::with_noop_notifier(
                 SupervisorConfig::with_state_dir(&state_dir),
@@ -891,7 +882,6 @@ done
             vec!["persisted-line-1", "persisted-line-2"]
         );
 
-        // 2. Seed orphaned RUNNING snapshot on disk and verify fail-closed reconciliation.
         let stale_dir = sup_b.state_dir().join("job-stale-crash");
         fs::create_dir_all(&stale_dir).unwrap();
         let stale_snap = JobSnapshot {
@@ -947,8 +937,6 @@ done
         )
         .unwrap();
 
-        // 1. Primary prints RESOURCE_EXHAUSTED and exits 1 -> fallback succeeds within same job_id,
-        //    post_exit_hook executes exactly once, and fallback_events are persisted in snapshot.json.
         let hook_calls = Arc::new(AtomicUsize::new(0));
         let hook_calls_clone = Arc::clone(&hook_calls);
 
@@ -958,7 +946,6 @@ done
             Duration::from_secs(10),
         );
         req1.attempt_label = Some("claude-opus-5-5-high".into());
-        // Even if line_transform filters out raw output lines, raw attempt capture still detects quota errors.
         req1.line_transform = Some(Arc::new(|line| {
             if line.contains("RESOURCE_EXHAUSTED") {
                 None
@@ -1029,7 +1016,6 @@ done
             "output.log missing fallback transition line:\n{log_raw}"
         );
 
-        // 2. Primary sleeps and receives stop() -> JobStatus::Stopped, fallback is NEVER spawned.
         let fallback_witness = temp.path().join("fallback-must-not-run.txt");
         let mut req2 = sh_request(&work_dir, "echo READY; sleep 30", Duration::from_secs(20));
         req2.attempt_label = Some("claude-opus-5-5-high".into());
@@ -1044,7 +1030,6 @@ done
                 )),
             ],
         }];
-        // Even an always-true predicate must NOT trigger fallback when stop() is called.
         req2.retry_on_failure = Some(Arc::new(|_code, _lines: &[String]| true));
 
         let job2 = supervisor.spawn_job(req2).await.unwrap();
@@ -1058,5 +1043,131 @@ done
             "fallback command must NEVER be spawned after stop()"
         );
         assert!(!stopped.metadata.contains_key("fallback_events"));
+    }
+
+    /// `TC-62-01` (`#52`): Dual-layer `idle_timeout` vs `max_runtime` watchdog, raw byte activity
+    /// telemetry (even when `line_transform` drops lines), and fallback timer reset.
+    #[tokio::test]
+    async fn tc_62_01_dual_layer_idle_timeout_max_runtime_and_activity_telemetry() {
+        let temp = TempDir::new().unwrap();
+        let state_dir = temp.path().join("state");
+        let work_dir = temp.path().join("work");
+        fs::create_dir_all(&work_dir).unwrap();
+
+        let mut cfg = SupervisorConfig::with_state_dir(&state_dir);
+        cfg.kill_grace_period = Duration::from_millis(80);
+        let supervisor = UnixProcessSupervisor::with_noop_notifier(cfg).unwrap();
+
+        // 1. Active stream outlives single idle_timeout window (4 * 80ms = 320ms > 180ms idle_timeout),
+        //    even when line_transform filters out intermediate lines!
+        let mut req_active = sh_request(
+            &work_dir,
+            "for i in 1 2 3 4; do printf 'delta-%s\\n' \"$i\"; sleep 0.08; done; printf 'DONE\\n'",
+            Duration::from_secs(3),
+        );
+        req_active.idle_timeout = Some(Duration::from_millis(200));
+        req_active.line_transform = Some(Arc::new(|line| {
+            if line.starts_with("delta-") {
+                None
+            } else {
+                Some(line.to_owned())
+            }
+        }));
+        let job_active = supervisor.spawn_job(req_active).await.unwrap();
+        let snap_active = wait_for_terminal(&supervisor, &job_active, Duration::from_secs(3)).await;
+        assert_eq!(snap_active.status, JobStatus::Succeeded);
+        assert!(
+            snap_active
+                .metadata
+                .get("raw_output_bytes")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                >= 20,
+            "expected raw_output_bytes >= 20, got {:?}",
+            snap_active.metadata
+        );
+        assert!(
+            snap_active
+                .metadata
+                .get("last_activity_at")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty()),
+            "expected non-empty last_activity_at, got {:?}",
+            snap_active.metadata
+        );
+
+        // 2. Silent hang killed promptly by idle_timeout (< max_runtime), reaping grandchildren.
+        let witness_file = temp.path().join("tc62-idle-gpid.pid");
+        let witness_fifo = temp.path().join("tc62-idle.fifo");
+        create_fifo(&witness_fifo);
+        let fifo_clone = witness_fifo.clone();
+        let fifo_task =
+            tokio::spawn(async move { tokio::fs::File::open(fifo_clone).await.unwrap() });
+
+        let hang_script = format!(
+            "sleep 30 3>\"{fifo}\" & echo $! > \"{witness}\"; echo START; wait",
+            fifo = witness_fifo.display(),
+            witness = witness_file.display(),
+        );
+        let mut req_idle = sh_request(&work_dir, &hang_script, Duration::from_secs(10));
+        req_idle.idle_timeout = Some(Duration::from_millis(160));
+
+        let idle_start = Instant::now();
+        let job_idle = supervisor.spawn_job(req_idle).await.unwrap();
+        let gpid: i32 = wait_for_file_nonempty(&witness_file, Duration::from_secs(2))
+            .await
+            .parse()
+            .unwrap();
+        let fifo_reader = fifo_task.await.unwrap();
+
+        let snap_idle = wait_for_terminal(&supervisor, &job_idle, Duration::from_secs(3)).await;
+        assert!(
+            idle_start.elapsed() < Duration::from_secs(2),
+            "idle_timeout should terminate well below 10s max_runtime"
+        );
+        assert_eq!(snap_idle.status, JobStatus::TimedOut);
+        assert_eq!(
+            snap_idle.metadata.get("timeout_reason"),
+            Some(&serde_json::json!("idle_timeout"))
+        );
+        assert_pid_terminated(gpid, Some(fifo_reader)).await;
+
+        // 3. Infinite noisy output loop capped by max_runtime ("max_runtime").
+        let mut req_noisy = sh_request(
+            &work_dir,
+            "while true; do echo spam; sleep 0.03; done",
+            Duration::from_millis(220),
+        );
+        req_noisy.idle_timeout = Some(Duration::from_millis(600));
+        let job_noisy = supervisor.spawn_job(req_noisy).await.unwrap();
+        let snap_noisy = wait_for_terminal(&supervisor, &job_noisy, Duration::from_secs(3)).await;
+        assert_eq!(snap_noisy.status, JobStatus::TimedOut);
+        assert_eq!(
+            snap_noisy.metadata.get("timeout_reason"),
+            Some(&serde_json::json!("max_runtime"))
+        );
+
+        // 4. Same-job_id fallback resets idle_timeout timer for the next candidate.
+        let mut req_fb = sh_request(
+            &work_dir,
+            "sleep 0.12; echo 'RESOURCE_EXHAUSTED' >&2; exit 1",
+            Duration::from_secs(3),
+        );
+        req_fb.idle_timeout = Some(Duration::from_millis(200));
+        req_fb.attempt_label = Some("primary-m".into());
+        req_fb.fallback_candidates = vec![FallbackCommandCandidate {
+            label: "fallback-m".into(),
+            program: OsString::from("/bin/sh"),
+            args: vec![
+                OsString::from("-c"),
+                OsString::from("sleep 0.12; echo 'fallback-ok'; exit 0"),
+            ],
+        }];
+        req_fb.retry_on_failure = Some(Arc::new(|_code, lines: &[String]| {
+            lines.iter().any(|l| l.contains("RESOURCE_EXHAUSTED"))
+        }));
+        let job_fb = supervisor.spawn_job(req_fb).await.unwrap();
+        let snap_fb = wait_for_terminal(&supervisor, &job_fb, Duration::from_secs(3)).await;
+        assert_eq!(snap_fb.status, JobStatus::Succeeded);
     }
 }

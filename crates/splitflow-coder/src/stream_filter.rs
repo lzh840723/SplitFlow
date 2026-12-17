@@ -15,6 +15,7 @@ const DROPPED_EVENT_TYPES: &[&str] = &[
     "text_delta",
     "thinking_delta",
     "reasoning_delta",
+    "thought_delta",
     "system",
     "system_prompt",
     "context",
@@ -25,15 +26,27 @@ const DROPPED_EVENT_TYPES: &[&str] = &[
     "heartbeat",
 ];
 
-/// Pure stateless `stream-json` line condenser (`DD-3`).
+/// Pure stateless `stream-json` line condenser (`DD-3`, `DD-62-3`).
 ///
-/// Extracts concise single-line tool actions, command/test result summaries,
-/// errors, and final completion summaries while dropping verbose token deltas
-/// and raw context echoes. Plain-text / `stderr` diagnostics are preserved.
+/// Extracts concise single-line tool actions, Antigravity/Gemini function calls,
+/// progress updates, command/test result summaries, `AGY_ERROR: {...}` diagnostics,
+/// and final completion summaries while dropping verbose token deltas.
 pub fn condense_coder_output_line(raw: &str) -> Option<String> {
     let trimmed = raw.trim_end_matches(['\r', '\n']).trim();
     if trimmed.is_empty() {
         return None;
+    }
+
+    // Handle `AGY_ERROR: {...}` prefixed stderr/stdout JSON payloads (`DD-62-3`).
+    if let Some(rest) = strip_case_insensitive_prefix(trimmed, "agy_error:") {
+        let json_part = rest.trim();
+        if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(json_part) {
+            let msg = extract_error_message(&obj);
+            return Some(truncate_single_line(
+                &format!("[error] {msg}"),
+                MAX_LINE_CHARS,
+            ));
+        }
     }
 
     if trimmed.starts_with('{') {
@@ -45,8 +58,20 @@ pub fn condense_coder_output_line(raw: &str) -> Option<String> {
     Some(truncate_single_line(trimmed, MAX_LINE_CHARS))
 }
 
+fn strip_case_insensitive_prefix<'a>(s: &'a str, prefix_lower: &str) -> Option<&'a str> {
+    if s.len() >= prefix_lower.len() && s[..prefix_lower.len()].eq_ignore_ascii_case(prefix_lower) {
+        Some(&s[prefix_lower.len()..])
+    } else {
+        None
+    }
+}
+
 fn condense_json_object(obj: &Map<String, Value>) -> Option<String> {
-    let event_type = obj.get("type").and_then(Value::as_str).unwrap_or("");
+    let event_type = obj
+        .get("type")
+        .or_else(|| obj.get("event"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
 
     if DROPPED_EVENT_TYPES.contains(&event_type) {
         return None;
@@ -58,45 +83,126 @@ fn condense_json_object(obj: &Map<String, Value>) -> Option<String> {
         .get("level")
         .and_then(Value::as_str)
         .is_some_and(|l| l.eq_ignore_ascii_case("error"));
-    if event_type == "error" || is_error_level || (is_error_flag && event_type != "tool_result") {
+    if matches!(event_type, "error" | "turn.failed" | "failed")
+        || is_error_level
+        || (is_error_flag && !matches!(event_type, "tool_result" | "function_response" | "functionResponse"))
+        || obj.contains_key("short_error")
+    {
         let msg = extract_error_message(obj);
         return Some(truncate_single_line(&format!("[error] {msg}"), MAX_LINE_CHARS));
     }
 
-    // Assistant / message wrapper blocks: keep only embedded tool_use items
-    if matches!(event_type, "assistant" | "message") {
+    // Progress / step / status events (e.g. Antigravity stream-json)
+    if matches!(event_type, "progress" | "status" | "step") {
+        let detail = obj
+            .get("msg")
+            .or_else(|| obj.get("message"))
+            .or_else(|| obj.get("step"))
+            .or_else(|| obj.get("summary"))
+            .or_else(|| obj.get("status"))
+            .map(|v| value_preview(v, MAX_PREVIEW_CHARS))
+            .filter(|s| !s.is_empty())?;
+        return Some(truncate_single_line(
+            &format!("[progress] {detail}"),
+            MAX_LINE_CHARS,
+        ));
+    }
+
+    // Assistant / message / model wrapper blocks: keep embedded tool_use / functionCall / tool_calls
+    if matches!(event_type, "assistant" | "message" | "model") {
+        let mut summaries = Vec::new();
+
         if let Some(items) = obj
             .get("message")
-            .and_then(|m| m.get("content"))
+            .and_then(|m| m.get("content").or_else(|| m.get("parts")))
             .and_then(Value::as_array)
             .or_else(|| obj.get("content").and_then(Value::as_array))
+            .or_else(|| obj.get("parts").and_then(Value::as_array))
         {
-            let mut summaries = Vec::new();
             for item in items {
                 if let Some(item_obj) = item.as_object() {
-                    if item_obj.get("type").and_then(Value::as_str) == Some("tool_use") {
+                    let item_type = item_obj.get("type").and_then(Value::as_str).unwrap_or("");
+                    if matches!(item_type, "tool_use" | "tool_call" | "function_call" | "functionCall")
+                    {
                         summaries.push(format_tool_use(item_obj));
+                    } else if let Some(fc) = item_obj
+                        .get("functionCall")
+                        .or_else(|| item_obj.get("function_call"))
+                        .and_then(Value::as_object)
+                    {
+                        summaries.push(format_tool_use(fc));
                     }
                 }
             }
-            if summaries.is_empty() {
-                return None;
-            }
-            return Some(truncate_single_line(&summaries.join(" | "), MAX_LINE_CHARS));
         }
-        return None;
+
+        if let Some(calls) = obj
+            .get("tool_calls")
+            .or_else(|| obj.get("message").and_then(|m| m.get("tool_calls")))
+            .and_then(Value::as_array)
+        {
+            for call in calls {
+                if let Some(call_obj) = call.as_object() {
+                    if let Some(fn_obj) = call_obj.get("function").and_then(Value::as_object) {
+                        summaries.push(format_tool_use(fn_obj));
+                    } else {
+                        summaries.push(format_tool_use(call_obj));
+                    }
+                }
+            }
+        }
+
+        if summaries.is_empty() {
+            return None;
+        }
+        return Some(truncate_single_line(&summaries.join(" | "), MAX_LINE_CHARS));
     }
 
-    // Top-level tool_use / tool_call
-    if matches!(event_type, "tool_use" | "tool_call") {
+    // Top-level tool_use / tool_call / function_call / functionCall
+    if matches!(
+        event_type,
+        "tool_use" | "tool_call" | "function_call" | "functionCall"
+    ) {
+        if let Some(nested) = obj
+            .get("functionCall")
+            .or_else(|| obj.get("function_call"))
+            .or_else(|| obj.get("function"))
+            .and_then(Value::as_object)
+        {
+            return Some(truncate_single_line(&format_tool_use(nested), MAX_LINE_CHARS));
+        }
         return Some(truncate_single_line(&format_tool_use(obj), MAX_LINE_CHARS));
     }
 
-    // Codex item.started (command_execution / file_change)
+    // Nested Gemini functionCall without top-level "type"
+    if event_type.is_empty() {
+        if let Some(fc) = obj
+            .get("functionCall")
+            .or_else(|| obj.get("function_call"))
+            .and_then(Value::as_object)
+        {
+            return Some(truncate_single_line(&format_tool_use(fc), MAX_LINE_CHARS));
+        }
+        if let Some(fr) = obj
+            .get("functionResponse")
+            .or_else(|| obj.get("function_response"))
+            .and_then(Value::as_object)
+        {
+            return Some(truncate_single_line(
+                &format_tool_result(fr, "tool"),
+                MAX_LINE_CHARS,
+            ));
+        }
+    }
+
+    // Codex / agent item.started
     if event_type == "item.started" {
         if let Some(item) = obj.get("item").and_then(Value::as_object) {
             let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
-            if matches!(item_type, "command_execution" | "file_change") {
+            if matches!(
+                item_type,
+                "command_execution" | "file_change" | "tool_call" | "function_call"
+            ) {
                 let target = extract_compact_target(item);
                 return Some(truncate_single_line(
                     &format!("[tool] {item_type}: {target}"),
@@ -107,10 +213,18 @@ fn condense_json_object(obj: &Map<String, Value>) -> Option<String> {
         return None;
     }
 
-    // Tool / command / test results
-    if event_type == "tool_result" {
+    // Tool / function / command / test results
+    if matches!(
+        event_type,
+        "tool_result" | "function_response" | "functionResponse"
+    ) {
+        let inner = obj
+            .get("functionResponse")
+            .or_else(|| obj.get("function_response"))
+            .and_then(Value::as_object)
+            .unwrap_or(obj);
         return Some(truncate_single_line(
-            &format_tool_result(obj, "tool"),
+            &format_tool_result(inner, "tool"),
             MAX_LINE_CHARS,
         ));
     }
@@ -118,7 +232,10 @@ fn condense_json_object(obj: &Map<String, Value>) -> Option<String> {
     if event_type == "item.completed" {
         if let Some(item) = obj.get("item").and_then(Value::as_object) {
             let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
-            if matches!(item_type, "command_execution" | "file_change") {
+            if matches!(
+                item_type,
+                "command_execution" | "file_change" | "tool_call" | "function_call"
+            ) {
                 return Some(truncate_single_line(
                     &format_tool_result(item, item_type),
                     MAX_LINE_CHARS,
@@ -128,8 +245,12 @@ fn condense_json_object(obj: &Map<String, Value>) -> Option<String> {
         return None;
     }
 
-    // Final result summary
-    if matches!(event_type, "result" | "final" | "turn.completed") {
+    // Final result summary (including agy print/json final object with "response" + "status":"SUCCESS")
+    if matches!(event_type, "result" | "final" | "turn.completed" | "response")
+        || (event_type.is_empty()
+            && obj.get("status").and_then(Value::as_str) == Some("SUCCESS")
+            && obj.contains_key("response"))
+    {
         let summary = extract_done_summary(obj);
         return Some(truncate_single_line(
             &format!("[done] {summary}"),
@@ -137,9 +258,8 @@ fn condense_json_object(obj: &Map<String, Value>) -> Option<String> {
         ));
     }
 
-    // Fallback: drop unknown JSON objects unless an explicit non-null "error" field is present
     if let Some(err_val) = obj.get("error") {
-        if !err_val.is_null() {
+        if !err_val.is_null() && err_val != &Value::Bool(false) {
             let msg = value_preview(err_val, MAX_PREVIEW_CHARS);
             return Some(truncate_single_line(
                 &format!("[error] {msg}"),
@@ -155,6 +275,7 @@ fn format_tool_use(obj: &Map<String, Value>) -> String {
     let name = obj
         .get("name")
         .or_else(|| obj.get("tool"))
+        .or_else(|| obj.get("tool_name"))
         .or_else(|| obj.get("kind"))
         .and_then(Value::as_str)
         .unwrap_or("unknown");
@@ -162,15 +283,35 @@ fn format_tool_use(obj: &Map<String, Value>) -> String {
     let target = obj
         .get("input")
         .or_else(|| obj.get("arguments"))
-        .and_then(Value::as_object)
-        .map(extract_compact_target)
+        .or_else(|| obj.get("args"))
+        .and_then(|v| {
+            if let Some(map) = v.as_object() {
+                Some(extract_compact_target(map))
+            } else if let Some(raw_json) = v.as_str() {
+                serde_json::from_str::<Value>(raw_json)
+                    .ok()
+                    .and_then(|parsed| parsed.as_object().map(extract_compact_target))
+            } else {
+                None
+            }
+        })
         .unwrap_or_else(|| extract_compact_target(obj));
 
     format!("[tool] {name}: {target}")
 }
 
 fn extract_compact_target(obj: &Map<String, Value>) -> String {
-    for key in ["command", "cmd", "file_path", "path", "target", "pattern", "query"] {
+    for key in [
+        "command",
+        "cmd",
+        "file_path",
+        "filepath",
+        "path",
+        "target_file",
+        "target",
+        "pattern",
+        "query",
+    ] {
         if let Some(val) = obj.get(key) {
             if let Some(s) = val.as_str() {
                 return truncate_single_line(s, MAX_PREVIEW_CHARS);
@@ -187,11 +328,24 @@ fn extract_compact_target(obj: &Map<String, Value>) -> String {
         }
     }
 
-    // Compact key listing only (never echo large file content payloads)
     let mut keys: Vec<&str> = obj
         .keys()
         .map(String::as_str)
-        .filter(|k| !matches!(*k, "type" | "id" | "name" | "tool" | "content" | "file_content"))
+        .filter(|k| {
+            !matches!(
+                *k,
+                "type"
+                    | "id"
+                    | "name"
+                    | "tool"
+                    | "tool_name"
+                    | "content"
+                    | "file_content"
+                    | "code_content"
+                    | "new_string"
+                    | "old_string"
+            )
+        })
         .collect();
     keys.sort_unstable();
     if keys.is_empty() {
@@ -224,6 +378,8 @@ fn format_tool_result(obj: &Map<String, Value>, default_label: &str) -> String {
         .get("aggregated_output")
         .or_else(|| obj.get("output"))
         .or_else(|| obj.get("stdout"))
+        .or_else(|| obj.get("response"))
+        .or_else(|| obj.get("result"))
         .or_else(|| obj.get("content"))
         .or_else(|| obj.get("stderr"))
         .map(|v| value_preview(v, MAX_PREVIEW_CHARS))
@@ -234,7 +390,7 @@ fn format_tool_result(obj: &Map<String, Value>, default_label: &str) -> String {
 }
 
 fn extract_error_message(obj: &Map<String, Value>) -> String {
-    for key in ["message", "error", "detail", "reason"] {
+    for key in ["short_error", "message", "error", "detail", "reason"] {
         if let Some(v) = obj.get(key) {
             if !v.is_null() {
                 let s = value_preview(v, MAX_PREVIEW_CHARS);
@@ -248,13 +404,21 @@ fn extract_error_message(obj: &Map<String, Value>) -> String {
 }
 
 fn extract_done_summary(obj: &Map<String, Value>) -> String {
-    if let Some(res) = obj.get("result").or_else(|| obj.get("summary")) {
+    if let Some(res) = obj
+        .get("result")
+        .or_else(|| obj.get("response"))
+        .or_else(|| obj.get("summary"))
+    {
         let s = value_preview(res, MAX_PREVIEW_CHARS);
         if !s.is_empty() {
             return s;
         }
     }
-    if let Some(st) = obj.get("subtype").or_else(|| obj.get("status")).and_then(Value::as_str) {
+    if let Some(st) = obj
+        .get("subtype")
+        .or_else(|| obj.get("status"))
+        .and_then(Value::as_str)
+    {
         return st.to_string();
     }
     if let Some(usage) = obj.get("usage").and_then(Value::as_object) {
@@ -269,11 +433,10 @@ fn value_preview(val: &Value, max_chars: usize) -> String {
     match val {
         Value::String(s) => truncate_single_line(s, max_chars),
         Value::Object(map) => {
-            if let Some(msg) = map.get("message").and_then(Value::as_str) {
-                return truncate_single_line(msg, max_chars);
-            }
-            if let Some(text) = map.get("text").and_then(Value::as_str) {
-                return truncate_single_line(text, max_chars);
+            for k in ["short_error", "message", "text", "output", "result"] {
+                if let Some(s) = map.get(k).and_then(Value::as_str) {
+                    return truncate_single_line(s, max_chars);
+                }
             }
             truncate_single_line(&val.to_string(), max_chars)
         }

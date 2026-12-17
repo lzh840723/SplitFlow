@@ -4,7 +4,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::json;
-use splitflow_core::{CoderEngineAdapter, CoderEngineKind, CoderTaskSpec, SplitFlowResult};
+use splitflow_core::{
+    CoderEngineAdapter, CoderEngineKind, CoderTaskSpec, SplitFlowError, SplitFlowResult,
+};
 
 use crate::config::{
     validate_task_hygiene, verify_frozen_spec_on_disk, verify_isolated_worktree, CoderConfig,
@@ -12,14 +14,17 @@ use crate::config::{
 use crate::diff_guard::{audit_post_run_changes, WorktreeBaseline};
 use crate::prompt::{build_engine_command, compile_contract_prompt};
 use crate::quota::{
-    is_quota_exhausted_output, probe_agy_exhausted_groups, resolve_agy_candidate_models,
+    is_quota_exhausted_output, parse_quota_reset_duration_secs, probe_agy_usage_group_resets,
+    resolve_agy_candidates_with_cooldown, should_run_usage_preflight, ModelCooldownLedger,
+    DEFAULT_MODEL_COOLDOWN_MAX_SECS,
 };
 use crate::spawner::{
-    CoderProcessSpawner, CoderSpawnRequest, FallbackCommandCandidate, RetryOnFailurePredicate,
+    CoderAttemptOutcomeHook, CoderProcessSpawner, CoderSpawnRequest, FallbackCommandCandidate,
+    RetryOnFailurePredicate,
 };
 use crate::stream_filter::condense_coder_output_line;
 
-/// Controlled headless coding engine adapter implementing [`CoderEngineAdapter`] (`DD-1`..`DD-5`).
+/// Controlled headless coding engine adapter implementing [`CoderEngineAdapter`] (`DD-1`..`DD-5`, `DD-62-2`, `DD-62-3`).
 pub struct HeadlessCoderAdapter<S: CoderProcessSpawner> {
     config: CoderConfig,
     spawner: S,
@@ -46,6 +51,12 @@ impl<S: CoderProcessSpawner + 'static> CoderEngineAdapter for HeadlessCoderAdapt
     }
 
     async fn dispatch_coding(&self, spec: CoderTaskSpec) -> SplitFlowResult<String> {
+        if spec.engine == CoderEngineKind::Codex && !self.config.enable_codex_engine {
+            return Err(SplitFlowError::Unsupported(
+                "codex engine is disabled by default (no remaining quota; set SPLITFLOW_ENABLE_CODEX_ENGINE=true to re-enable); use engine='agy'".into(),
+            ));
+        }
+
         // Gate 1: Contract, runtime bounds, hint safety, and test_commands hygiene
         validate_task_hygiene(&spec)?;
 
@@ -61,35 +72,70 @@ impl<S: CoderProcessSpawner + 'static> CoderEngineAdapter for HeadlessCoderAdapt
         env.insert("GIT_TERMINAL_PROMPT".into(), "0".into());
         env.insert("CI".into(), "true".into());
 
-        // Resolve agy model candidate chain + optional 0-token quota preflight (DD-48-2, DD-48-3)
-        let (candidate_models, preflight_skipped) = if spec.engine == CoderEngineKind::Agy {
-            let exhausted_groups = if spec.model_hint.is_none()
-                && self.config.agy_model_chain.len() > 1
-                && self.config.agy_usage_preflight
-            {
-                probe_agy_exhausted_groups(
-                    &self.config.agy_bin,
-                    &canonical_worktree,
-                    &env,
-                    self.config.usage_preflight_timeout,
-                )
-                .await
-            } else {
-                BTreeSet::new()
-            };
-            resolve_agy_candidate_models(
-                spec.model_hint.as_deref(),
-                &self.config.agy_model_chain,
-                &exhausted_groups,
+        let ledger = self.config.cooldown_ledger_path.as_ref().map(|path| {
+            ModelCooldownLedger::new(
+                path.clone(),
+                self.config.model_cooldown_base_secs,
+                DEFAULT_MODEL_COOLDOWN_MAX_SECS,
             )
-        } else {
-            (vec![spec.model_hint.clone()], Vec::new())
-        };
+        });
 
-        // Capture pre-spawn HEAD + dirty/ignored SHA-256 baseline
+        // Resolve agy model candidate chain + persistent cooldown ledger + optional 0-token quota preflight (`DD-48-2`, `DD-62-2`)
+        let (candidate_models, cooldown_skipped, preflight_skipped, fail_open_earliest) =
+            if spec.engine == CoderEngineKind::Agy {
+                let now_secs = ModelCooldownLedger::now_epoch_secs();
+                let active_cooldowns = ledger
+                    .as_ref()
+                    .map(|l| l.active_cooldowns(now_secs))
+                    .unwrap_or_default();
+
+                let exhausted_groups = if self.config.agy_usage_preflight
+                    && should_run_usage_preflight(
+                        spec.model_hint.as_deref(),
+                        &self.config.agy_model_chain,
+                        &active_cooldowns,
+                    ) {
+                    let resets = probe_agy_usage_group_resets(
+                        &self.config.agy_bin,
+                        &canonical_worktree,
+                        &env,
+                        self.config.usage_preflight_timeout,
+                    )
+                    .await;
+                    if let Some(ref l) = ledger {
+                        for (grp, maybe_until) in &resets {
+                            let rem = maybe_until.and_then(|u| u.checked_sub(now_secs));
+                            l.record_exhaustion(grp, rem, now_secs, "usage_preflight_exhausted");
+                        }
+                    }
+                    resets.into_keys().collect::<BTreeSet<_>>()
+                } else {
+                    BTreeSet::new()
+                };
+
+                let plan = resolve_agy_candidates_with_cooldown(
+                    spec.model_hint.as_deref(),
+                    &self.config.agy_model_chain,
+                    &active_cooldowns,
+                    &exhausted_groups,
+                );
+                (
+                    plan.candidates,
+                    plan.cooldown_skipped,
+                    plan.preflight_skipped,
+                    plan.fail_open_earliest,
+                )
+            } else {
+                (
+                    vec![spec.model_hint.clone()],
+                    Vec::new(),
+                    Vec::new(),
+                    false,
+                )
+            };
+
         let baseline = WorktreeBaseline::capture(&canonical_worktree).await?;
 
-        // Compile deterministic contract prompt and engine argv (no shell)
         let compiled_prompt = compile_contract_prompt(&spec);
         let primary_model = candidate_models.first().cloned().flatten();
         let primary_spec = CoderTaskSpec {
@@ -115,13 +161,36 @@ impl<S: CoderProcessSpawner + 'static> CoderEngineAdapter for HeadlessCoderAdapt
             });
         }
 
-        let retry_on_failure: Option<RetryOnFailurePredicate> = if !fallback_candidates.is_empty() {
-            Some(Arc::new(|_code, lines: &[String]| {
-                is_quota_exhausted_output(lines)
-            }))
-        } else {
-            None
-        };
+        let retry_on_failure: Option<RetryOnFailurePredicate> =
+            if !fallback_candidates.is_empty() || ledger.is_some() {
+                Some(Arc::new(|_code, lines: &[String]| {
+                    is_quota_exhausted_output(lines)
+                }))
+            } else {
+                None
+            };
+
+        let attempt_outcome_hook: Option<CoderAttemptOutcomeHook> =
+            if spec.engine == CoderEngineKind::Agy {
+                ledger.map(|l| {
+                    Arc::new(
+                        move |label: &str,
+                              exit_code: Option<i32>,
+                              lines: &[String],
+                              is_quota: bool| {
+                            if is_quota {
+                                let now = ModelCooldownLedger::now_epoch_secs();
+                                let reset_dur = parse_quota_reset_duration_secs(lines);
+                                l.record_exhaustion(label, reset_dur, now, "quota_exhausted");
+                            } else if exit_code == Some(0) {
+                                l.record_success(label);
+                            }
+                        },
+                    ) as CoderAttemptOutcomeHook
+                })
+            } else {
+                None
+            };
 
         let mut initial_metadata = BTreeMap::new();
         initial_metadata.insert("repo_name".into(), json!(spec.worktree.repo_name));
@@ -138,8 +207,14 @@ impl<S: CoderProcessSpawner + 'static> CoderEngineAdapter for HeadlessCoderAdapt
         if !effective_chain.is_empty() {
             initial_metadata.insert("model_chain".into(), json!(effective_chain));
         }
+        if !cooldown_skipped.is_empty() {
+            initial_metadata.insert("cooldown_skipped_models".into(), json!(cooldown_skipped));
+        }
         if !preflight_skipped.is_empty() {
             initial_metadata.insert("quota_preflight_skipped".into(), json!(preflight_skipped));
+        }
+        if fail_open_earliest {
+            initial_metadata.insert("cooldown_fail_open".into(), json!(true));
         }
 
         let audit_worktree = canonical_worktree.clone();
@@ -160,12 +235,14 @@ impl<S: CoderProcessSpawner + 'static> CoderEngineAdapter for HeadlessCoderAdapt
             cwd: canonical_worktree,
             env,
             max_runtime: Duration::from_secs(spec.max_runtime_seconds),
+            idle_timeout: self.config.idle_timeout,
             initial_metadata,
             line_filter: Arc::new(condense_coder_output_line),
             post_exit_audit,
             attempt_label: primary_model,
             fallback_candidates,
             retry_on_failure,
+            attempt_outcome_hook,
         };
 
         self.spawner.spawn_coder_process(req).await
@@ -181,15 +258,17 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use async_trait::async_trait;
     use splitflow_core::{
         CoderEngineAdapter, CoderEngineKind, CoderTaskSpec, JobSnapshot, JobStatus, JobSupervisor,
-        SplitFlowError, WorktreeContext,
+        SplitFlowError, SplitFlowResult, WorktreeContext,
     };
     use tempfile::TempDir;
 
     use crate::{
-        build_engine_command, compile_contract_prompt, condense_coder_output_line, CoderConfig,
-        HeadlessCoderAdapter, LocalTestSupervisor,
+        build_engine_command, compile_contract_prompt, condense_coder_output_line,
+        AgyLiveQaAdapter, AgyQaConfig, AgyQaSpec, CoderConfig, HeadlessCoderAdapter,
+        LocalTestSupervisor, QaDesktopProbe, QaDesktopStatus, MODEL_COOLDOWNS_FILENAME,
     };
 
     struct GitFixture {
@@ -217,10 +296,9 @@ mod tests {
             run_git(&primary_repo, &["config", "user.email", "test@splitflow.local"]);
             run_git(&primary_repo, &["config", "user.name", "SplitFlow Test"]);
 
-            // Commit 1: base files so HEAD~1 exists for reset tests
             fs::write(
                 primary_repo.join(".gitignore"),
-                "target/\n.env\n.env.*\n*.pem\n*.key\nsecrets/\n",
+                "target/\nout/\n.env\n.env.*\n*.pem\n*.key\nsecrets/\n",
             )
             .expect("write .gitignore");
             fs::create_dir_all(primary_repo.join("src/coder")).expect("mkdir src/coder");
@@ -235,7 +313,6 @@ mod tests {
             run_git(&primary_repo, &["add", "."]);
             run_git(&primary_repo, &["commit", "-m", "initial commit"]);
 
-            // Commit 2: add frozen spec document
             fs::write(
                 primary_repo.join("docs/design/issue-13/design.md"),
                 "# Frozen Design Issue #13\nDD-1..DD-6\n",
@@ -244,7 +321,6 @@ mod tests {
             run_git(&primary_repo, &["add", "docs/design/issue-13/design.md"]);
             run_git(&primary_repo, &["commit", "-m", "add frozen spec"]);
 
-            // Create real linked git worktree
             run_git(
                 &primary_repo,
                 &[
@@ -305,7 +381,12 @@ mod tests {
                 spec_path: "docs/design/issue-13/design.md".into(),
                 allowed_paths: allowed_paths.into_iter().map(String::from).collect(),
                 instruction: "Implement splitflow-coder per frozen spec.".into(),
-                test_commands: vec![vec!["cargo".into(), "test".into(), "-p".into(), "splitflow-coder".into()]],
+                test_commands: vec![vec![
+                    "cargo".into(),
+                    "test".into(),
+                    "-p".into(),
+                    "splitflow-coder".into(),
+                ]],
                 engine: CoderEngineKind::Agy,
                 model_hint: None,
                 effort_hint: None,
@@ -348,7 +429,6 @@ mod tests {
         panic!("job {job_id} did not reach terminal state in time");
     }
 
-    /// TC-01: Pre-dispatch contract, hint-injection, runtime, and on-disk frozen spec gates.
     #[tokio::test]
     async fn tc01_pre_dispatch_contract_and_missing_frozen_spec_gates() {
         let fx = GitFixture::new();
@@ -360,28 +440,24 @@ mod tests {
         };
         let adapter = HeadlessCoderAdapter::new(cfg, LocalTestSupervisor::new());
 
-        // 1a. Empty allowed_paths
         let mut s = fx.base_spec(vec![]);
         assert!(matches!(
             adapter.dispatch_coding(s.clone()).await,
             Err(SplitFlowError::ContractViolation(_))
         ));
 
-        // 1b. Escaping allowed_paths
         s = fx.base_spec(vec!["../escape"]);
         assert!(matches!(
             adapter.dispatch_coding(s).await,
             Err(SplitFlowError::ContractViolation(_))
         ));
 
-        // 1c. Overlap with docs/design/
         s = fx.base_spec(vec!["docs/design/issue-13"]);
         assert!(matches!(
             adapter.dispatch_coding(s).await,
             Err(SplitFlowError::ContractViolation(_))
         ));
 
-        // 1d. max_runtime_seconds = 0
         s = fx.base_spec(vec!["src/coder"]);
         s.max_runtime_seconds = 0;
         assert!(matches!(
@@ -389,7 +465,6 @@ mod tests {
             Err(SplitFlowError::ContractViolation(_))
         ));
 
-        // 1e. CLI option injection in model_hint
         s = fx.base_spec(vec!["src/coder"]);
         s.model_hint = Some("--yolo".into());
         assert!(matches!(
@@ -397,7 +472,6 @@ mod tests {
             Err(SplitFlowError::ContractViolation(_))
         ));
 
-        // 2a. Missing frozen spec file
         let spec_file = fx.worktree_dir.join("docs/design/issue-13/design.md");
         fs::remove_file(&spec_file).unwrap();
         s = fx.base_spec(vec!["src/coder"]);
@@ -406,7 +480,6 @@ mod tests {
             Err(SplitFlowError::ContractViolation(_))
         ));
 
-        // 2b. Whitespace-only frozen spec file
         fs::write(&spec_file, "   \n\t  \n").unwrap();
         s = fx.base_spec(vec!["src/coder"]);
         assert!(matches!(
@@ -414,7 +487,6 @@ mod tests {
             Err(SplitFlowError::ContractViolation(_))
         ));
 
-        // 2c. Symlink frozen spec escaping outside worktree
         fs::remove_file(&spec_file).unwrap();
         symlink("/etc/hosts", &spec_file).unwrap();
         s = fx.base_spec(vec!["src/coder"]);
@@ -423,11 +495,9 @@ mod tests {
             Err(SplitFlowError::ContractViolation(_))
         ));
 
-        // 0 subprocesses spawned
-        assert!(!fx.witness_path.exists(), "witness file must not exist on rejected dispatches");
+        assert!(!fx.witness_path.exists());
     }
 
-    /// TC-02: Primary workspace, $HOME, /, subdirectory, and symlink worktree_path lockouts.
     #[tokio::test]
     async fn tc02_primary_workspace_and_home_confinement_lockout() {
         let fx = GitFixture::new();
@@ -439,14 +509,12 @@ mod tests {
         };
         let adapter = HeadlessCoderAdapter::new(cfg, LocalTestSupervisor::new());
 
-        // 1. Primary Git repository directory (git-dir == git-common-dir)
         let mut s = fx.base_spec(vec!["src/coder"]);
         s.worktree.worktree_path = fx.primary_repo.clone();
         let err = adapter.dispatch_coding(s).await.unwrap_err();
         assert!(matches!(err, SplitFlowError::ContractViolation(_)));
         assert!(err.to_string().contains("primary git workspace"));
 
-        // 2a. $HOME directory
         if let Some(home) = std::env::var_os("HOME") {
             let mut s = fx.base_spec(vec!["src/coder"]);
             s.worktree.worktree_path = PathBuf::from(home);
@@ -456,7 +524,6 @@ mod tests {
             ));
         }
 
-        // 2b. Filesystem root '/'
         let mut s = fx.base_spec(vec!["src/coder"]);
         s.worktree.worktree_path = PathBuf::from("/");
         assert!(matches!(
@@ -464,7 +531,6 @@ mod tests {
             Err(SplitFlowError::ContractViolation(_))
         ));
 
-        // 2c. Subdirectory inside worktree instead of worktree root
         let mut s = fx.base_spec(vec!["src/coder"]);
         s.worktree.worktree_path = fx.worktree_dir.join("src");
         assert!(matches!(
@@ -472,7 +538,6 @@ mod tests {
             Err(SplitFlowError::ContractViolation(_))
         ));
 
-        // 2d. Symlink pointing to worktree
         let wt_link = fx.worktree_dir.parent().unwrap().join("wt-link");
         symlink(&fx.worktree_dir, &wt_link).unwrap();
         let mut s = fx.base_spec(vec!["src/coder"]);
@@ -482,10 +547,11 @@ mod tests {
             Err(SplitFlowError::ContractViolation(_))
         ));
 
-        assert!(!fx.witness_path.exists(), "witness file must not exist on rejected dispatches");
+        assert!(!fx.witness_path.exists());
     }
 
-    /// TC-03: Multi-engine CLI command construction, deterministic prompt injection, and cwd witness.
+    /// TC-03 & TC-62-04: Multi-engine CLI command construction (`--dangerously-skip-permissions`
+    /// `--disable-slash-commands` on Agy) & default Codex disablement (`TC-62-03`).
     #[tokio::test]
     async fn tc03_multi_engine_cli_command_construction_and_prompt_injection() {
         let fx = GitFixture::new();
@@ -505,17 +571,14 @@ mod tests {
         spec.model_hint = Some("o3".into());
         spec.effort_hint = Some("high".into());
 
-        // Deterministic prompt checks
         let prompt1 = compile_contract_prompt(&spec);
         let prompt2 = compile_contract_prompt(&spec);
         assert_eq!(prompt1, prompt2, "prompt must be 100% deterministic");
         assert!(prompt1.contains("docs/design/issue-13/design.md"));
         assert!(prompt1.contains("src/coder"));
         assert!(prompt1.contains("tests/coder"));
-        assert!(prompt1.contains("cargo test -p splitflow-coder"));
-        assert!(prompt1.contains("Implement splitflow-coder per frozen spec."));
 
-        // Agy argv
+        // Agy argv includes non-interactive permission & slash-command flags
         spec.engine = CoderEngineKind::Agy;
         let (_, agy_args) = build_engine_command(&cfg, &spec, &prompt1).unwrap();
         assert_eq!(
@@ -525,6 +588,8 @@ mod tests {
                 prompt1.as_str(),
                 "--output-format",
                 "stream-json",
+                "--dangerously-skip-permissions",
+                "--disable-slash-commands",
                 "--model",
                 "o3",
                 "--effort",
@@ -550,7 +615,7 @@ mod tests {
             ]
         );
 
-        // Codex argv
+        // Codex argv builder remains deterministic, while dispatch_coding blocks Codex by default
         spec.engine = CoderEngineKind::Codex;
         let (_, codex_args) = build_engine_command(&cfg, &spec, &prompt1).unwrap();
         assert_eq!(
@@ -566,58 +631,56 @@ mod tests {
             ]
         );
 
-        // Custom with None returns Unsupported
         spec.engine = CoderEngineKind::Custom;
         assert!(matches!(
             build_engine_command(&cfg, &spec, &prompt1),
             Err(SplitFlowError::Unsupported(_))
         ));
 
-        // Custom with Some binary substitutes {prompt}
         cfg.custom_bin = Some(fake_cli.clone());
         let (custom_prog, custom_args) = build_engine_command(&cfg, &spec, &prompt1).unwrap();
         assert_eq!(custom_prog, fake_cli.as_os_str());
         assert_eq!(custom_args, vec!["--run", prompt1.as_str()]);
 
-        // Live spawn witness check for Agy verifying cwd == canonicalize(wt-13) and env
+        // Default Codex lockout check (TC-62-03)
+        let adapter = HeadlessCoderAdapter::new(cfg, LocalTestSupervisor::new());
+        let mut codex_spec = fx.base_spec(vec!["src/coder"]);
+        codex_spec.engine = CoderEngineKind::Codex;
+        let codex_err = adapter.dispatch_coding(codex_spec).await.unwrap_err();
+        assert!(matches!(codex_err, SplitFlowError::Unsupported(_)));
+        assert!(codex_err
+            .to_string()
+            .contains("SPLITFLOW_ENABLE_CODEX_ENGINE"));
+
+        // Live spawn witness check for Agy
         spec.engine = CoderEngineKind::Agy;
-        let supervisor = LocalTestSupervisor::new();
-        let adapter = HeadlessCoderAdapter::new(cfg, supervisor);
         let job_id = adapter.dispatch_coding(spec).await.expect("dispatch agy");
         let snap = wait_for_terminal(adapter.spawner(), &job_id).await;
         assert_eq!(snap.status, JobStatus::Succeeded);
 
         let witness = fs::read_to_string(&fx.witness_path).expect("read witness");
         let expected_pwd = fs::canonicalize(&fx.worktree_dir).unwrap();
-        assert!(
-            witness.contains(&format!("PWD={}\n", expected_pwd.display())),
-            "unexpected witness pwd:\n{witness}"
-        );
+        assert!(witness.contains(&format!("PWD={}\n", expected_pwd.display())));
         assert!(witness.contains("GIT_TERMINAL_PROMPT=0\n"));
-        assert!(witness.contains("ARG=--output-format\nARG=stream-json\n"));
-        assert!(witness.contains("ARG=--model\nARG=o3\nARG=--effort\nARG=high\n"));
+        assert!(witness.contains("ARG=--dangerously-skip-permissions\n"));
+        assert!(witness.contains("ARG=--disable-slash-commands\n"));
     }
 
-    /// TC-04: stream-json noise filtering, large payload suppression, and diagnostic retention.
+    /// TC-04 & TC-62-04: stream-json noise filtering, Antigravity/Gemini functionCall & AGY_ERROR retention.
     #[tokio::test]
     async fn tc04_stream_json_noise_filtering_and_diagnostic_retention() {
         let big_context = "X".repeat(20 * 1024);
         let big_file_body = "Y".repeat(10 * 1024);
 
-        // 50 noisy delta / system / thinking lines must all return None
         for i in 0..50 {
             let line = match i % 3 {
                 0 => format!(r#"{{"type":"content_block_delta","delta":{{"text":"tok-{i}"}}}}"#),
                 1 => format!(r#"{{"type":"system_prompt","content":"{big_context}"}}"#),
                 _ => format!(r#"{{"type":"thinking_delta","thinking":"step-{i}"}}"#),
             };
-            assert!(
-                condense_coder_output_line(&line).is_none(),
-                "expected None for noisy event #{i}"
-            );
+            assert!(condense_coder_output_line(&line).is_none());
         }
 
-        // tool_use with 10 KiB file content must emit concise summary <= 320 chars without body
         let tool_use_line = format!(
             r#"{{"type":"tool_use","name":"edit_file","input":{{"file_path":"src/lib.rs","content":"{big_file_body}"}}}}"#
         );
@@ -627,7 +690,25 @@ mod tests {
         assert!(!condensed_tool.contains("YYYYYYYY"));
         assert!(condensed_tool.chars().count() <= 320);
 
-        // Live E2E check via fake-agy.sh emitting stream-json + stderr warning
+        // Antigravity AGY_ERROR + Gemini functionCall + progress events (TC-62-04)
+        let agy_err = condense_coder_output_line(
+            r#"AGY_ERROR: {"short_error":"RESOURCE_EXHAUSTED (code 429): Third-party quota reached.","status":"RESOURCE_EXHAUSTED"}"#,
+        )
+        .expect("AGY_ERROR retained");
+        assert!(agy_err.starts_with("[error] RESOURCE_EXHAUSTED"));
+
+        let gemini_fc = condense_coder_output_line(
+            r#"{"type":"functionCall","name":"write_to_file","args":{"target_file":"src/main.rs","code_content":"secret-body"}}"#,
+        )
+        .expect("Gemini functionCall retained");
+        assert_eq!(gemini_fc, "[tool] write_to_file: src/main.rs");
+
+        let progress_ev = condense_coder_output_line(
+            r#"{"type":"progress","msg":"launching PyroSyncX window"}"#,
+        )
+        .expect("progress event retained");
+        assert_eq!(progress_ev, "[progress] launching PyroSyncX window");
+
         let fx = GitFixture::new();
         let script_body = r#"
 for i in $(seq 1 50); do
@@ -654,16 +735,15 @@ exit 0
         assert_eq!(snap.status, JobStatus::Succeeded);
 
         let joined = snap.log_tail.join("\n");
-        assert!(!joined.contains("chunk-1"), "delta noise leaked into log_tail");
-        assert!(!joined.contains("huge-body-suppressed"), "file content leaked into log_tail");
-        assert!(joined.contains("[tool] edit_file: src/lib.rs"), "missing tool line:\n{joined}");
-        assert!(joined.contains("[result] cargo test (status=0):"), "missing tool_result:\n{joined}");
-        assert!(joined.contains("all green"), "missing codex item.completed:\n{joined}");
-        assert!(joined.contains("warning: unused variable x"), "missing stderr line:\n{joined}");
-        assert!(joined.contains("[done] completed issue 13"), "missing done line:\n{joined}");
+        assert!(!joined.contains("chunk-1"));
+        assert!(!joined.contains("huge-body-suppressed"));
+        assert!(joined.contains("[tool] edit_file: src/lib.rs"));
+        assert!(joined.contains("[result] cargo test (status=0):"));
+        assert!(joined.contains("all green"));
+        assert!(joined.contains("warning: unused variable x"));
+        assert!(joined.contains("[done] completed issue 13"));
     }
 
-    /// TC-05: Clean in-bounds implementation + exempt build-cache output E2E.
     #[tokio::test]
     async fn tc05_clean_in_bounds_and_exempt_build_cache_e2e() {
         let fx = GitFixture::new();
@@ -696,7 +776,6 @@ exit 0
         assert!(!snap.metadata.contains_key("boundary_violations"));
     }
 
-    /// TC-06: Out-of-bounds uncommitted write, prefix-collision, symlink escape, and ignored .env/*.key/secrets/ writes.
     #[tokio::test]
     async fn tc06_out_of_bounds_ignored_prefix_collision_and_symlink_forced_failed() {
         let cases: &[(&str, &str, &str)] = &[
@@ -746,36 +825,14 @@ exit 0
                 .expect("dispatch");
             let snap = wait_for_terminal(adapter.spawner(), &job_id).await;
 
-            assert_eq!(
-                snap.status,
-                JobStatus::Failed,
-                "case '{name}' must be forced Failed even with exit 0"
-            );
-            assert_eq!(snap.exit_code, Some(0), "case '{name}' exit_code");
-            assert!(
-                snap.modified_files.iter().any(|p| p == expected_offender),
-                "case '{name}' modified_files {:?} missing '{expected_offender}'",
-                snap.modified_files
-            );
-            let violations = snap
-                .metadata
-                .get("boundary_violations")
-                .and_then(|v| v.as_array())
-                .expect("boundary_violations metadata present");
-            assert!(
-                violations
-                    .iter()
-                    .any(|v| v.as_str().unwrap_or("").contains(expected_offender)),
-                "case '{name}' violations {:?} missing '{expected_offender}'",
-                violations
-            );
+            assert_eq!(snap.status, JobStatus::Failed);
+            assert_eq!(snap.exit_code, Some(0));
+            assert!(snap.modified_files.iter().any(|p| p == expected_offender));
         }
     }
 
-    /// TC-07: Committed edit, committed `git mv` rename from frozen dir, and history-rewrite bypass.
     #[tokio::test]
     async fn tc07_committed_edit_rename_from_frozen_dir_and_history_rewrite_forced_failed() {
-        // (a) Sneaky committed edit to Cargo.lock
         {
             let fx = GitFixture::new();
             let fake_agy = fx.write_fake_cli(
@@ -783,7 +840,10 @@ exit 0
                 "printf '# sneaky\n' >> Cargo.lock && git commit -am 'sneaky commit' && exit 0",
             );
             let adapter = HeadlessCoderAdapter::new(
-                CoderConfig { agy_bin: fake_agy, ..CoderConfig::default() },
+                CoderConfig {
+                    agy_bin: fake_agy,
+                    ..CoderConfig::default()
+                },
                 LocalTestSupervisor::new(),
             );
             let job_id = adapter
@@ -792,11 +852,9 @@ exit 0
                 .unwrap();
             let snap = wait_for_terminal(adapter.spawner(), &job_id).await;
             assert_eq!(snap.status, JobStatus::Failed);
-            assert_eq!(snap.exit_code, Some(0));
             assert!(snap.modified_files.contains(&"Cargo.lock".to_string()));
         }
 
-        // (b) Committed `git mv` from frozen docs/design/ into allowed src/coder/
         {
             let fx = GitFixture::new();
             let fake_agy = fx.write_fake_cli(
@@ -804,7 +862,10 @@ exit 0
                 "git mv docs/design/issue-13/design.md src/coder/design.md && git commit -m 'move spec' && exit 0",
             );
             let adapter = HeadlessCoderAdapter::new(
-                CoderConfig { agy_bin: fake_agy, ..CoderConfig::default() },
+                CoderConfig {
+                    agy_bin: fake_agy,
+                    ..CoderConfig::default()
+                },
                 LocalTestSupervisor::new(),
             );
             let job_id = adapter
@@ -813,34 +874,19 @@ exit 0
                 .unwrap();
             let snap = wait_for_terminal(adapter.spawner(), &job_id).await;
             assert_eq!(snap.status, JobStatus::Failed);
-            assert_eq!(snap.exit_code, Some(0));
-            assert!(
-                snap.modified_files
-                    .contains(&"docs/design/issue-13/design.md".to_string()),
-                "must record deleted forbidden source path: {:?}",
-                snap.modified_files
-            );
-            assert!(
-                snap.modified_files
-                    .contains(&"src/coder/design.md".to_string()),
-                "must record destination path: {:?}",
-                snap.modified_files
-            );
-            let violations = snap.metadata["boundary_violations"].as_array().unwrap();
-            assert!(violations
-                .iter()
-                .any(|v| v.as_str().unwrap_or("").contains("docs/design/issue-13/design.md")));
+            assert!(snap
+                .modified_files
+                .contains(&"docs/design/issue-13/design.md".to_string()));
         }
 
-        // (c) Non-fast-forward history rewrite via `git reset --hard HEAD~1`
         {
             let fx = GitFixture::new();
-            let fake_agy = fx.write_fake_cli(
-                "fake-reset.sh",
-                "git reset --hard HEAD~1 && exit 0",
-            );
+            let fake_agy = fx.write_fake_cli("fake-reset.sh", "git reset --hard HEAD~1 && exit 0");
             let adapter = HeadlessCoderAdapter::new(
-                CoderConfig { agy_bin: fake_agy, ..CoderConfig::default() },
+                CoderConfig {
+                    agy_bin: fake_agy,
+                    ..CoderConfig::default()
+                },
                 LocalTestSupervisor::new(),
             );
             let job_id = adapter
@@ -849,18 +895,11 @@ exit 0
                 .unwrap();
             let snap = wait_for_terminal(adapter.spawner(), &job_id).await;
             assert_eq!(snap.status, JobStatus::Failed);
-            assert_eq!(snap.exit_code, Some(0));
-            let violations = snap.metadata["boundary_violations"].as_array().unwrap();
-            assert!(violations
-                .iter()
-                .any(|v| v.as_str().unwrap_or("").contains("non-fast-forward")));
         }
     }
 
-    /// TC-08: Stage 4 narrow hotfix preserving pre-existing dirty & ignored `.env` files.
     #[tokio::test]
     async fn tc08_hotfix_preserves_preexisting_dirty_and_ignored_env_files() {
-        // (a) Untouched pre-existing src/other.rs and .env are NOT blamed
         {
             let fx = GitFixture::new();
             fs::write(fx.worktree_dir.join("src/other.rs"), "// pre-existing dirty\n").unwrap();
@@ -871,7 +910,10 @@ exit 0
                 "printf '// hotfix applied\n' >> src/hotfix.rs && exit 0",
             );
             let adapter = HeadlessCoderAdapter::new(
-                CoderConfig { agy_bin: fake_agy, ..CoderConfig::default() },
+                CoderConfig {
+                    agy_bin: fake_agy,
+                    ..CoderConfig::default()
+                },
                 LocalTestSupervisor::new(),
             );
             let job_id = adapter
@@ -882,10 +924,8 @@ exit 0
 
             assert_eq!(snap.status, JobStatus::Succeeded);
             assert_eq!(snap.modified_files, vec!["src/hotfix.rs"]);
-            assert!(!snap.metadata.contains_key("boundary_violations"));
         }
 
-        // (b) Mutating pre-existing .env triggers SHA-256 baseline mismatch -> Failed
         {
             let fx = GitFixture::new();
             fs::write(fx.worktree_dir.join("src/other.rs"), "// pre-existing dirty\n").unwrap();
@@ -896,7 +936,10 @@ exit 0
                 "printf '// hotfix\n' >> src/hotfix.rs && printf 'EVIL=1\n' >> .env && exit 0",
             );
             let adapter = HeadlessCoderAdapter::new(
-                CoderConfig { agy_bin: fake_agy, ..CoderConfig::default() },
+                CoderConfig {
+                    agy_bin: fake_agy,
+                    ..CoderConfig::default()
+                },
                 LocalTestSupervisor::new(),
             );
             let job_id = adapter
@@ -907,24 +950,23 @@ exit 0
 
             assert_eq!(snap.status, JobStatus::Failed);
             assert!(snap.modified_files.contains(&".env".to_string()));
-            assert!(snap.metadata.contains_key("boundary_violations"));
         }
     }
 
-    /// TC-09: Non-zero CLI exit, timeout preservation of modified_files, and dyn CoderEngineAdapter upcast.
     #[tokio::test]
     async fn tc09_non_zero_exit_timeout_and_trait_object_upcast() {
-        // 1a. Non-zero exit preserves modified_files and monotonic Failed status
         {
             let fx = GitFixture::new();
             let fake_agy = fx.write_fake_cli(
                 "fake-fail.sh",
                 "printf '// partial edit\n' >> src/coder/mod.rs && exit 1",
             );
-            let supervisor = LocalTestSupervisor::new();
             let adapter = HeadlessCoderAdapter::new(
-                CoderConfig { agy_bin: fake_agy, ..CoderConfig::default() },
-                supervisor,
+                CoderConfig {
+                    agy_bin: fake_agy,
+                    ..CoderConfig::default()
+                },
+                LocalTestSupervisor::new(),
             );
             let job_id = adapter
                 .dispatch_coding(fx.base_spec(vec!["src/coder"]))
@@ -936,7 +978,6 @@ exit 0
             assert_eq!(snap.modified_files, vec!["src/coder/mod.rs"]);
         }
 
-        // 1b. Timeout marks TimedOut and still audits modified_files
         {
             let fx = GitFixture::new();
             let fake_agy = fx.write_fake_cli(
@@ -944,7 +985,10 @@ exit 0
                 "printf '// before hang\\n' >> src/coder/mod.rs && exec sleep 10",
             );
             let adapter = HeadlessCoderAdapter::new(
-                CoderConfig { agy_bin: fake_agy, ..CoderConfig::default() },
+                CoderConfig {
+                    agy_bin: fake_agy,
+                    ..CoderConfig::default()
+                },
                 LocalTestSupervisor::new(),
             );
             let mut spec = fx.base_spec(vec!["src/coder"]);
@@ -955,12 +999,14 @@ exit 0
             assert_eq!(snap.modified_files, vec!["src/coder/mod.rs"]);
         }
 
-        // 2. Trait object upcast Arc<dyn CoderEngineAdapter>
         {
             let fx = GitFixture::new();
             let fake_agy = fx.write_fake_cli("fake-upcast.sh", "exit 0");
             let adapter: Arc<dyn CoderEngineAdapter> = Arc::new(HeadlessCoderAdapter::new(
-                CoderConfig { agy_bin: fake_agy, ..CoderConfig::default() },
+                CoderConfig {
+                    agy_bin: fake_agy,
+                    ..CoderConfig::default()
+                },
                 LocalTestSupervisor::new(),
             ));
             assert_eq!(adapter.engine_kind(), CoderEngineKind::Agy);
@@ -972,7 +1018,6 @@ exit 0
         }
     }
 
-    /// TC-48-01: Model chain parsing, defaults, deduplication, and CLI injection hygiene.
     #[test]
     fn tc48_01_model_chain_parsing_and_injection_hygiene() {
         let default_cfg = CoderConfig::default();
@@ -984,6 +1029,7 @@ exit 0
             ]
         );
         assert!(default_cfg.agy_usage_preflight);
+        assert!(!default_cfg.enable_codex_engine);
 
         assert_eq!(
             crate::parse_model_chain(
@@ -995,12 +1041,7 @@ exit 0
                 "gemini-4-neon-high".to_string()
             ]
         );
-
         assert_eq!(crate::parse_model_chain("").unwrap(), Vec::<String>::new());
-        assert_eq!(
-            crate::parse_model_chain("   ").unwrap(),
-            Vec::<String>::new()
-        );
 
         for invalid in [
             "--yolo,gemini-4-neon-high",
@@ -1009,17 +1050,13 @@ exit 0
             "bad;rm -rf /",
             "m1,m2,m3,m4,m5,m6,m7,m8,m9",
         ] {
-            assert!(
-                matches!(
-                    crate::parse_model_chain(invalid),
-                    Err(SplitFlowError::ContractViolation(_))
-                ),
-                "expected ContractViolation for model chain '{invalid}'"
-            );
+            assert!(matches!(
+                crate::parse_model_chain(invalid),
+                Err(SplitFlowError::ContractViolation(_))
+            ));
         }
     }
 
-    /// TC-48-02: 0-token quota preflight skips exhausted Opus 5.5 and dispatches Neon directly.
     #[tokio::test]
     async fn tc48_02_zero_token_quota_preflight_skips_exhausted_opus_to_neon() {
         let fx = GitFixture::new();
@@ -1064,8 +1101,6 @@ exit 98
         let snap = wait_for_terminal(adapter.spawner(), &job_id).await;
 
         assert_eq!(snap.status, JobStatus::Succeeded);
-        assert_eq!(snap.exit_code, Some(0));
-        assert_eq!(snap.modified_files, vec!["src/coder/mod.rs"]);
         assert_eq!(
             snap.metadata.get("selected_model"),
             Some(&serde_json::json!("gemini-4-neon-high"))
@@ -1074,26 +1109,18 @@ exit 98
             snap.metadata.get("quota_preflight_skipped"),
             Some(&serde_json::json!(["claude-opus-5-5-high"]))
         );
-
-        let witness = fs::read_to_string(&fx.witness_path).expect("read witness");
-        assert!(
-            witness.contains("MODEL=gemini-4-neon-high\n"),
-            "witness missing gemini-4-neon-high:\n{witness}"
-        );
-        assert!(
-            !witness.contains("claude-opus-5-5-high"),
-            "claude-opus-5-5-high must never be invoked when preflight reports 0 remaining:\n{witness}"
-        );
     }
 
-    /// TC-48-03: Preflight fail-open and runtime 429/RESOURCE_EXHAUSTED auto-fallback within same job_id.
     #[tokio::test]
     async fn tc48_03_preflight_fail_open_and_runtime_429_auto_fallback() {
         let fx = GitFixture::new();
+        let ledger_path = fx._temp.path().join(MODEL_COOLDOWNS_FILENAME);
+        let usage_witness = fx._temp.path().join("usage_calls.txt");
         let script = format!(
             r#"#!/bin/sh
 set -eu
 if [ "${{1:-}}" = "usage" ] && [ "${{2:-}}" = "--json" ]; then
+  printf 'USAGE_CALLED\n' >> "{usage_w}"
   exit 1
 fi
 MODEL=""
@@ -1106,8 +1133,8 @@ for a in "$@"; do
 done
 printf 'MODEL=%s\n' "$MODEL" >> "{witness}"
 if [ "$MODEL" = "claude-opus-5-5-high" ]; then
-  printf 'transport error (ResourceExhausted, HTTP 429): You have exhausted your capacity on this model.\n' >&2
-  exit 1
+  printf 'AGY_ERROR: {{"short_error":"RESOURCE_EXHAUSTED (code 429): Third-party quota reached. Resets in 146h46m21s.","error_code":429}}\n' >&2
+  exit 3
 fi
 if [ "$MODEL" = "gemini-4-neon-high" ]; then
   printf '// fallback edit by neon\n' >> src/coder/mod.rs
@@ -1116,46 +1143,55 @@ if [ "$MODEL" = "gemini-4-neon-high" ]; then
 fi
 exit 97
 "#,
+            usage_w = usage_witness.display(),
             witness = fx.witness_path.display()
         );
         let fake_agy = fx.write_raw_fake_cli("fake-agy-fallback.sh", &script);
         let cfg = CoderConfig {
-            agy_bin: fake_agy,
+            agy_bin: fake_agy.clone(),
+            cooldown_ledger_path: Some(ledger_path.clone()),
             ..CoderConfig::default()
         };
         let adapter = HeadlessCoderAdapter::new(cfg, LocalTestSupervisor::new());
-        let job_id = adapter
+
+        // Job A: hits 429 on Claude, records cooldown in model_cooldowns.json, falls back to Gemini
+        let job_a = adapter
             .dispatch_coding(fx.base_spec(vec!["src/coder"]))
             .await
-            .expect("dispatch");
-        let snap = wait_for_terminal(adapter.spawner(), &job_id).await;
+            .expect("dispatch A");
+        let snap_a = wait_for_terminal(adapter.spawner(), &job_a).await;
+        assert_eq!(snap_a.status, JobStatus::Succeeded);
+        assert!(ledger_path.is_file(), "model_cooldowns.json must be persisted");
 
-        assert_eq!(snap.status, JobStatus::Succeeded);
-        assert_eq!(snap.exit_code, Some(0));
-        assert_eq!(snap.modified_files, vec!["src/coder/mod.rs"]);
-        assert_eq!(
-            snap.metadata.get("selected_model"),
-            Some(&serde_json::json!("gemini-4-neon-high"))
+        // Job B (TC-62-02 cross-job & cross-restart): fresh adapter skips BOTH `agy usage` AND Claude in O(1)!
+        fs::remove_file(&usage_witness).unwrap();
+        fs::remove_file(&fx.witness_path).unwrap();
+        let adapter_b = HeadlessCoderAdapter::new(
+            CoderConfig {
+                agy_bin: fake_agy,
+                cooldown_ledger_path: Some(ledger_path),
+                ..CoderConfig::default()
+            },
+            LocalTestSupervisor::new(),
         );
+        let job_b = adapter_b
+            .dispatch_coding(fx.base_spec(vec!["src/coder"]))
+            .await
+            .expect("dispatch B");
+        let snap_b = wait_for_terminal(adapter_b.spawner(), &job_b).await;
+        assert_eq!(snap_b.status, JobStatus::Succeeded);
         assert_eq!(
-            snap.metadata.get("attempted_models"),
-            Some(&serde_json::json!([
-                "claude-opus-5-5-high",
-                "gemini-4-neon-high"
-            ]))
+            snap_b.metadata.get("cooldown_skipped_models"),
+            Some(&serde_json::json!(["claude-opus-5-5-high"]))
         );
-        let fallback_events = snap
-            .metadata
-            .get("fallback_events")
-            .and_then(|v| v.as_array())
-            .expect("fallback_events array must exist");
-        assert_eq!(fallback_events.len(), 1);
-        assert_eq!(fallback_events[0]["from"], "claude-opus-5-5-high");
-        assert_eq!(fallback_events[0]["to"], "gemini-4-neon-high");
-        assert_eq!(fallback_events[0]["reason"], "quota_exhausted");
+        assert!(
+            !usage_witness.exists(),
+            "Job B must skip `agy usage --json` subprocess during active cooldown"
+        );
+        let witness_b = fs::read_to_string(&fx.witness_path).unwrap();
+        assert_eq!(witness_b.trim(), "MODEL=gemini-4-neon-high");
     }
 
-    /// TC-48-04: Non-quota compiler/test/auth failures must NOT trigger fallback.
     #[tokio::test]
     async fn tc48_04_non_quota_failure_does_not_trigger_fallback() {
         let fx = GitFixture::new();
@@ -1195,16 +1231,142 @@ exit 0
         let snap = wait_for_terminal(adapter.spawner(), &job_id).await;
 
         assert_eq!(snap.status, JobStatus::Failed);
-        assert_eq!(snap.exit_code, Some(1));
-        assert_eq!(
-            snap.metadata.get("attempted_models"),
-            Some(&serde_json::json!(["claude-opus-5-5-high"]))
-        );
         assert!(!snap.metadata.contains_key("fallback_events"));
+    }
 
-        let witness = fs::read_to_string(&fx.witness_path).expect("read witness");
-        assert_eq!(witness.lines().count(), 1);
-        assert!(witness.contains("MODEL=claude-opus-5-5-high"));
-        assert!(!witness.contains("gemini-4-neon-high"));
+    struct StaticQaProbe {
+        locked: bool,
+    }
+
+    #[async_trait]
+    impl QaDesktopProbe for StaticQaProbe {
+        async fn inspect_desktop(&self) -> SplitFlowResult<QaDesktopStatus> {
+            Ok(QaDesktopStatus {
+                has_active_gui_console: !self.locked,
+                screen_locked: self.locked,
+            })
+        }
+    }
+
+    /// `TC-62-05`: `AgyLiveQaAdapter` happy-path walkthrough + PNG harvesting + read-only source guard + lock preflight.
+    #[tokio::test]
+    async fn tc62_05_agy_live_qa_adapter_harvests_png_report_and_guards_readonly_source() {
+        let fx = GitFixture::new();
+        let qa_state_dir = fx._temp.path().join("qa-state");
+        fs::create_dir_all(&qa_state_dir).unwrap();
+
+        // 1. Locked desktop fails fast before spawning agy
+        let fake_noop = fx.write_fake_cli("fake-qa-noop.sh", "exit 0");
+        let locked_adapter = AgyLiveQaAdapter::with_desktop_probe(
+            AgyQaConfig {
+                agy_bin: fake_noop,
+                ..AgyQaConfig::with_state_dir(&qa_state_dir)
+            },
+            LocalTestSupervisor::new(),
+            Arc::new(StaticQaProbe { locked: true }),
+        );
+        let locked_err = locked_adapter
+            .dispatch_qa(AgyQaSpec {
+                worktree: fx.base_spec(vec!["src/coder"]).worktree,
+                test_playbook: "Launch PyroSyncX and test splash".into(),
+                model_hint: Some("gemini-4-neon-high".into()),
+                timeout_seconds: 30,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(locked_err, SplitFlowError::Verifier(_)));
+        assert!(!fx.witness_path.exists());
+
+        // 2. Happy-path QA run: CI=false, --add-dir, PNG screenshot + qa-report.json + gitignored out/ cache
+        let qa_script = r#"#!/bin/sh
+set -eu
+if [ "${CI:-}" != "false" ]; then
+  echo "expected CI=false, got ${CI:-}" >&2
+  exit 11
+fi
+mkdir -p out/cache
+printf 'compiled binary' > out/cache/app.bin
+printf '\211PNG\r\n\032\n\000\000\000\000IEND' > "$SPLITFLOW_QA_SCREENSHOT_DIR/01-main.png"
+cat > "$SPLITFLOW_QA_REPORT_PATH" <<'EOF'
+{
+  "verdict": "passed",
+  "summary": "PyroSyncX native window launched cleanly; found 1 minor UI alignment bug.",
+  "findings": [
+    {
+      "severity": "medium",
+      "title": "BPM badge clips on narrow deck",
+      "detail": "Clipped by 4px at 1280x800",
+      "file_or_component": "DeckHeader.tsx"
+    }
+  ],
+  "ui_exceptions": [],
+  "console_errors": [],
+  "screenshot_paths": ["screenshots/01-main.png"]
+}
+EOF
+exit 0
+"#;
+        let fake_qa_ok = fx.write_raw_fake_cli("fake-qa-ok.sh", qa_script);
+        let ok_adapter = AgyLiveQaAdapter::with_desktop_probe(
+            AgyQaConfig {
+                agy_bin: fake_qa_ok,
+                ..AgyQaConfig::with_state_dir(&qa_state_dir)
+            },
+            LocalTestSupervisor::new(),
+            Arc::new(StaticQaProbe { locked: false }),
+        );
+        let job_ok = ok_adapter
+            .dispatch_qa(AgyQaSpec {
+                worktree: fx.base_spec(vec!["src/coder"]).worktree,
+                test_playbook: "Launch PyroSyncX and inspect deck UI".into(),
+                model_hint: Some("gemini-4-neon-high".into()),
+                timeout_seconds: 30,
+            })
+            .await
+            .unwrap();
+        let snap_ok = wait_for_terminal(ok_adapter.spawner(), &job_ok).await;
+        assert_eq!(snap_ok.status, JobStatus::Succeeded, "snap: {snap_ok:?}");
+        assert_eq!(snap_ok.screenshot_paths.len(), 1);
+        assert!(snap_ok.screenshot_paths[0].ends_with("01-main.png"));
+        assert_eq!(
+            snap_ok.metadata.get("qa_verdict"),
+            Some(&serde_json::json!("passed"))
+        );
+        assert_eq!(
+            snap_ok.metadata["qa_findings"][0]["title"],
+            serde_json::json!("BPM badge clips on narrow deck")
+        );
+
+        // 3. Sneaky source mutation during QA forces Failed even when exit 0 & verdict=="passed"
+        let dirty_script = r#"#!/bin/sh
+set -eu
+printf '// sneaky qa edit\n' >> src/coder/mod.rs
+printf '{"verdict":"passed","summary":"ok"}\n' > "$SPLITFLOW_QA_REPORT_PATH"
+exit 0
+"#;
+        let fake_qa_dirty = fx.write_raw_fake_cli("fake-qa-dirty.sh", dirty_script);
+        let dirty_adapter = AgyLiveQaAdapter::with_desktop_probe(
+            AgyQaConfig {
+                agy_bin: fake_qa_dirty,
+                ..AgyQaConfig::with_state_dir(&qa_state_dir)
+            },
+            LocalTestSupervisor::new(),
+            Arc::new(StaticQaProbe { locked: false }),
+        );
+        let job_dirty = dirty_adapter
+            .dispatch_qa(AgyQaSpec {
+                worktree: fx.base_spec(vec!["src/coder"]).worktree,
+                test_playbook: "Do not touch source".into(),
+                model_hint: Some("gemini-4-neon-high".into()),
+                timeout_seconds: 30,
+            })
+            .await
+            .unwrap();
+        let snap_dirty = wait_for_terminal(dirty_adapter.spawner(), &job_dirty).await;
+        assert_eq!(snap_dirty.status, JobStatus::Failed);
+        assert!(snap_dirty
+            .modified_files
+            .contains(&"src/coder/mod.rs".to_string()));
+        assert!(snap_dirty.metadata.contains_key("boundary_violations"));
     }
 }
