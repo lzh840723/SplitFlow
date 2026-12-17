@@ -3,6 +3,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chrono::DateTime;
@@ -48,6 +49,12 @@ pub fn canonical_cooldown_key(model_or_group: &str) -> String {
     infer_agy_model_group(model_or_group)
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| model_or_group.trim().to_ascii_lowercase())
+}
+
+/// Process-local mutex serializing read-modify-write updates on `model_cooldowns.json` (`DD-62-2`).
+fn cooldown_io_mutex() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
 }
 
 /// Atomic, fail-open `0o600` persistent model cooldown ledger (`DD-62-2`, `#54`).
@@ -164,6 +171,9 @@ impl ModelCooldownLedger {
 
     /// Return all currently active `canonical_key -> cooldown_until_epoch_secs` entries (`> now_epoch_secs`).
     pub fn active_cooldowns(&self, now_epoch_secs: u64) -> BTreeMap<String, u64> {
+        let _guard = cooldown_io_mutex()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let ledger = self.load_file_fail_open();
         ledger
             .entries
@@ -183,6 +193,9 @@ impl ModelCooldownLedger {
         now_epoch_secs: u64,
         reason: &str,
     ) -> CooldownEntry {
+        let _guard = cooldown_io_mutex()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let key = canonical_cooldown_key(model_or_group);
         let mut ledger = self.load_file_fail_open();
         let prev_count = ledger
@@ -224,6 +237,9 @@ impl ModelCooldownLedger {
 
     /// Clear any persisted cooldown entry for `model_or_group` after a clean `exit 0` completion.
     pub fn record_success(&self, model_or_group: &str) {
+        let _guard = cooldown_io_mutex()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let key = canonical_cooldown_key(model_or_group);
         let mut ledger = self.load_file_fail_open();
         if ledger.entries.remove(&key).is_some() {
@@ -350,7 +366,7 @@ fn inspect_usage_node(
 fn extract_object_groups(map: &serde_json::Map<String, Value>) -> BTreeSet<&'static str> {
     let mut groups = BTreeSet::new();
 
-    for key in ["group", "model_group", "name", "label", "family"] {
+    for key in ["group", "group_name", "model_group", "name", "label", "family"] {
         if let Some(s) = map.get(key).and_then(Value::as_str) {
             groups.extend(infer_agy_model_groups_all(s));
         }

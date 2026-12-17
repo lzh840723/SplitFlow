@@ -1074,27 +1074,47 @@ done
             }
         }));
         let job_active = supervisor.spawn_job(req_active).await.unwrap();
-        let snap_active = wait_for_terminal(&supervisor, &job_active, Duration::from_secs(3)).await;
-        assert_eq!(snap_active.status, JobStatus::Succeeded);
+        // Verify mid-run RUNNING snapshot exposes live raw_output_bytes and RFC 3339 last_activity_at (`TC-62-01`).
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let mid_active = supervisor.poll(&job_active, 10).await.unwrap();
+        assert_eq!(mid_active.status, JobStatus::Running);
         assert!(
-            snap_active
+            mid_active
                 .metadata
                 .get("raw_output_bytes")
                 .and_then(Value::as_u64)
                 .unwrap_or(0)
-                >= 20,
-            "expected raw_output_bytes >= 20, got {:?}",
-            snap_active.metadata
+                > 0,
+            "expected live raw_output_bytes > 0 while Running, got {:?}",
+            mid_active.metadata
         );
-        assert!(
+        let mid_ts = mid_active
+            .metadata
+            .get("last_activity_at")
+            .and_then(Value::as_str)
+            .expect("live last_activity_at while Running");
+        chrono::DateTime::parse_from_rfc3339(mid_ts)
+            .expect("mid-run last_activity_at must be valid RFC 3339");
+
+        let snap_active = wait_for_terminal(&supervisor, &job_active, Duration::from_secs(3)).await;
+        assert_eq!(snap_active.status, JobStatus::Succeeded);
+        // Exact consumed byte oracle: 4 * len("delta-X\n") (32) + len("DONE\n") (5) == 37 bytes (zero double-counting).
+        assert_eq!(
             snap_active
                 .metadata
-                .get("last_activity_at")
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.is_empty()),
-            "expected non-empty last_activity_at, got {:?}",
+                .get("raw_output_bytes")
+                .and_then(Value::as_u64),
+            Some(37),
+            "expected exact 37 consumed bytes, got {:?}",
             snap_active.metadata
         );
+        let final_ts = snap_active
+            .metadata
+            .get("last_activity_at")
+            .and_then(Value::as_str)
+            .expect("terminal last_activity_at");
+        chrono::DateTime::parse_from_rfc3339(final_ts)
+            .expect("terminal last_activity_at must be valid RFC 3339");
 
         // 2. Silent hang killed promptly by idle_timeout (< max_runtime), reaping grandchildren.
         let witness_file = temp.path().join("tc62-idle-gpid.pid");

@@ -1126,7 +1126,7 @@ async fn tc_62_06_full_real_adapter_dispatch_agy_qa_zero_ceremony_and_screenshot
 set -eu
 if [ "${{1:-}}" = "usage" ]; then
   cat <<'USAGE_EOF'
-[{{"group_name":"Claude and GPT models","buckets":[{{"quota_id":"3p-weekly","remaining_fraction":0,"reset_time":"2099-01-01T00:00:00Z"}}]}},{{"group_name":"Gemini Models","buckets":[{{"quota_id":"gemini-weekly","remaining_fraction":0.75,"reset_time":"2099-01-01T00:00:00Z"}}]}}]]
+[{{"group_name":"Claude and GPT models","buckets":[{{"quota_id":"3p-weekly","remaining_fraction":0,"reset_time":"2099-01-01T00:00:00Z"}}]}},{{"group_name":"Gemini Models","buckets":[{{"quota_id":"gemini-weekly","remaining_fraction":0.75,"reset_time":"2099-01-01T00:00:00Z"}}]}}]
 USAGE_EOF
   exit 0
 fi
@@ -1142,10 +1142,11 @@ case "$*" in
   *--add-dir*) ;;
   *) echo "missing --add-dir" >&2; exit 2 ;;
 esac
+HEAD_SHA=$(git rev-parse HEAD)
 echo '{{"type":"functionCall","name":"launch_live_app"}}'
 cp "{png}" "$SPLITFLOW_QA_SCREENSHOT_DIR/01-live.png"
-cat <<'REPORT_EOF' > "$SPLITFLOW_QA_REPORT_PATH"
-{{"verdict":"passed","summary":"Live app launched and audio deck verified","findings":[{{"severity":"medium","title":"Splash delay","detail":"220ms startup delay","file_or_component":"Splash.tsx"}}],"ui_exceptions":[],"console_errors":[],"screenshot_paths":["screenshots/01-live.png"]}}
+cat <<REPORT_EOF > "$SPLITFLOW_QA_REPORT_PATH"
+{{"verdict":"passed","summary":"Live app verified at HEAD=${{HEAD_SHA}}","findings":[{{"severity":"medium","title":"Splash delay","detail":"220ms startup delay","file_or_component":"Splash.tsx"}}],"ui_exceptions":[],"console_errors":[],"screenshot_paths":["screenshots/01-live.png"]}}
 REPORT_EOF
 exit 0
 "#,
@@ -1155,6 +1156,22 @@ exit 0
     let agy_script = agy_script.replace("}}]]", "}}]");
 
     let fixture = GitFixture::new(&agy_script);
+    let c0_sha = String::from_utf8(
+        std::process::Command::new("git")
+            .args([
+                "-C",
+                fixture.roots_dir.join("DemoRepo").to_str().unwrap(),
+                "rev-parse",
+                "HEAD",
+            ])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_owned();
+
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let base_url = format!("http://127.0.0.1:{}", addr.port());
@@ -1164,10 +1181,18 @@ exit 0
         "SPLITFLOW_AUTH_PROVIDER".into(),
         "local_bearer_dev_only".into(),
     );
-    env.insert("SPLITFLOW_DEV_BEARER_TOKEN".into(), "tok-qa-62".into());
+    env.insert(
+        "SPLITFLOW_DEV_BEARER_TOKEN".into(),
+        "tok-qa-62-0123456789".into(),
+    );
     env.insert(
         "SPLITFLOW_QA_REQUIRE_UNLOCKED_DESKTOP".into(),
         "false".into(),
+    );
+    // Configure an always-failing workflow checker to prove dispatch_agy_qa is dplan-free (`DR-62-01`).
+    env.insert(
+        "SPLITFLOW_WORKFLOW_CHECKER_BIN".into(),
+        "/usr/bin/false".into(),
     );
     let config = DaemonConfig::from_lookup(|k| env.get(k).cloned()).expect("valid config");
     let (adapters, oauth_guard) = build_production_adapters(&config).expect("assemble adapters");
@@ -1180,11 +1205,12 @@ exit 0
     });
 
     let client = reqwest::Client::new();
+    let bearer = "Bearer tok-qa-62-0123456789";
 
     // 1. Initialize MCP session
     let init_resp = client
         .post(format!("{base_url}/mcp"))
-        .header("Authorization", "Bearer tok-qa-62")
+        .header("Authorization", bearer)
         .header("Accept", "application/json, text/event-stream")
         .json(&json!({
             "jsonrpc": "2.0",
@@ -1202,7 +1228,7 @@ exit 0
     assert_eq!(init_resp.status(), 200);
     let _ = client
         .post(format!("{base_url}/mcp"))
-        .header("Authorization", "Bearer tok-qa-62")
+        .header("Authorization", bearer)
         .header("Accept", "application/json, text/event-stream")
         .json(&json!({
             "jsonrpc": "2.0",
@@ -1215,7 +1241,7 @@ exit 0
     // 2. Call dispatch_agy_qa directly WITHOUT prior workspace_prepare or dplan spec
     let dispatch_resp = client
         .post(format!("{base_url}/mcp"))
-        .header("Authorization", "Bearer tok-qa-62")
+        .header("Authorization", bearer)
         .header("Accept", "application/json, text/event-stream")
         .json(&json!({
             "jsonrpc": "2.0",
@@ -1258,7 +1284,7 @@ exit 0
     let (final_snap, content_blocks): (Value, Vec<Value>) = loop {
         let poll_resp = client
             .post(format!("{base_url}/mcp"))
-            .header("Authorization", "Bearer tok-qa-62")
+            .header("Authorization", bearer)
             .header("Accept", "application/json, text/event-stream")
             .json(&json!({
                 "jsonrpc": "2.0",
@@ -1296,6 +1322,14 @@ exit 0
     );
     assert_eq!(final_snap["metadata"]["qa_report_present"], json!(true));
     assert_eq!(final_snap["metadata"]["qa_verdict"], json!("passed"));
+    assert!(
+        final_snap["metadata"]["qa_summary"]
+            .as_str()
+            .unwrap_or("")
+            .contains(&c0_sha),
+        "Run 1 must test C0 ({c0_sha}), got {:?}",
+        final_snap["metadata"]["qa_summary"]
+    );
     assert_eq!(
         final_snap["metadata"]["qa_findings"][0]["title"],
         json!("Splash delay")
@@ -1318,6 +1352,114 @@ exit 0
         .decode(content_blocks[1]["data"].as_str().unwrap())
         .unwrap();
     assert_eq!(decoded_png, VALID_PNG_BYTES);
+
+    // 4. Advance origin/main C0 -> C1 from an external clone and verify second dispatch_agy_qa
+    //    auto-fast-forwards DemoRepo-wt-999999 to C1 (and branch="main" works without primary-branch conflict).
+    let ext_clone = fixture._tmp.path().join("ext-pusher");
+    let origin_bare = fixture._tmp.path().join("origin/DemoRepo.git");
+    git_ok(
+        fixture._tmp.path(),
+        &[
+            "clone",
+            origin_bare.to_str().unwrap(),
+            ext_clone.to_str().unwrap(),
+        ],
+    );
+    git_ok(&ext_clone, &["config", "user.name", "SplitFlow Test"]);
+    git_ok(&ext_clone, &["config", "user.email", "test@splitflow.local"]);
+    fs::write(ext_clone.join("CHANGELOG.md"), "release C1\n").unwrap();
+    git_ok(&ext_clone, &["add", "CHANGELOG.md"]);
+    git_ok(&ext_clone, &["commit", "-m", "advance main to C1"]);
+    let c1_sha = String::from_utf8(
+        std::process::Command::new("git")
+            .args(["-C", ext_clone.to_str().unwrap(), "rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_owned();
+    assert_ne!(c0_sha, c1_sha);
+    git_ok(&ext_clone, &["push", "origin", "main"]);
+
+    for (req_id, branch_arg) in [(4, Value::Null), (5, json!("main"))] {
+        let mut args_obj = json!({
+            "repo": "DemoRepo",
+            "install_deps": false,
+            "wait_seconds": 10,
+            "test_playbook": "Verify fast-forwarded C1"
+        });
+        if let Some(b) = branch_arg.as_str() {
+            args_obj["branch"] = json!(b);
+        }
+        let resp2 = client
+            .post(format!("{base_url}/mcp"))
+            .header("Authorization", bearer)
+            .header("Accept", "application/json, text/event-stream")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "tools/call",
+                "params": {
+                    "name": "dispatch_agy_qa",
+                    "arguments": args_obj
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp2.status(), 200);
+        let j2 = parse_sse_or_json(&resp2.text().await.unwrap());
+        assert!(
+            j2.get("error").is_none() && j2["result"]["isError"] != json!(true),
+            "fast-forward dispatch_agy_qa (req_id={req_id}) failed: {j2}"
+        );
+        let snap2: Value =
+            serde_json::from_str(j2["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(snap2["status"], json!("SUCCEEDED"), "snap2: {snap2}");
+        assert!(
+            snap2["metadata"]["qa_summary"]
+                .as_str()
+                .unwrap_or("")
+                .contains(&c1_sha),
+            "expected fast-forwarded C1 ({c1_sha}) in qa_summary, got {:?}",
+            snap2["metadata"]["qa_summary"]
+        );
+    }
+
+    // 5. Non-existent explicit branch must Fail-Closed (never silently test main) (`DR-62-01`)
+    let bad_branch_resp = client
+        .post(format!("{base_url}/mcp"))
+        .header("Authorization", bearer)
+        .header("Accept", "application/json, text/event-stream")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "dispatch_agy_qa",
+                "arguments": {
+                    "repo": "DemoRepo",
+                    "branch": "feat/nonexistent-qa-branch",
+                    "install_deps": false,
+                    "test_playbook": "Should fail closed"
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_branch_resp.status(), 200);
+    let bad_branch_json = parse_sse_or_json(&bad_branch_resp.text().await.unwrap());
+    assert_eq!(bad_branch_json["result"]["isError"], json!(true));
+    let bad_branch_err: Value = serde_json::from_str(
+        bad_branch_json["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(bad_branch_err["error"], json!("worktree"));
 
     cancel.cancel();
     server.abort();

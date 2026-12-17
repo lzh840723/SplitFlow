@@ -1,6 +1,6 @@
 # SplitFlow
 
-> **一脑双工（One Cloud Brain, Dual Local Engines）** —— 面向以 GitHub 为中心的敏捷开发工作流，采用 **Rust** 构建的高可靠 macOS 本地 MCP 调度守护进程（`splitflowd`），将 **移动端/云端思考规划（Gemini）**、**本机结合测试与画面确认（Local Gemini / CDP 探针）** 与 **纯粹确定性编码（Antigravity Headless）** 彻底解耦。
+> **一脑双工（One Cloud Brain, Dual Local Engines）** —— 面向以 GitHub 为中心的敏捷开发工作流，采用 **Rust** 构建的高可靠 macOS 本地 MCP 调度守护进程（`splitflowd`），将 **移动端/云端思考规划（Gemini）**、**本机真机测试与画面确认（原生 Tauri/CDP 探针、`dispatch_agy_qa` 本机 Antigravity 免改仓真机实测与 Local Gemini）** 与 **纯粹确定性编码（Antigravity Headless）** 彻底解耦。
 
 ---
 
@@ -71,8 +71,9 @@ flowchart TB
             Worktree["Git Worktree 隔离器\n依赖安装 & 契约门禁校验"]
         end
 
-        subgraph Ch2["通道二：0-Agy-Token 结合测试与画面确认"]
-            CDPProbe["原生 CDP 真机探针\n(Electron CDP / Headless Browser / 全链路日志)"]
+        subgraph Ch2["通道二：真机测试与画面确认"]
+            CDPProbe["原生 Tauri / CDP 真机探针\n(Tauri Loopback / Electron CDP / Web / CLI)"]
+            AgyLiveQA["本机 Antigravity 免改仓真机实测\n(dispatch_agy_qa 只读源码守卫 + PNG 截图)"]
             LocalGemini["Gemini for macOS 桥接器\n(Accessibility / osascript + @Computer use)"]
         end
 
@@ -113,6 +114,9 @@ flowchart TB
 - **原理**：针对尚未编写固定探针的新界面交互，由 `splitflowd` 调用 macOS `osascript` / Accessibility 唤醒本机已打开的 `Gemini.app`，注入测试剧本（可联动 `@Computer use` 在独立后台窗口点击本地测试页），并监听共享 worktree 下的结构化报告文件（如 `.splitflow/it-report.json`）异步回收结果。
 - **运行前提**：由于 macOS 图形安全机制限制，轨道 B 要求 Mac 处于**已登录且未锁屏**状态（可配合 `caffeinate` 及 HDMI 虚拟欺骗器息屏运行）。
 
+### 轨道 C（免改仓真机探索与缺陷复现）：本机 `Antigravity (agy)` 真机实测 (`dispatch_agy_qa`)
+- **原理**：针对尚未接入 `/__splitflow/v1/*` 回环驱动或无需先开编码单/改仓的目标仓库，云端可直接调用 `dispatch_agy_qa(repo, test_playbook, ...)` 将真实应用拉起、可见桌面窗口走查（`CI=false` + macOS 未锁屏预检）、原生 `screencapture` 截图采集与结构化 `qa-report.json` 报告委派给本机 `Antigravity (agy)` 执行。省略 `issue_number` 时自动准备并快进专用隔离只读 QA worktree（槽位 `999999`，分支 `qa/splitflow-live-verify`），退出后由 Post-Run 只读源码守卫强制拦截任何源码篡改与缺失报告（Fail-Closed），终态通过 `poll_job(job_id, include_screenshots=true)` 内联回传 PNG `ImageContent` 截图。
+
 ---
 
 ## 5. 开放接口契约 (Rust Traits & MCP Tool Contracts)
@@ -128,15 +132,16 @@ flowchart TB
 | **通道一：场地与门禁** | `workspace_prepare` | 同步 | 拉取远端分支，创建隔离 `git worktree`，按锁文件装依赖并执行前置门禁检查 |
 | **通道一：场地与门禁** | `workspace_inspect` | 同步（只读） | 查看本机 worktree 列表、当前 HEAD、`git diff --stat` 或读取指定本地日志文件尾部 |
 | **通道一：场地与门禁** | `workspace_cleanup` | 同步 | 验证代码已安全合入远端后，销毁对应临时 worktree 与分支，同步主干 |
-| **通道二：测试与构建门禁** | `run_integration_probe` | 异步 (`job_id`) / 可选内联首等 | 0-Agy-Token 两段式验证：Stage 4a CLI 全量单测/构建门禁（`runtime_kind="cli"`，支持 `.splitflow/probe.json` 命名场景与 `package.json` 自动探测）→ Stage 4b 真实应用宿主（`runtime_kind="tauri"` Tauri 2 回环驱动 / Electron CDP / Web / Backend；桌面端默认 `headless=false` 可见硬件 GPU 窗口并强制反欺骗，支持 `instances=1..=2` 双实例对联）支持 14 类多步交互剧本 `steps`（`navigate`/`wait_for`/`click`/`dblclick`/`hover`/`drag`/`fill`/`press_key`/`assert_visible`/`assert_text`/`assert_eval`/`switch_window`/`sleep_ms`/`screenshot`）、冒烟断言、抓截图与全链路日志；支持可选 `wait_seconds`（`0..=180`）与 `tail_lines`（`0..=200`）内联首等并直接返回 `JobSnapshot` |
+| **通道二：测试与构建门禁** | `run_integration_probe` | 异步 (`job_id`) / 可选内联首等 | 0-Agy-Token 两段式验证：Stage 4a CLI 全量单测/构建门禁（`runtime_kind="cli"`，支持 `.splitflow/probe.json` 命名场景与 `package.json` 自动探测）→ Stage 4b 真实应用宿主（`runtime_kind="tauri"` Tauri 2 回环驱动 / Electron CDP / Web / Backend；桌面端默认 `headless=false` 可见硬件 GPU 窗口并强制反欺骗，支持 `instances=1..=2` 双实例对联）支持 14 类多步交互剧本 `steps`（`navigate`/`wait_for`/`click`/`dblclick`/`hover`/`drag`/`fill`/`press_key`/`assert_visible`/`assert_text`/`assert_eval`/`switch_window`/`sleep_ms`/`screenshot`）、冒烟断言、抓截图与全链路日志；支持可选 `wait_seconds`（`0..=180`，服务端按 `SPLITFLOW_MCP_MAX_INLINE_WAIT_SECONDS` 默认 `25s` 安全钳制）与 `tail_lines`（`0..=200`）内联首等并直接返回 `JobSnapshot` |
+| **通道二：免改仓真机 QA** | `dispatch_agy_qa` | 异步 (`job_id`) / 可选内联首等 | 免 `dplan`、免改被测仓库直接委派本机 `Antigravity (agy)` 在未锁屏 macOS 桌面（`CI=false`）拉起真机 APP 实测并采集截图与 `qa-report.json`；省略 `issue_number` 时自动准备并快进独立 QA worktree（槽位 `999999`），强制只读源码防篡改守卫，终态经 `poll_job(include_screenshots=true)` 内联回传 PNG `ImageContent` |
 | **通道二：测试与画面** | `dispatch_local_gemini_gui` | 异步 (`job_id`) | （可选）通过 GUI 桥接驱动本机 `Gemini for macOS` 执行探索性画面交互测试并回收报告 |
-| **通道三：纯粹编码与控制** | `dispatch_coder_job` | 异步 (`job_id`) / 可选内联首等与链路触发 | 在指定隔离 worktree 中唤醒无头编码引擎（默认 `agy -p`）仅编写实现与单测源码（禁止全仓测试/打包），强制校验 `CoderTaskSpec::validate_contract()`；支持可选 `model_hint` 单次覆写，默认按 `SPLITFLOW_AGY_MODEL_CHAIN`（默认 `claude-opus-5-5-high,gemini-4-neon-high`）结合 `SPLITFLOW_AGY_USAGE_PREFLIGHT`（默认 `true`）执行 0-Token 额度预检与 429 / `RESOURCE_EXHAUSTED` 同 `job_id` 自动降级回退；支持可选 `wait_seconds`（`0..=180`）、`tail_lines`（`0..=200`）内联首等，以及 `auto_run_cli_probe=true` + `cli_probe_scenarios` 在编码成功终态后自动串联 Stage 4a CLI 探针 |
-| **通道三：编码与控制** | `poll_job` | 同步 / 同回合长轮询（进度心跳） | 查询任意异步任务的运行状态、阶段进度、已修改文件清单、截图产物及尾部日志；`wait_seconds` 支持 `0..=180`（内部 100ms 步进、`<200ms` 终态唤醒，每 15s 发送 SSE Keep-Alive 与 MCP `notifications/progress` 进度心跳），推荐同回合调用 `poll_job(wait_seconds=120, tail_lines=10)`，并在 Stage 4b 终态开启 `include_screenshots=true`（`max_screenshots` 默认 `4`、上限 `10`）内联直传 MCP `ImageContent`（`image/png`）截图 |
+| **通道三：纯粹编码与控制** | `dispatch_coder_job` | 异步 (`job_id`) / 可选内联首等与链路触发 | 在指定隔离 worktree 中唤醒无头编码引擎（默认 `agy -p --dangerously-skip-permissions --disable-slash-commands`，`codex` 默认停用除非设置 `SPLITFLOW_ENABLE_CODEX_ENGINE=true`）仅编写实现与单测源码（禁止全仓测试/打包），强制校验 `CoderTaskSpec::validate_contract()`；支持可选 `model_hint` 单次覆写，默认按 `SPLITFLOW_AGY_MODEL_CHAIN` 结合跨任务持久化 429 冷却账本（`<state_dir>/model_cooldowns.json`，`0o600` 原子写入）与按需 `agy usage --json` 预检执行 `O(1)` 跳过与同 `job_id` 自动降级回退，并受 `SPLITFLOW_CODER_IDLE_TIMEOUT_SECS`（默认 `300s`）滑动空闲看门狗与 `max_runtime` 双层超时保护；支持 `wait_seconds`（服务端默认钳制至 `25s`）与 `auto_run_cli_probe=true` |
+| **通道三：编码与控制** | `poll_job` | 同步 / 同回合长轮询（进度心跳） | 查询任意异步任务的运行状态、实时活动遥测（`raw_output_bytes` / `last_activity_at`）、已修改文件清单、截图产物及尾部日志；`wait_seconds` Wire 范围 `0..=180`（服务端按 `SPLITFLOW_MCP_MAX_INLINE_WAIT_SECONDS` 默认 `25s` 钳制以防云端 ~45s 网关断连，内部 100ms 步进、`<200ms` 终态唤醒，每 15s 发送 SSE Keep-Alive 与 MCP `notifications/progress` 进度心跳），推荐同回合调用 `poll_job(wait_seconds=25, tail_lines=10)`，并在 Stage 4b / `dispatch_agy_qa` 终态开启 `include_screenshots=true`（`max_screenshots` 默认 `4`、上限 `10`）内联直传 MCP `ImageContent`（`image/png`）截图 |
 | **通道三：编码与控制** | `stop_job` | 同步 | 向指定 `job_id` 的后台进程组发送 `SIGTERM`/`SIGKILL` 熔断中止，并清理残留测试子进程 |
 
 ### 5.1.1 可选单 MCP 模式：内置精简 GitHub 控制面（通道零 `gh_*`）
 
-在 `~/.splitflow/.env` 中开启 `SPLITFLOW_ENABLE_BUILTIN_GITHUB_TOOLS=true`（并确认本机 `gh auth status` 已登录、`SPLITFLOW_ALLOWED_GITHUB_OWNERS` / `SPLITFLOW_ALLOWED_GITHUB_USERS` 已配置白名单）后，`splitflowd` 会在 `tools/list` 中额外暴露 10 个精简 GitHub 工具（总计 18 个工具，完整 Schema 见 [`contracts/mcp-tools.schema.json`](contracts/mcp-tools.schema.json) 的 `optionalGithubTools`），并结合 MCP `InitializeResult.instructions` 自动引导手机端 Gemini 完成端到端闭环，无需再额外挂载独立的 GitHub MCP：
+在 `~/.splitflow/.env` 中开启 `SPLITFLOW_ENABLE_BUILTIN_GITHUB_TOOLS=true`（并确认本机 `gh auth status` 已登录、`SPLITFLOW_ALLOWED_GITHUB_OWNERS` / `SPLITFLOW_ALLOWED_GITHUB_USERS` 已配置白名单）后，`splitflowd` 会在 `tools/list` 中额外暴露 10 个精简 GitHub 工具（总计 19 个工具，完整 Schema 见 [`contracts/mcp-tools.schema.json`](contracts/mcp-tools.schema.json) 的 `optionalGithubTools`），并结合 MCP `InitializeResult.instructions` 自动引导手机端 Gemini 完成端到端闭环，无需再额外挂载独立的 GitHub MCP：
 
 - **Issue 管理**：`gh_issue_list`、`gh_issue_read`、`gh_issue_write`、`gh_issue_comment`
 - **仓库与原子推送**：`gh_repo_read`（直接内联解码 UTF-8 文本、列目录，或通过 `paths` 批量一次读取最多 20 个文件并共享 `max_bytes` 累积预算与单文件错误隔离）、`gh_branch_push`（单次调用通过 Git Data API 原子建分支并提交多文件）
@@ -192,7 +197,7 @@ SplitFlow/
 │       └── src/
 │           └── main.rs
 ├── contracts/
-│   └── mcp-tools.schema.json            # 暴露给云端大脑的三通道 8 个 MCP 工具标准 JSON Schema
+│   └── mcp-tools.schema.json            # 暴露给云端大脑的三通道 9 个核心 MCP 工具标准 JSON Schema
 └── skills/
     ├── README.md                        # 手机端 Gemini App 绑定双端 MCP 与启用指南
     └── splitflow-orchestrator/

@@ -711,15 +711,23 @@ pub fn build_production_adapters_with_auth_guard(
     // 2. Notification hook.
     let notification_hook = build_notification_hook(config)?;
 
-    // 3. Channel 1: Git workspace manager.
+    // 3. Channel 1: Git workspace manager (+ QA-dedicated manager with workflow_checker_bin=None per DD-62-1).
     let ws_cfg = WorkspaceConfig {
         repo_roots: config.repo_roots.clone(),
         worktree_prefix: config.worktree_prefix.clone(),
         workflow_checker_bin: config.workflow_checker_bin.clone(),
         command_timeout: Duration::from_secs(300),
     };
+    let qa_ws_cfg = WorkspaceConfig {
+        repo_roots: config.repo_roots.clone(),
+        worktree_prefix: config.worktree_prefix.clone(),
+        workflow_checker_bin: None,
+        command_timeout: Duration::from_secs(300),
+    };
     let workspace_manager: Arc<dyn splitflow_core::WorkspaceManagerAdapter> =
         Arc::new(GitWorkspaceManager::new(ws_cfg)?);
+    let qa_workspace_manager: Arc<dyn splitflow_core::WorkspaceManagerAdapter> =
+        Arc::new(GitWorkspaceManager::new(qa_ws_cfg)?);
 
     // 4. Shared job ownership table + UnixProcessSupervisors + Channel 3 Coder adapters.
     let job_owners: JobOwnerRegistry = Arc::new(RwLock::new(HashMap::new()));
@@ -869,6 +877,7 @@ pub fn build_production_adapters_with_auth_guard(
     let adapters = GatewayAdapters {
         auth_guard,
         workspace_manager,
+        qa_workspace_manager: Some(qa_workspace_manager),
         probe_verifier,
         gui_verifier,
         agy_qa_verifier: Some(agy_qa_verifier),

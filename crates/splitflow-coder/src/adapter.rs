@@ -1368,5 +1368,109 @@ exit 0
             .modified_files
             .contains(&"src/coder/mod.rs".to_string()));
         assert!(snap_dirty.metadata.contains_key("boundary_violations"));
+
+        // Reset tracked file for subsequent subcases
+        run_git(&fx.worktree_dir, &["checkout", "--", "src/coder/mod.rs"]);
+
+        // 4. Missing qa-report.json forces Fail-Closed JobStatus::Failed (`DD-62-01` / `TC-62-05`)
+        let missing_report_script = "#!/bin/sh\necho 'finished without writing report'\nexit 0\n";
+        let fake_qa_missing = fx.write_raw_fake_cli("fake-qa-missing.sh", missing_report_script);
+        let missing_adapter = AgyLiveQaAdapter::with_desktop_probe(
+            AgyQaConfig {
+                agy_bin: fake_qa_missing,
+                ..AgyQaConfig::with_state_dir(&qa_state_dir)
+            },
+            LocalTestSupervisor::new(),
+            Arc::new(StaticQaProbe { locked: false }),
+        );
+        let job_missing = missing_adapter
+            .dispatch_qa(AgyQaSpec {
+                worktree: fx.base_spec(vec!["src/coder"]).worktree,
+                test_playbook: "Must write qa-report.json".into(),
+                model_hint: Some("gemini-4-neon-high".into()),
+                timeout_seconds: 30,
+            })
+            .await
+            .unwrap();
+        let snap_missing = wait_for_terminal(missing_adapter.spawner(), &job_missing).await;
+        assert_eq!(snap_missing.status, JobStatus::Failed);
+        assert_eq!(
+            snap_missing.metadata.get("qa_report_present"),
+            Some(&serde_json::json!(false))
+        );
+        assert!(
+            snap_missing
+                .metadata
+                .get("failure_reason")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s.contains("qa-report.json")),
+            "expected failure_reason mentioning qa-report.json, got {:?}",
+            snap_missing.metadata
+        );
+
+        // 5. verdict=="passed" with non-empty ui_exceptions forces Fail-Closed JobStatus::Failed (`TC-62-05`)
+        let ui_err_script = r#"#!/bin/sh
+set -eu
+printf '{"verdict":"passed","summary":"ui threw","ui_exceptions":["TypeError: undefined"],"console_errors":[]}\n' > "$SPLITFLOW_QA_REPORT_PATH"
+exit 0
+"#;
+        let fake_qa_ui_err = fx.write_raw_fake_cli("fake-qa-ui-err.sh", ui_err_script);
+        let ui_err_adapter = AgyLiveQaAdapter::with_desktop_probe(
+            AgyQaConfig {
+                agy_bin: fake_qa_ui_err,
+                ..AgyQaConfig::with_state_dir(&qa_state_dir)
+            },
+            LocalTestSupervisor::new(),
+            Arc::new(StaticQaProbe { locked: false }),
+        );
+        let job_ui_err = ui_err_adapter
+            .dispatch_qa(AgyQaSpec {
+                worktree: fx.base_spec(vec!["src/coder"]).worktree,
+                test_playbook: "Check UI exceptions".into(),
+                model_hint: Some("gemini-4-neon-high".into()),
+                timeout_seconds: 30,
+            })
+            .await
+            .unwrap();
+        let snap_ui_err = wait_for_terminal(ui_err_adapter.spawner(), &job_ui_err).await;
+        assert_eq!(snap_ui_err.status, JobStatus::Failed);
+        assert_eq!(
+            snap_ui_err.uncaught_exceptions,
+            vec!["TypeError: undefined".to_string()]
+        );
+    }
+
+    /// `TC-62-02` subcase 5: Single/final candidate (`fallback_candidates` empty) hitting 429
+    /// still captures raw output and persists cooldown to `model_cooldowns.json`.
+    #[tokio::test]
+    async fn tc_62_02_single_final_candidate_429_persists_cooldown() {
+        let fx = GitFixture::new();
+        let ledger_path = fx._temp.path().join(MODEL_COOLDOWNS_FILENAME);
+        let script = r#"#!/bin/sh
+printf 'AGY_ERROR: {"short_error":"RESOURCE_EXHAUSTED (code 429): Third-party quota reached. Resets in 2h0m0s.","error_code":429}\n' >&2
+exit 3
+"#;
+        let fake_agy = fx.write_raw_fake_cli("fake-agy-single-429.sh", script);
+        let cfg = CoderConfig {
+            agy_bin: fake_agy,
+            agy_model_chain: vec!["claude-opus-5-5-high".into()],
+            agy_usage_preflight: false,
+            cooldown_ledger_path: Some(ledger_path.clone()),
+            ..CoderConfig::default()
+        };
+        let adapter = HeadlessCoderAdapter::new(cfg, LocalTestSupervisor::new());
+        let job_id = adapter
+            .dispatch_coding(fx.base_spec(vec!["src/coder"]))
+            .await
+            .expect("dispatch");
+        let snap = wait_for_terminal(adapter.spawner(), &job_id).await;
+        assert_eq!(snap.status, JobStatus::Failed);
+
+        let ledger = crate::quota::ModelCooldownLedger::with_default_bounds(&ledger_path);
+        let active = ledger.active_cooldowns(crate::quota::ModelCooldownLedger::now_epoch_secs());
+        assert!(
+            active.contains_key("claude"),
+            "single/final candidate 429 must still persist cooldown, active={active:?}"
+        );
     }
 }

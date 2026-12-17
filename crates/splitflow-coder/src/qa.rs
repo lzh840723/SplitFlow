@@ -638,6 +638,11 @@ async fn harvest_qa_post_exit(
             outcome
                 .extra_metadata
                 .insert("qa_report_present".into(), json!(false));
+            outcome.override_failed = true;
+            if outcome.failure_reason.is_none() {
+                outcome.failure_reason =
+                    Some("missing required qa-report.json after agy QA run".into());
+            }
         }
     }
 

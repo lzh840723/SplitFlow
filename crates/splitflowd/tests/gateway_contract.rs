@@ -519,6 +519,7 @@ impl TestServer {
         let adapters = GatewayAdapters {
             auth_guard,
             workspace_manager: Arc::clone(&workspace) as Arc<dyn WorkspaceManagerAdapter>,
+            qa_workspace_manager: None,
             probe_verifier: Arc::clone(&probe_verifier) as Arc<dyn LocalVerifierAdapter>,
             gui_verifier: Arc::clone(&gui_verifier) as Arc<dyn LocalVerifierAdapter>,
             agy_qa_verifier: Some(Arc::clone(&agy_qa_verifier) as Arc<dyn AgyQaVerifierAdapter>),
@@ -3836,6 +3837,156 @@ async fn tc_62_07_mcp_inline_wait_clamp_codex_disabled_and_dispatch_agy_qa_contr
             }),
         )
         .await;
+
+    // 5. Verify wait_seconds=181 still returns -32602 and inline wait clamping works across
+    //    dispatch_agy_qa, run_integration_probe, and dispatch_coder_job (`TC-62-07` / `DR-62-04`)
+    let (_, bad_wait) = server
+        .mcp_rpc(
+            "tok-lzh",
+            &session_id,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 62081,
+                "method": "tools/call",
+                "params": {
+                    "name": "poll_job",
+                    "arguments": { "job_id": "job-long-62", "wait_seconds": 181 }
+                }
+            }),
+        )
+        .await;
+    assert_eq!(bad_wait["error"]["code"], json!(-32602));
+
+    // Prepare issue 62 worktree once for inline-wait clamp checks on probe & coder
+    let (_, _) = server
+        .mcp_rpc(
+            "tok-lzh",
+            &session_id,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 62082,
+                "method": "tools/call",
+                "params": {
+                    "name": "workspace_prepare",
+                    "arguments": { "repo": "SplitFlow", "issue_number": 62, "branch": "feat/62-clamp" }
+                }
+            }),
+        )
+        .await;
+
+    server.supervisor.set_status("job-qa-2", JobStatus::Running);
+    let t_qa = std::time::Instant::now();
+    let (_, qa_clamped) = server
+        .mcp_rpc(
+            "tok-lzh",
+            &session_id,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 62083,
+                "method": "tools/call",
+                "params": {
+                    "name": "dispatch_agy_qa",
+                    "arguments": {
+                        "repo": "SplitFlow",
+                        "test_playbook": "Clamp test",
+                        "wait_seconds": 120
+                    }
+                }
+            }),
+        )
+        .await;
+    assert!(t_qa.elapsed() < Duration::from_millis(2500));
+    let qa_snap: Value =
+        serde_json::from_str(qa_clamped["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(qa_snap["metadata"]["wait_clamped_to_seconds"], json!(1));
+
+    server
+        .supervisor
+        .set_status("job-probe-1", JobStatus::Running);
+    let t_probe = std::time::Instant::now();
+    let (_, probe_clamped) = server
+        .mcp_rpc(
+            "tok-lzh",
+            &session_id,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 62084,
+                "method": "tools/call",
+                "params": {
+                    "name": "run_integration_probe",
+                    "arguments": {
+                        "repo": "SplitFlow",
+                        "issue_number": 62,
+                        "runtime_kind": "cli",
+                        "wait_seconds": 120
+                    }
+                }
+            }),
+        )
+        .await;
+    assert!(t_probe.elapsed() < Duration::from_millis(2500));
+    let probe_snap: Value = serde_json::from_str(
+        probe_clamped["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(probe_snap["metadata"]["wait_clamped_to_seconds"], json!(1));
+
+    server
+        .supervisor
+        .set_status("job-coder-1", JobStatus::Running);
+    let t_coder = std::time::Instant::now();
+    let (_, coder_clamped) = server
+        .mcp_rpc(
+            "tok-lzh",
+            &session_id,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 62085,
+                "method": "tools/call",
+                "params": {
+                    "name": "dispatch_coder_job",
+                    "arguments": {
+                        "repo": "SplitFlow",
+                        "issue_number": 62,
+                        "spec_path": "docs/design/issue-62/design.md",
+                        "allowed_paths": ["crates/splitflowd"],
+                        "instruction": "Clamp test",
+                        "wait_seconds": 120
+                    }
+                }
+            }),
+        )
+        .await;
+    assert!(t_coder.elapsed() < Duration::from_millis(2500));
+    let coder_snap: Value = serde_json::from_str(
+        coder_clamped["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(coder_snap["metadata"]["wait_clamped_to_seconds"], json!(1));
+
+    // Mark clamped mock jobs terminal & poll so shutdown sees 0 active jobs
+    for (idx, jid) in ["job-qa-2", "job-probe-1", "job-coder-1"]
+        .into_iter()
+        .enumerate()
+    {
+        server.supervisor.set_status(jid, JobStatus::Succeeded);
+        let _ = server
+            .mcp_rpc(
+                "tok-lzh",
+                &session_id,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 62086 + idx,
+                    "method": "tools/call",
+                    "params": { "name": "poll_job", "arguments": { "job_id": jid } }
+                }),
+            )
+            .await;
+    }
 
     server.shutdown().await.unwrap();
 }

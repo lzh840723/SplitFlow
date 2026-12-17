@@ -67,6 +67,8 @@ impl From<CoderEngineKind> for CoderEngineKey {
 pub struct GatewayAdapters {
     pub auth_guard: Arc<dyn AuthGuardAdapter>,
     pub workspace_manager: Arc<dyn WorkspaceManagerAdapter>,
+    /// Optional QA-dedicated workspace manager with `workflow_checker_bin: None` (`DD-62-1`).
+    pub qa_workspace_manager: Option<Arc<dyn WorkspaceManagerAdapter>>,
     pub probe_verifier: Arc<dyn LocalVerifierAdapter>,
     pub gui_verifier: Arc<dyn LocalVerifierAdapter>,
     pub agy_qa_verifier: Option<Arc<dyn AgyQaVerifierAdapter>>,
@@ -82,6 +84,12 @@ pub struct GatewayAdapters {
 impl GatewayAdapters {
     pub fn coder_engine(&self, kind: CoderEngineKind) -> Option<&Arc<dyn CoderEngineAdapter>> {
         self.coder_engines.get(&CoderEngineKey(kind))
+    }
+
+    pub fn qa_workspace_manager(&self) -> &Arc<dyn WorkspaceManagerAdapter> {
+        self.qa_workspace_manager
+            .as_ref()
+            .unwrap_or(&self.workspace_manager)
     }
 }
 
@@ -132,6 +140,8 @@ pub struct GatewayState {
     pub adapters: GatewayAdapters,
     prepared_worktrees: RwLock<BTreeMap<(String, u64), WorktreeContext>>,
     active_jobs: Mutex<BTreeSet<String>>,
+    active_worktree_jobs: Mutex<BTreeMap<String, (String, u64)>>,
+    qa_repo_locks: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
     session_principals: Mutex<SessionPrincipalRegistry>,
 }
 
@@ -142,8 +152,41 @@ impl GatewayState {
             adapters,
             prepared_worktrees: RwLock::new(BTreeMap::new()),
             active_jobs: Mutex::new(BTreeSet::new()),
+            active_worktree_jobs: Mutex::new(BTreeMap::new()),
+            qa_repo_locks: Mutex::new(BTreeMap::new()),
             session_principals: Mutex::new(SessionPrincipalRegistry::default()),
         }
+    }
+
+    pub fn qa_repo_mutex(&self, repo: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut guard = self
+            .qa_repo_locks
+            .lock()
+            .expect("qa_repo_locks lock poisoned");
+        guard
+            .entry(repo.to_owned())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    pub fn track_active_job_for_worktree(&self, job_id: String, repo: String, issue_number: u64) {
+        self.track_active_job(job_id.clone());
+        let mut guard = self
+            .active_worktree_jobs
+            .lock()
+            .expect("active_worktree_jobs lock poisoned");
+        guard.insert(job_id, (repo, issue_number));
+    }
+
+    pub fn active_jobs_for_worktree(&self, repo: &str, issue_number: u64) -> Vec<String> {
+        let guard = self
+            .active_worktree_jobs
+            .lock()
+            .expect("active_worktree_jobs lock poisoned");
+        guard
+            .iter()
+            .filter_map(|(jid, (r, i))| (r == repo && *i == issue_number).then(|| jid.clone()))
+            .collect()
     }
 
     pub fn record_prepared_worktree(&self, ctx: WorktreeContext) {
@@ -200,6 +243,11 @@ impl GatewayState {
             .lock()
             .expect("active_jobs lock poisoned");
         guard.remove(job_id);
+        let mut wt_guard = self
+            .active_worktree_jobs
+            .lock()
+            .expect("active_worktree_jobs lock poisoned");
+        wt_guard.remove(job_id);
     }
 
     pub fn drain_active_jobs(&self) -> Vec<String> {
@@ -209,6 +257,11 @@ impl GatewayState {
             .expect("active_jobs lock poisoned");
         let snapshot: Vec<String> = guard.iter().cloned().collect();
         guard.clear();
+        let mut wt_guard = self
+            .active_worktree_jobs
+            .lock()
+            .expect("active_worktree_jobs lock poisoned");
+        wt_guard.clear();
         snapshot
     }
 

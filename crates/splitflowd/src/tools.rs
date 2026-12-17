@@ -829,12 +829,33 @@ impl SplitFlowMcpHandler {
                     )));
                 };
 
+                let effective_issue = args.issue_number.unwrap_or(DEFAULT_QA_WORKTREE_ISSUE_NUMBER);
+                let repo_lock = self.state.qa_repo_mutex(&args.repo);
+                let _repo_guard = repo_lock.lock().await;
+
+                // Fail-Closed if another non-terminal job is actively using this `(repo, issue)` worktree (`DD-62-1`).
+                for tracked_id in self.state.active_jobs_for_worktree(&args.repo, effective_issue) {
+                    match self.state.adapters.job_supervisor.poll(&tracked_id, 0).await {
+                        Ok(snap) if is_terminal_status(snap.status) => {
+                            self.state.untrack_active_job(&tracked_id);
+                        }
+                        Ok(_) => {
+                            return Ok(domain_error_result(SplitFlowError::Worktree(format!(
+                                "cannot mutate/reuse worktree repo='{}' issue={effective_issue} while job '{tracked_id}' is still running",
+                                args.repo
+                            ))));
+                        }
+                        Err(SplitFlowError::JobNotFound(_)) => {
+                            self.state.untrack_active_job(&tracked_id);
+                        }
+                        Err(err) => return Ok(domain_error_result(err)),
+                    }
+                }
+
+                let qa_ws = self.state.adapters.qa_workspace_manager();
                 let worktree = match (args.issue_number, args.branch.as_deref()) {
                     (Some(issue), Some(branch)) => {
-                        match self
-                            .state
-                            .adapters
-                            .workspace_manager
+                        match qa_ws
                             .prepare(&args.repo, issue, branch, args.install_deps)
                             .await
                         {
@@ -852,20 +873,50 @@ impl SplitFlowMcpHandler {
                         }
                     }
                     (None, maybe_branch) => {
-                        let branch = maybe_branch.unwrap_or(DEFAULT_QA_BRANCH);
-                        match self
-                            .state
-                            .adapters
-                            .workspace_manager
+                        // Always prepare slot 999999 on dedicated `DEFAULT_QA_BRANCH` (`DD-62-1`),
+                        // then deterministically align/fast-forward to the requested remote branch.
+                        match qa_ws
                             .prepare(
                                 &args.repo,
                                 DEFAULT_QA_WORKTREE_ISSUE_NUMBER,
-                                branch,
+                                DEFAULT_QA_BRANCH,
                                 args.install_deps,
                             )
                             .await
                         {
-                            Ok(wt) => {
+                            Ok(mut wt) => {
+                                if wt.worktree_path.join(".git").exists() {
+                                    match align_qa_worktree_to_remote(
+                                        &wt.worktree_path,
+                                        &wt.head_commit,
+                                        maybe_branch,
+                                    )
+                                    .await
+                                    {
+                                        Ok(Some(new_sha)) => {
+                                            wt.head_commit = new_sha.clone();
+                                            wt.base_commit = new_sha;
+                                            if args.install_deps {
+                                                match qa_ws
+                                                    .prepare(
+                                                        &args.repo,
+                                                        DEFAULT_QA_WORKTREE_ISSUE_NUMBER,
+                                                        DEFAULT_QA_BRANCH,
+                                                        true,
+                                                    )
+                                                    .await
+                                                {
+                                                    Ok(synced) => wt = synced,
+                                                    Err(err) => {
+                                                        return Ok(domain_error_result(err))
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Ok(None) => {}
+                                        Err(err) => return Ok(domain_error_result(err)),
+                                    }
+                                }
                                 self.state.record_prepared_worktree(wt.clone());
                                 wt
                             }
@@ -887,7 +938,12 @@ impl SplitFlowMcpHandler {
 
                 match qa_verifier.dispatch_agy_qa(spec).await {
                     Ok(job_id) => {
-                        self.state.track_active_job(job_id.clone());
+                        self.state.track_active_job_for_worktree(
+                            job_id.clone(),
+                            args.repo.clone(),
+                            effective_issue,
+                        );
+                        drop(_repo_guard);
                         if args.wait_seconds == 0 {
                             ok_json(&json!({
                                 "job_id": job_id,
@@ -1625,4 +1681,116 @@ fn domain_error_result(err: SplitFlowError) -> CallToolResult {
         "message": err.to_string(),
     });
     CallToolResult::error(vec![ContentBlock::text(payload.to_string())])
+}
+
+/// Deterministically align a zero-ceremony QA worktree (`qa/splitflow-live-verify`)
+/// to the latest requested remote branch (or remote default branch when `branch` is `None`),
+/// failing closed if `branch` does not exist on `origin` or if the worktree is dirty (`DD-62-1`).
+async fn align_qa_worktree_to_remote(
+    worktree_path: &Path,
+    current_head: &str,
+    requested_branch: Option<&str>,
+) -> Result<Option<String>, SplitFlowError> {
+    let target_sha = match requested_branch {
+        Some(branch) => {
+            let rev = format!("refs/remotes/origin/{branch}^{{commit}}");
+            git_rev_parse_opt(worktree_path, &rev).await?.ok_or_else(|| {
+                SplitFlowError::Worktree(format!(
+                    "remote branch 'origin/{branch}' not found after git fetch; refusing to fall back to default branch"
+                ))
+            })?
+        }
+        None => {
+            let mut resolved = None;
+            for candidate in [
+                "refs/remotes/origin/HEAD^{commit}",
+                "refs/remotes/origin/main^{commit}",
+                "refs/remotes/origin/master^{commit}",
+            ] {
+                if let Some(sha) = git_rev_parse_opt(worktree_path, candidate).await? {
+                    resolved = Some(sha);
+                    break;
+                }
+            }
+            resolved.ok_or_else(|| {
+                SplitFlowError::Worktree(
+                    "unable to resolve remote default branch ref (origin/HEAD, origin/main, origin/master)"
+                        .into(),
+                )
+            })?
+        }
+    };
+
+    if target_sha == current_head {
+        return Ok(None);
+    }
+
+    let status_out = run_qa_git(worktree_path, &["status", "--porcelain"]).await?;
+    if !status_out.trim().is_empty() {
+        return Err(SplitFlowError::Worktree(format!(
+            "QA worktree '{}' has uncommitted or untracked changes; refusing fast-forward alignment",
+            worktree_path.display()
+        )));
+    }
+
+    run_qa_git(
+        worktree_path,
+        &["checkout", "-B", DEFAULT_QA_BRANCH, &target_sha],
+    )
+    .await?;
+
+    Ok(Some(target_sha))
+}
+
+async fn git_rev_parse_opt(
+    worktree_path: &Path,
+    rev: &str,
+) -> Result<Option<String>, SplitFlowError> {
+    let output = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(worktree_path)
+        .args(["rev-parse", "--verify", "--quiet", rev])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .map_err(|err| SplitFlowError::Worktree(format!("failed to invoke git rev-parse: {err}")))?;
+
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let sha = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if sha.len() == 40 && sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        Ok(Some(sha))
+    } else {
+        Ok(None)
+    }
+}
+
+async fn run_qa_git(worktree_path: &Path, args: &[&str]) -> Result<String, SplitFlowError> {
+    let output = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(worktree_path)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .map_err(|err| SplitFlowError::Worktree(format!("failed to invoke git {args:?}: {err}")))?;
+
+    if !output.status.success() {
+        return Err(SplitFlowError::Worktree(format!(
+            "git {:?} failed (exit {:?}): {}",
+            args,
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
