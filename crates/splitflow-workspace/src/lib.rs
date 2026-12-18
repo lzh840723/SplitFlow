@@ -1110,6 +1110,69 @@ mod tests {
             &["show", "-s", "--format=%an <%ae>", &fb_outcome.worktree.head_commit],
         );
         assert_eq!(author.trim(), "splitflowd <splitflowd@localhost>");
+
+        // 4. Retry recovery after transient initial push failure (empty working-tree diff on retry)
+        let hooks_dir = fx.origin_bare.join("hooks");
+        std::fs::create_dir_all(&hooks_dir).unwrap();
+        let pre_receive = hooks_dir.join("pre-receive");
+        std::fs::write(&pre_receive, "#!/bin/sh\necho 'transient remote outage' >&2\nexit 1\n")
+            .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&pre_receive).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&pre_receive, perms).unwrap();
+        }
+
+        let retry_runner = Arc::new(ScriptedPkgRunner::new(true, move |prog, args, cwd| {
+            if prog == "cargo" && args == &["generate-lockfile".to_string()] {
+                std::fs::write(cwd.join("Cargo.lock"), "# cargo lock retry v3\n").unwrap();
+            }
+            Ok(())
+        }));
+        let retry_mgr = GitWorkspaceManager::with_runner(
+            WorkspaceConfig::new(vec![fx.roots_dir.clone()]),
+            retry_runner,
+        )
+        .unwrap();
+
+        let first_attempt_err = retry_mgr
+            .prepare_with_lockfile_sync("DemoRepo", 4402, "feat/4402-push-retry", false, true, true)
+            .await
+            .unwrap_err();
+        assert!(
+            first_attempt_err
+                .to_string()
+                .contains("git push lockfile commit"),
+            "expected push failure on initial attempt, got: {first_attempt_err}"
+        );
+
+        // Transient outage clears; retrying identical call sees empty diff and pushes pending commit
+        std::fs::remove_file(&pre_receive).unwrap();
+        let recovered = retry_mgr
+            .prepare_with_lockfile_sync("DemoRepo", 4402, "feat/4402-push-retry", false, true, true)
+            .await
+            .expect("retry after transient push failure should push pending lockfile commit");
+        assert_eq!(recovered.updated_lockfiles, vec!["Cargo.lock".to_string()]);
+        assert_eq!(
+            recovered.lockfile_commit.as_deref(),
+            Some(recovered.worktree.head_commit.as_str())
+        );
+        assert!(recovered.lockfile_pushed);
+        assert_eq!(
+            git_rev_parse(&fx.origin_bare, "refs/heads/feat/4402-push-retry"),
+            recovered.worktree.head_commit
+        );
+
+        // Subsequent call after push is now synced -> true idempotent no-op
+        let post_recovery = retry_mgr
+            .prepare_with_lockfile_sync("DemoRepo", 4402, "feat/4402-push-retry", false, true, true)
+            .await
+            .expect("post-recovery idempotent call");
+        assert!(post_recovery.updated_lockfiles.is_empty());
+        assert_eq!(post_recovery.lockfile_commit, None);
+        assert!(!post_recovery.lockfile_pushed);
     }
 
     #[tokio::test]

@@ -830,6 +830,16 @@ impl GitWorkspaceManager {
         }
 
         if updated_lockfiles.is_empty() {
+            if push_lockfile {
+                return self
+                    .maybe_push_pending_lockfile_commits(
+                        target_path,
+                        issue_number,
+                        branch_name,
+                        default_branch,
+                    )
+                    .await;
+            }
             return Ok((Vec::new(), None, false));
         }
 
@@ -917,6 +927,133 @@ impl GitWorkspaceManager {
         }
 
         Ok((updated_lockfiles, Some(commit_sha), pushed))
+    }
+
+    /// Retry pushing an already-committed local lockfile-only commit when a prior
+    /// `git push` failed transiently and a subsequent `workspace_prepare(update_lockfile=true, push_lockfile=true)`
+    /// sees an empty working-tree diff.
+    async fn maybe_push_pending_lockfile_commits(
+        &self,
+        target_path: &Path,
+        issue_number: u64,
+        branch_name: &str,
+        default_branch: &str,
+    ) -> SplitFlowResult<(Vec<String>, Option<String>, bool)> {
+        if matches!(branch_name, "main" | "master") || branch_name == default_branch {
+            return Err(SplitFlowError::ContractViolation(format!(
+                "refusing lockfile push to protected branch '{branch_name}'"
+            )));
+        }
+
+        let head_sha = assert_40_hex(
+            &self
+                .run_git_ok(
+                    target_path,
+                    ["rev-parse", "--verify", "HEAD^{commit}"],
+                    "git rev-parse HEAD for pending lockfile push",
+                )
+                .await?,
+            "pending lockfile HEAD",
+        )?;
+
+        let remote_branch_ref = format!("refs/remotes/origin/{branch_name}^{{commit}}");
+        let remote_out = self
+            .run_git(target_path, ["rev-parse", "--verify", &remote_branch_ref])
+            .await?;
+
+        let base_sha = if remote_out.success() {
+            let r_sha = assert_40_hex(&remote_out.stdout, "origin branch tip")?;
+            if r_sha == head_sha {
+                return Ok((Vec::new(), None, false));
+            }
+            let anc = self
+                .run_git(
+                    target_path,
+                    ["merge-base", "--is-ancestor", &r_sha, &head_sha],
+                )
+                .await?;
+            if !anc.success() {
+                return Ok((Vec::new(), None, false));
+            }
+            r_sha
+        } else {
+            let default_remote_ref = format!("refs/remotes/origin/{default_branch}");
+            let mb_out = self
+                .run_git(target_path, ["merge-base", &head_sha, &default_remote_ref])
+                .await?;
+            if !mb_out.success() {
+                return Ok((Vec::new(), None, false));
+            }
+            let mb_sha = assert_40_hex(&mb_out.stdout, "merge-base with default branch")?;
+            if mb_sha == head_sha {
+                return Ok((Vec::new(), None, false));
+            }
+            mb_sha
+        };
+
+        let range = format!("{base_sha}..{head_sha}");
+        let subjects_raw = self
+            .run_git_ok(
+                target_path,
+                ["log", "--format=%s", &range],
+                "git log pending lockfile subjects",
+            )
+            .await?;
+        let expected_suffix = format!("[Refs #{issue_number}]");
+        let subjects: Vec<&str> = subjects_raw
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        if subjects.is_empty()
+            || !subjects.iter().all(|subj| {
+                subj.starts_with("chore(deps): sync lockfile (") && subj.ends_with(&expected_suffix)
+            })
+        {
+            return Ok((Vec::new(), None, false));
+        }
+
+        let diff_raw = self
+            .run_git_ok(
+                target_path,
+                ["diff", "--name-status", "-z", &range],
+                "git diff pending lockfile range",
+            )
+            .await?;
+        let tokens: Vec<&str> = diff_raw.split('\0').filter(|t| !t.is_empty()).collect();
+        if tokens.is_empty() || tokens.len() % 2 != 0 {
+            return Ok((Vec::new(), None, false));
+        }
+
+        let mut pending_files = BTreeSet::new();
+        for pair in tokens.chunks_exact(2) {
+            let status = pair[0];
+            let relpath = pair[1];
+            if !matches!(status, "A" | "M")
+                || !ALLOWED_LOCKFILE_RELPATHS.contains(&relpath)
+                || !verify_regular_non_symlink_lockfile(target_path, relpath)?
+            {
+                return Ok((Vec::new(), None, false));
+            }
+            pending_files.insert(relpath.to_owned());
+        }
+        if pending_files.is_empty() {
+            return Ok((Vec::new(), None, false));
+        }
+
+        let refspec = format!("HEAD:refs/heads/{branch_name}");
+        self.run_git_ok(
+            target_path,
+            ["push", "origin", &refspec],
+            "git push pending lockfile commit",
+        )
+        .await?;
+
+        Ok((
+            pending_files.into_iter().collect(),
+            Some(head_sha),
+            true,
+        ))
     }
 }
 
