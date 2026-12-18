@@ -1,9 +1,9 @@
 use async_trait::async_trait;
 
-use crate::error::SplitFlowResult;
+use crate::error::{SplitFlowError, SplitFlowResult};
 use crate::models::{
     CoderEngineKind, CoderTaskSpec, GuiPlaybookSpec, IntegrationProbeSpec, JobSnapshot,
-    WorkspaceInspection, WorktreeContext,
+    WorkspaceInspection, WorkspacePrepareOutcome, WorktreeContext,
 };
 
 /// 1. Authentication Guard Interface (OAuth 2.1 / Single-User GitHub Allowlist).
@@ -27,6 +27,33 @@ pub trait WorkspaceManagerAdapter: Send + Sync {
         branch_name: &str,
         install_deps: bool,
     ) -> SplitFlowResult<WorktreeContext>;
+
+    /// Fetch remote branch, create/reuse an isolated sibling `git worktree`, and optionally
+    /// regenerate, allowlist-verify, commit, and push lockfiles with 0 AI tokens (`DD-44-01`).
+    async fn prepare_with_lockfile_sync(
+        &self,
+        repo_name: &str,
+        issue_number: u64,
+        branch_name: &str,
+        install_deps: bool,
+        update_lockfile: bool,
+        push_lockfile: bool,
+    ) -> SplitFlowResult<WorkspacePrepareOutcome> {
+        if push_lockfile && !update_lockfile {
+            return Err(SplitFlowError::ContractViolation(
+                "push_lockfile=true requires update_lockfile=true".into(),
+            ));
+        }
+        if update_lockfile {
+            return Err(SplitFlowError::Unsupported(
+                "update_lockfile is not supported by this WorkspaceManagerAdapter".into(),
+            ));
+        }
+        let worktree = self
+            .prepare(repo_name, issue_number, branch_name, install_deps)
+            .await?;
+        Ok(WorkspacePrepareOutcome::from_worktree(worktree))
+    }
 
     /// Read-only inspection of active worktrees, git diff summary, and recent local log files.
     async fn inspect(

@@ -11,16 +11,17 @@ use splitflow_core::{
 use crate::config::{
     validate_task_hygiene, verify_frozen_spec_on_disk, verify_isolated_worktree, CoderConfig,
 };
+use crate::diagnostics::{diagnose_coder_outcome, verify_coder_executable};
 use crate::diff_guard::{audit_post_run_changes, WorktreeBaseline};
 use crate::prompt::{build_engine_command, compile_contract_prompt};
 use crate::quota::{
-    is_quota_exhausted_output, parse_quota_reset_duration_secs, probe_agy_usage_group_resets,
+    is_quota_exhausted_output, parse_quota_reset_duration_secs, probe_agy_preflight,
     resolve_agy_candidates_with_cooldown, should_run_usage_preflight, ModelCooldownLedger,
     DEFAULT_MODEL_COOLDOWN_MAX_SECS,
 };
 use crate::spawner::{
-    CoderAttemptOutcomeHook, CoderProcessSpawner, CoderSpawnRequest, FallbackCommandCandidate,
-    RetryOnFailurePredicate,
+    CoderAttemptOutcomeHook, CoderPostExitContext, CoderProcessSpawner, CoderSpawnRequest,
+    FallbackCommandCandidate, RetryOnFailurePredicate,
 };
 use crate::stream_filter::condense_coder_output_line;
 
@@ -68,6 +69,17 @@ impl<S: CoderProcessSpawner + 'static> CoderEngineAdapter for HeadlessCoderAdapt
             verify_frozen_spec_on_disk(&canonical_worktree, &spec.spec_path)?;
         }
 
+        // Gate 4 (DD-44-03): Pre-spawn CLI binary existence & executability self-check
+        let target_bin = match spec.engine {
+            CoderEngineKind::Agy => &self.config.agy_bin,
+            CoderEngineKind::Claude => &self.config.claude_bin,
+            CoderEngineKind::Codex => &self.config.codex_bin,
+            CoderEngineKind::Custom => self.config.custom_bin.as_ref().ok_or_else(|| {
+                SplitFlowError::Unsupported("custom coder engine binary is not configured".into())
+            })?,
+        };
+        verify_coder_executable(spec.engine, target_bin.as_os_str())?;
+
         let mut env = BTreeMap::new();
         env.insert("GIT_TERMINAL_PROMPT".into(), "0".into());
         env.insert("CI".into(), "true".into());
@@ -80,7 +92,7 @@ impl<S: CoderProcessSpawner + 'static> CoderEngineAdapter for HeadlessCoderAdapt
             )
         });
 
-        // Resolve agy model candidate chain + persistent cooldown ledger + optional 0-token quota preflight (`DD-48-2`, `DD-62-2`)
+        // Resolve agy model candidate chain + persistent cooldown ledger + 0-token quota & auth preflight (`DD-48-2`, `DD-62-2`, `DD-44-03`)
         let (candidate_models, cooldown_skipped, preflight_skipped, fail_open_earliest) =
             if spec.engine == CoderEngineKind::Agy {
                 let now_secs = ModelCooldownLedger::now_epoch_secs();
@@ -89,29 +101,44 @@ impl<S: CoderProcessSpawner + 'static> CoderEngineAdapter for HeadlessCoderAdapt
                     .map(|l| l.active_cooldowns(now_secs))
                     .unwrap_or_default();
 
-                let exhausted_groups = if self.config.agy_usage_preflight
-                    && should_run_usage_preflight(
-                        spec.model_hint.as_deref(),
-                        &self.config.agy_model_chain,
-                        &active_cooldowns,
-                    ) {
-                    let resets = probe_agy_usage_group_resets(
-                        &self.config.agy_bin,
-                        &canonical_worktree,
-                        &env,
-                        self.config.usage_preflight_timeout,
-                    )
-                    .await;
-                    if let Some(ref l) = ledger {
-                        for (grp, maybe_until) in &resets {
-                            let rem = maybe_until.and_then(|u| u.checked_sub(now_secs));
-                            l.record_exhaustion(grp, rem, now_secs, "usage_preflight_exhausted");
+                let want_quota_preflight = should_run_usage_preflight(
+                    spec.model_hint.as_deref(),
+                    &self.config.agy_model_chain,
+                    &active_cooldowns,
+                );
+                let exhausted_groups =
+                    if self.config.agy_usage_preflight && (want_quota_preflight || active_cooldowns.is_empty()) {
+                        let preflight = probe_agy_preflight(
+                            &self.config.agy_bin,
+                            &canonical_worktree,
+                            &env,
+                            self.config.usage_preflight_timeout,
+                        )
+                        .await;
+                        if let Some(auth_detail) = preflight.auth_error {
+                            return Err(SplitFlowError::ProcessSupervision(format!(
+                                "[diag:auth_expired] agy startup preflight detected invalid/expired authentication: {auth_detail}; run 'agy login' on Mac host or use gh_branch_push + workspace_prepare(update_lockfile=true, push_lockfile=true)"
+                            )));
                         }
-                    }
-                    resets.into_keys().collect::<BTreeSet<_>>()
-                } else {
-                    BTreeSet::new()
-                };
+                        if want_quota_preflight {
+                            if let Some(ref l) = ledger {
+                                for (grp, maybe_until) in &preflight.exhausted_group_resets {
+                                    let rem = maybe_until.and_then(|u| u.checked_sub(now_secs));
+                                    l.record_exhaustion(
+                                        grp,
+                                        rem,
+                                        now_secs,
+                                        "usage_preflight_exhausted",
+                                    );
+                                }
+                            }
+                            preflight.exhausted_groups
+                        } else {
+                            BTreeSet::new()
+                        }
+                    } else {
+                        BTreeSet::new()
+                    };
 
                 let plan = resolve_agy_candidates_with_cooldown(
                     spec.model_hint.as_deref(),
@@ -228,6 +255,16 @@ impl<S: CoderProcessSpawner + 'static> CoderEngineAdapter for HeadlessCoderAdapt
                 >
         });
 
+        let diagnostic_hook = Box::new(|ctx: &CoderPostExitContext| {
+            diagnose_coder_outcome(
+                ctx.provisional_status,
+                ctx.exit_code,
+                ctx.raw_output_bytes,
+                ctx.timeout_reason.as_deref(),
+                &ctx.captured_raw_lines,
+            )
+        });
+
         let req = CoderSpawnRequest {
             engine: spec.engine,
             program,
@@ -236,9 +273,11 @@ impl<S: CoderProcessSpawner + 'static> CoderEngineAdapter for HeadlessCoderAdapt
             env,
             max_runtime: Duration::from_secs(spec.max_runtime_seconds),
             idle_timeout: self.config.idle_timeout,
+            first_byte_timeout: self.config.first_byte_timeout,
             initial_metadata,
             line_filter: Arc::new(condense_coder_output_line),
             post_exit_audit,
+            diagnostic_hook: Some(diagnostic_hook),
             attempt_label: primary_model,
             fallback_candidates,
             retry_on_failure,
@@ -419,7 +458,7 @@ mod tests {
     }
 
     async fn wait_for_terminal(supervisor: &LocalTestSupervisor, job_id: &str) -> JobSnapshot {
-        for _ in 0..200 {
+        for _ in 0..800 {
             let snap = supervisor.poll(job_id, 200).await.expect("poll job");
             if snap.status != JobStatus::Running && snap.status != JobStatus::Queued {
                 return snap;
@@ -1473,5 +1512,313 @@ exit 3
             active.contains_key("claude"),
             "single/final candidate 429 must still persist cooldown, active={active:?}"
         );
+    }
+
+    /// TC-44-05: Pre-spawn CLI self-check rejects missing/unexecutable binary and agy preflight 401
+    /// synchronously, while ordinary non-auth preflight exit 1 fails open.
+    #[tokio::test]
+    async fn tc44_05_startup_cli_executable_and_agy_auth_preflight_fast_fail() {
+        let fx = GitFixture::new();
+
+        // 1a. Non-existent CLI binary -> synchronous ProcessSupervision("[diag:cli_unavailable]")
+        let missing_cfg = CoderConfig {
+            agy_bin: fx.bin_dir.join("does-not-exist-agy"),
+            ..CoderConfig::default()
+        };
+        let missing_adapter = HeadlessCoderAdapter::new(missing_cfg, LocalTestSupervisor::new());
+        let err_missing = missing_adapter
+            .dispatch_coding(fx.base_spec(vec!["src/coder"]))
+            .await
+            .unwrap_err();
+        match err_missing {
+            SplitFlowError::ProcessSupervision(msg) => {
+                assert!(msg.contains("[diag:cli_unavailable]"), "got: {msg}");
+            }
+            other => panic!("expected ProcessSupervision, got {other:?}"),
+        }
+
+        // 1b. Existing but non-executable (0o644) binary -> synchronous ProcessSupervision("[diag:cli_unavailable]")
+        let non_exec = fx.bin_dir.join("non-exec-agy.sh");
+        fs::write(&non_exec, "#!/bin/sh\nexit 0\n").unwrap();
+        let mut perms = fs::metadata(&non_exec).unwrap().permissions();
+        perms.set_mode(0o644);
+        fs::set_permissions(&non_exec, perms).unwrap();
+        let non_exec_cfg = CoderConfig {
+            agy_bin: non_exec,
+            ..CoderConfig::default()
+        };
+        let non_exec_adapter = HeadlessCoderAdapter::new(non_exec_cfg, LocalTestSupervisor::new());
+        let err_non_exec = non_exec_adapter
+            .dispatch_coding(fx.base_spec(vec!["src/coder"]))
+            .await
+            .unwrap_err();
+        assert!(err_non_exec.to_string().contains("[diag:cli_unavailable]"));
+
+        // 2. agy usage --json exits 1 with unambiguous 401 / not-logged-in error -> fast synchronous fail
+        let auth_fail_script = format!(
+            r#"#!/bin/sh
+set -eu
+if [ "${{1:-}}" = "usage" ]; then
+  printf 'Error: Not logged in. Please run agy login (HTTP 401 Unauthorized)\n' >&2
+  exit 1
+fi
+printf 'INVOKED\n' > "{witness}"
+exit 0
+"#,
+            witness = fx.witness_path.display()
+        );
+        let auth_fail_agy = fx.write_raw_fake_cli("fake-agy-auth-preflight.sh", &auth_fail_script);
+        let auth_fail_adapter = HeadlessCoderAdapter::new(
+            CoderConfig {
+                agy_bin: auth_fail_agy,
+                agy_usage_preflight: true,
+                usage_preflight_timeout: Duration::from_secs(15),
+                ..CoderConfig::default()
+            },
+            LocalTestSupervisor::new(),
+        );
+        let err_auth = auth_fail_adapter
+            .dispatch_coding(fx.base_spec(vec!["src/coder"]))
+            .await
+            .unwrap_err();
+        assert!(
+            err_auth.to_string().contains("[diag:auth_expired]"),
+            "got: {err_auth}"
+        );
+        assert!(
+            !fx.witness_path.exists(),
+            "main agy -p must never spawn when preflight detects expired auth"
+        );
+
+        // 3. agy usage --json exits 1 with ordinary non-auth message -> fails open & coding succeeds
+        let fail_open_script = r#"#!/bin/sh
+set -eu
+if [ "${1:-}" = "usage" ]; then
+  printf 'unknown subcommand: usage\n' >&2
+  exit 1
+fi
+printf '// ok after fail-open preflight\n' >> src/coder/mod.rs
+exit 0
+"#;
+        let fail_open_agy = fx.write_raw_fake_cli("fake-agy-failopen.sh", fail_open_script);
+        let fail_open_adapter = HeadlessCoderAdapter::new(
+            CoderConfig {
+                agy_bin: fail_open_agy,
+                agy_usage_preflight: true,
+                ..CoderConfig::default()
+            },
+            LocalTestSupervisor::new(),
+        );
+        let job_id = fail_open_adapter
+            .dispatch_coding(fx.base_spec(vec!["src/coder"]))
+            .await
+            .expect("fail-open preflight should dispatch");
+        let snap = wait_for_terminal(fail_open_adapter.spawner(), &job_id).await;
+        assert_eq!(snap.status, JobStatus::Succeeded);
+    }
+
+    /// TC-44-06: Runtime first-byte timeout & 4-category failure diagnostics (auth_expired,
+    /// stdin_or_interactive_blocked, network_timeout, quota_exhausted) + zero false positives on code/test text.
+    #[tokio::test]
+    async fn tc44_06_four_category_coder_diagnostics_and_no_assistant_false_positives() {
+        let fx = GitFixture::new();
+
+        // Scenario A: 0-byte silent startup hang on Claude -> TimedOut(first_byte_timeout) + stdin_or_interactive_blocked
+        let silent_claude =
+            fx.write_raw_fake_cli("fake-claude-hang.sh", "#!/bin/sh\nexec sleep 30\n");
+        let hang_adapter = HeadlessCoderAdapter::new(
+            CoderConfig {
+                engine: CoderEngineKind::Claude,
+                claude_bin: silent_claude,
+                first_byte_timeout: Some(Duration::from_millis(120)),
+                ..CoderConfig::default()
+            },
+            LocalTestSupervisor::new(),
+        );
+        let mut hang_spec = fx.base_spec(vec!["src/coder"]);
+        hang_spec.engine = CoderEngineKind::Claude;
+        hang_spec.max_runtime_seconds = 10;
+        let job_a = hang_adapter.dispatch_coding(hang_spec).await.unwrap();
+        let snap_a = wait_for_terminal(hang_adapter.spawner(), &job_a).await;
+        assert_eq!(snap_a.status, JobStatus::TimedOut);
+        assert_eq!(
+            snap_a.metadata.get("timeout_reason"),
+            Some(&serde_json::json!("first_byte_timeout"))
+        );
+        assert_eq!(
+            snap_a.metadata["coder_diagnostic"]["category"],
+            serde_json::json!("stdin_or_interactive_blocked")
+        );
+        assert!(snap_a.metadata["coder_diagnostic"]["remediation"]
+            .as_str()
+            .unwrap()
+            .contains("update_lockfile=true"));
+        assert!(snap_a
+            .log_tail
+            .last()
+            .unwrap()
+            .contains("[splitflow:diagnostic] stdin_or_interactive_blocked:"));
+
+        // Scenario B: Multi-field JSON code:401 + "Unauthorized" (F-44-03) on Codex -> auth_expired
+        let codex_401 = fx.write_raw_fake_cli(
+            "fake-codex-401.sh",
+            "#!/bin/sh\nprintf '{\"type\":\"error\",\"error\":{\"code\":401,\"message\":\"Unauthorized\"}}\\n'\nexit 1\n",
+        );
+        let auth_adapter = HeadlessCoderAdapter::new(
+            CoderConfig {
+                engine: CoderEngineKind::Codex,
+                codex_bin: codex_401,
+                enable_codex_engine: true,
+                ..CoderConfig::default()
+            },
+            LocalTestSupervisor::new(),
+        );
+        let mut codex_spec = fx.base_spec(vec!["src/coder"]);
+        codex_spec.engine = CoderEngineKind::Codex;
+        let job_b = auth_adapter.dispatch_coding(codex_spec).await.unwrap();
+        let snap_b = wait_for_terminal(auth_adapter.spawner(), &job_b).await;
+        assert_eq!(snap_b.status, JobStatus::Failed);
+        assert_eq!(
+            snap_b.metadata["coder_diagnostic"]["category"],
+            serde_json::json!("auth_expired")
+        );
+        assert!(snap_b
+            .log_tail
+            .iter()
+            .any(|l| l.contains("[splitflow:diagnostic] auth_expired:")));
+
+        // Scenario C: Explicit ENOTTY / stdin interactive prompt error -> stdin_or_interactive_blocked
+        let tty_agy = fx.write_raw_fake_cli(
+            "fake-agy-tty.sh",
+            "#!/bin/sh\nif [ \"${1:-}\" = \"usage\" ]; then exit 1; fi\nprintf 'Error: stdin is not a TTY (ENOTTY): interactive permission prompt blocked\\n' >&2\nexit 1\n",
+        );
+        let tty_adapter = HeadlessCoderAdapter::new(
+            CoderConfig {
+                agy_bin: tty_agy,
+                ..CoderConfig::default()
+            },
+            LocalTestSupervisor::new(),
+        );
+        let job_c = tty_adapter
+            .dispatch_coding(fx.base_spec(vec!["src/coder"]))
+            .await
+            .unwrap();
+        let snap_c = wait_for_terminal(tty_adapter.spawner(), &job_c).await;
+        assert_eq!(snap_c.status, JobStatus::Failed);
+        assert_eq!(
+            snap_c.metadata["coder_diagnostic"]["category"],
+            serde_json::json!("stdin_or_interactive_blocked")
+        );
+
+        // Scenario D1 & D2: Network timeout (ETIMEDOUT + multi-field HTTP 504 + post-first-byte max_runtime)
+        for (name, body) in [
+            (
+                "fake-agy-net1.sh",
+                "#!/bin/sh\nif [ \"${1:-}\" = \"usage\" ]; then exit 1; fi\nprintf '{\"type\":\"error\",\"message\":\"upstream request failed: ETIMEDOUT / connection timed out\"}\\n'\nexit 1\n",
+            ),
+            (
+                "fake-agy-net504.sh",
+                "#!/bin/sh\nif [ \"${1:-}\" = \"usage\" ]; then exit 1; fi\nprintf '{\"type\":\"error\",\"status\":504,\"message\":\"upstream failed\"}\\n'\nexit 1\n",
+            ),
+        ] {
+            let net_bin = fx.write_raw_fake_cli(name, body);
+            let net_adapter = HeadlessCoderAdapter::new(
+                CoderConfig {
+                    agy_bin: net_bin,
+                    ..CoderConfig::default()
+                },
+                LocalTestSupervisor::new(),
+            );
+            let job_d = net_adapter
+                .dispatch_coding(fx.base_spec(vec!["src/coder"]))
+                .await
+                .unwrap();
+            let snap_d = wait_for_terminal(net_adapter.spawner(), &job_d).await;
+            assert_eq!(snap_d.status, JobStatus::Failed);
+            assert_eq!(
+                snap_d.metadata["coder_diagnostic"]["category"],
+                serde_json::json!("network_timeout"),
+                "failed on {name}: {:?}",
+                snap_d.metadata
+            );
+        }
+
+        let midstream_stall = fx.write_raw_fake_cli(
+            "fake-agy-midstream.sh",
+            "#!/bin/sh\nif [ \"${1:-}\" = \"usage\" ]; then exit 1; fi\nprintf '{\"type\":\"system\"}\\n'\nexec sleep 30\n",
+        );
+        let stall_adapter = HeadlessCoderAdapter::new(
+            CoderConfig {
+                agy_bin: midstream_stall,
+                first_byte_timeout: Some(Duration::from_millis(100)),
+                ..CoderConfig::default()
+            },
+            LocalTestSupervisor::new(),
+        );
+        let mut stall_spec = fx.base_spec(vec!["src/coder"]);
+        stall_spec.max_runtime_seconds = 1;
+        let job_d3 = stall_adapter.dispatch_coding(stall_spec).await.unwrap();
+        let snap_d3 = wait_for_terminal(stall_adapter.spawner(), &job_d3).await;
+        assert_eq!(snap_d3.status, JobStatus::TimedOut);
+        assert_eq!(
+            snap_d3.metadata.get("timeout_reason"),
+            Some(&serde_json::json!("max_runtime"))
+        );
+        assert_eq!(
+            snap_d3.metadata["coder_diagnostic"]["category"],
+            serde_json::json!("network_timeout")
+        );
+
+        // Scenario E: Negative anti-false-positive check — assistant/tool_result mentioning 401 & ETIMEDOUT + ordinary compile failure
+        let ordinary_fail = fx.write_raw_fake_cli(
+            "fake-agy-ordinary.sh",
+            "#!/bin/sh\nif [ \"${1:-}\" = \"usage\" ]; then exit 1; fi\nprintf '{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Fixing HTTP 401 Unauthorized and ETIMEDOUT handling\"}]}}\\n'\nprintf '{\"type\":\"tool_result\",\"is_error\":true,\"content\":\"cargo test failed: assertion failed on 401\"}\\n'\nprintf 'error[E0308]: mismatched types\\n' >&2\nexit 1\n",
+        );
+        let ord_adapter = HeadlessCoderAdapter::new(
+            CoderConfig {
+                agy_bin: ordinary_fail,
+                ..CoderConfig::default()
+            },
+            LocalTestSupervisor::new(),
+        );
+        let job_e = ord_adapter
+            .dispatch_coding(fx.base_spec(vec!["src/coder"]))
+            .await
+            .unwrap();
+        let snap_e = wait_for_terminal(ord_adapter.spawner(), &job_e).await;
+        assert_eq!(snap_e.status, JobStatus::Failed);
+        assert!(
+            !snap_e.metadata.contains_key("coder_diagnostic"),
+            "ordinary code/test failure must NOT trigger false-positive coder_diagnostic: {:?}",
+            snap_e.metadata
+        );
+
+        // Scenario F (F-44-03): Both models in chain fail with 429 RESOURCE_EXHAUSTED -> quota_exhausted diagnostic
+        let all_429 = fx.write_raw_fake_cli(
+            "fake-agy-all429.sh",
+            "#!/bin/sh\nif [ \"${1:-}\" = \"usage\" ]; then exit 1; fi\nprintf '{\"type\":\"error\",\"error\":{\"code\":429,\"status\":\"RESOURCE_EXHAUSTED\",\"message\":\"You have exhausted your capacity\"}}\\n'\nexit 1\n",
+        );
+        let q_adapter = HeadlessCoderAdapter::new(
+            CoderConfig {
+                agy_bin: all_429,
+                ..CoderConfig::default()
+            },
+            LocalTestSupervisor::new(),
+        );
+        let job_f = q_adapter
+            .dispatch_coding(fx.base_spec(vec!["src/coder"]))
+            .await
+            .unwrap();
+        let snap_f = wait_for_terminal(q_adapter.spawner(), &job_f).await;
+        assert_eq!(snap_f.status, JobStatus::Failed);
+        assert_eq!(
+            snap_f.metadata["coder_diagnostic"]["category"],
+            serde_json::json!("quota_exhausted")
+        );
+        assert!(snap_f
+            .log_tail
+            .last()
+            .unwrap()
+            .contains("[splitflow:diagnostic] quota_exhausted:"));
     }
 }

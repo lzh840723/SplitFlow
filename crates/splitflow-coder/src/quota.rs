@@ -450,6 +450,64 @@ fn is_entry_exhausted(map: &serde_json::Map<String, Value>) -> bool {
     false
 }
 
+/// Result of `agy usage --json` startup preflight (`DD-48-2`, `DD-62-2`, `DD-44-03`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgyPreflightOutcome {
+    pub exhausted_group_resets: BTreeMap<String, Option<u64>>,
+    pub exhausted_groups: BTreeSet<String>,
+    pub auth_error: Option<String>,
+}
+
+/// Run a bounded, 0-token `agy usage --json` preflight probe (no shell) capturing both
+/// exhausted quota groups with optional reset timestamps (on exit `0`) and unambiguous
+/// authentication expiry errors (on non-zero exit) (`DD-48-2`, `DD-62-2`, `DD-44-03`).
+///
+/// Always fails open (`exhausted_groups = ∅, auth_error = None`) on spawn error, timeout,
+/// empty output, or unrecognized non-zero exit diagnostics.
+pub async fn probe_agy_preflight(
+    agy_bin: &Path,
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    timeout: Duration,
+) -> AgyPreflightOutcome {
+    let mut cmd = Command::new(agy_bin);
+    cmd.args(["usage", "--json"])
+        .current_dir(cwd)
+        .envs(env)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let Ok(child) = cmd.spawn() else {
+        return AgyPreflightOutcome::default();
+    };
+
+    let Ok(Ok(output)) = tokio::time::timeout(timeout, child.wait_with_output()).await else {
+        return AgyPreflightOutcome::default();
+    };
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    if output.status.success() {
+        let resets = parse_agy_usage_exhausted_group_resets(&stdout);
+        let groups = resets.keys().cloned().collect();
+        return AgyPreflightOutcome {
+            exhausted_group_resets: resets,
+            exhausted_groups: groups,
+            auth_error: None,
+        };
+    }
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let mut lines: Vec<String> = stderr.lines().map(ToOwned::to_owned).collect();
+    lines.extend(stdout.lines().map(ToOwned::to_owned));
+    AgyPreflightOutcome {
+        exhausted_group_resets: BTreeMap::new(),
+        exhausted_groups: BTreeSet::new(),
+        auth_error: crate::diagnostics::extract_auth_expired_detail(&lines),
+    }
+}
+
 /// Run a bounded, 0-token `agy usage --json` preflight probe (no shell) and return
 /// exhausted groups with optional reset timestamps (`DD-48-2`, `DD-62-2`).
 pub async fn probe_agy_usage_group_resets(
@@ -458,29 +516,9 @@ pub async fn probe_agy_usage_group_resets(
     env: &BTreeMap<String, String>,
     timeout: Duration,
 ) -> BTreeMap<String, Option<u64>> {
-    let mut cmd = Command::new(agy_bin);
-    cmd.args(["usage", "--json"])
-        .current_dir(cwd)
-        .envs(env)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-
-    let Ok(child) = cmd.spawn() else {
-        return BTreeMap::new();
-    };
-
-    let Ok(Ok(output)) = tokio::time::timeout(timeout, child.wait_with_output()).await else {
-        return BTreeMap::new();
-    };
-
-    if !output.status.success() {
-        return BTreeMap::new();
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    parse_agy_usage_exhausted_group_resets(&stdout)
+    probe_agy_preflight(agy_bin, cwd, env, timeout)
+        .await
+        .exhausted_group_resets
 }
 
 /// Backward-compatible wrapper returning exhausted canonical model groups (`DD-48-2`).
@@ -490,10 +528,9 @@ pub async fn probe_agy_exhausted_groups(
     env: &BTreeMap<String, String>,
     timeout: Duration,
 ) -> BTreeSet<String> {
-    probe_agy_usage_group_resets(agy_bin, cwd, env, timeout)
+    probe_agy_preflight(agy_bin, cwd, env, timeout)
         .await
-        .into_keys()
-        .collect()
+        .exhausted_groups
 }
 
 /// Complete resolution output combining persistent [`ModelCooldownLedger`] and `agy usage --json` (`DD-62-2`).
@@ -705,7 +742,7 @@ const IGNORED_STREAM_EVENT_TYPES: &[&str] = &[
     "init",
 ];
 
-const ERROR_BEARING_FIELDS: &[&str] = &[
+pub(crate) const ERROR_BEARING_FIELDS: &[&str] = &[
     "short_error",
     "error",
     "message",
@@ -742,7 +779,7 @@ fn text_matches_quota_markers(text: &str) -> bool {
             || lower.contains("capacity"))
 }
 
-fn is_engine_error_event(map: &serde_json::Map<String, Value>) -> bool {
+pub(crate) fn is_engine_error_event(map: &serde_json::Map<String, Value>) -> bool {
     let event_type = map
         .get("type")
         .and_then(Value::as_str)
@@ -797,7 +834,7 @@ fn is_engine_error_event(map: &serde_json::Map<String, Value>) -> bool {
     false
 }
 
-fn collect_json_scalar_texts(value: &Value, out: &mut Vec<String>) {
+pub(crate) fn collect_json_scalar_texts(value: &Value, out: &mut Vec<String>) {
     match value {
         Value::String(s) => {
             if !s.is_empty() {

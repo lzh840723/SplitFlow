@@ -11,6 +11,7 @@
 
 pub mod adapter;
 pub mod config;
+pub mod diagnostics;
 pub mod diff_guard;
 pub mod prompt;
 pub mod qa;
@@ -20,10 +21,15 @@ pub mod stream_filter;
 
 pub use adapter::HeadlessCoderAdapter;
 pub use config::{
-    parse_model_chain, validate_hint_token, validate_task_hygiene, verify_frozen_spec_on_disk,
-    verify_isolated_worktree, CoderConfig, DEFAULT_AGY_MODEL_CHAIN, DEFAULT_CODER_IDLE_TIMEOUT_SECS,
+    parse_first_byte_timeout_seconds, parse_model_chain, validate_hint_token,
+    validate_task_hygiene, verify_frozen_spec_on_disk, verify_isolated_worktree, CoderConfig,
+    DEFAULT_AGY_MODEL_CHAIN, DEFAULT_CODER_IDLE_TIMEOUT_SECS, DEFAULT_FIRST_BYTE_TIMEOUT_SECS,
     DEFAULT_MODEL_COOLDOWN_BASE_SECS, DEFAULT_USAGE_PREFLIGHT_TIMEOUT_MS, MAX_MODEL_CHAIN_LEN,
     MAX_RUNTIME_SECONDS,
+};
+pub use diagnostics::{
+    diagnose_coder_outcome, extract_auth_expired_detail, verify_coder_executable, CoderDiagnostic,
+    CoderDiagnosticCategory,
 };
 pub use diff_guard::{
     audit_post_run_changes, DiskFingerprint, PreEntryFingerprint, WorktreeBaseline,
@@ -40,14 +46,14 @@ pub use quota::{
     canonical_cooldown_key, infer_agy_model_group, infer_agy_model_groups_all,
     is_quota_exhausted_output, parse_agy_usage_exhausted_group_resets,
     parse_agy_usage_exhausted_groups, parse_quota_reset_duration_secs, probe_agy_exhausted_groups,
-    probe_agy_usage_group_resets, resolve_agy_candidate_models,
-    resolve_agy_candidates_with_cooldown, CooldownEntry, ModelCooldownLedger,
+    probe_agy_preflight, probe_agy_usage_group_resets, resolve_agy_candidate_models,
+    resolve_agy_candidates_with_cooldown, AgyPreflightOutcome, CooldownEntry, ModelCooldownLedger,
     ResolvedAgyModelPlan, DEFAULT_MODEL_COOLDOWN_MAX_SECS, MAX_UPSTREAM_RESET_COOLDOWN_SECS,
     MODEL_COOLDOWNS_FILENAME,
 };
 pub use spawner::{
-    CoderAttemptOutcomeHook, CoderLineFilter, CoderPostExitAudit, CoderProcessSpawner,
-    CoderSpawnRequest, FallbackCommandCandidate, LocalTestSupervisor, PostRunAuditOutcome,
-    RetryOnFailurePredicate,
+    CoderAttemptOutcomeHook, CoderDiagnosticHook, CoderLineFilter, CoderPostExitAudit,
+    CoderPostExitContext, CoderProcessSpawner, CoderSpawnRequest, FallbackCommandCandidate,
+    LocalTestSupervisor, PostRunAuditOutcome, RetryOnFailurePredicate,
 };
 pub use stream_filter::condense_coder_output_line;

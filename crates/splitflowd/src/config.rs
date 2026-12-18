@@ -165,6 +165,7 @@ pub struct DaemonConfig {
     pub custom_coder_bin: Option<PathBuf>,
     pub coder_max_runtime_seconds: u64,
     pub coder_idle_timeout_seconds: u64,
+    pub coder_first_byte_timeout_seconds: u64,
     pub require_frozen_spec: bool,
 
     // Section 7: Async Job Completion Notification Hook
@@ -429,6 +430,14 @@ impl DaemonConfig {
             7200,
         )?;
 
+        let coder_first_byte_timeout_seconds = parse_u64_range(
+            get_nonempty(&get, "SPLITFLOW_CODER_FIRST_BYTE_TIMEOUT_SECONDS").as_deref(),
+            "SPLITFLOW_CODER_FIRST_BYTE_TIMEOUT_SECONDS",
+            splitflow_coder::DEFAULT_FIRST_BYTE_TIMEOUT_SECS,
+            0,
+            7200,
+        )?;
+
         let require_frozen_spec = parse_bool(
             get_nonempty(&get, "SPLITFLOW_REQUIRE_FROZEN_SPEC").as_deref(),
             "SPLITFLOW_REQUIRE_FROZEN_SPEC",
@@ -598,6 +607,7 @@ impl DaemonConfig {
             custom_coder_bin,
             coder_max_runtime_seconds,
             coder_idle_timeout_seconds,
+            coder_first_byte_timeout_seconds,
             require_frozen_spec,
             notify_provider,
             notify_webhook_url,

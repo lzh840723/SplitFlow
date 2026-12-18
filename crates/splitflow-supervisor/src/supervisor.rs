@@ -28,6 +28,7 @@ use crate::store::{ensure_not_symlink, JobStore, MAX_LOG_TAIL_LINES};
 
 const MIN_MAX_RUNTIME: Duration = Duration::from_millis(50);
 const MIN_IDLE_TIMEOUT: Duration = Duration::from_millis(50);
+const MIN_FIRST_BYTE_TIMEOUT: Duration = Duration::from_millis(10);
 const MAX_LINE_CHUNK_BYTES: usize = 64 * 1024;
 const PIPE_DRAIN_DEADLINE: Duration = Duration::from_millis(200);
 const GRACE_POLL_INTERVAL: Duration = Duration::from_millis(20);
@@ -62,7 +63,7 @@ pub type PostExitHook = Box<
     dyn FnOnce(PostExitContext) -> Pin<Box<dyn Future<Output = PostExitOutcome> + Send>> + Send,
 >;
 
-/// Context supplied to [`PostExitHook`] (`DD-2`).
+/// Context supplied to [`PostExitHook`] (`DD-2`, `DD-44-04`).
 #[derive(Debug, Clone)]
 pub struct PostExitContext {
     pub job_id: String,
@@ -70,9 +71,11 @@ pub struct PostExitContext {
     pub provisional_status: JobStatus,
     pub exit_code: Option<i32>,
     pub metadata: BTreeMap<String, serde_json::Value>,
+    pub raw_output_bytes: u64,
+    pub captured_raw_lines: Vec<String>,
 }
 
-/// Enrichment and optional monotonic failure override returned by [`PostExitHook`] (`DD-2`).
+/// Enrichment and optional monotonic failure override returned by [`PostExitHook`] (`DD-2`, `DD-44-05`).
 #[derive(Debug, Clone, Default)]
 pub struct PostExitOutcome {
     /// Optional downgrade to `JobStatus::Failed` (monotonic: cannot upgrade Failed/Stopped/TimedOut to Succeeded).
@@ -83,9 +86,10 @@ pub struct PostExitOutcome {
     pub uncaught_exceptions: Vec<String>,
     pub console_errors: Vec<String>,
     pub extra_metadata: BTreeMap<String, serde_json::Value>,
+    pub append_log_lines: Vec<String>,
 }
 
-/// Generic process-group spawn request consumed by coder and verifier crates (`DD-2`, `DD-48-3`, `DD-62-3`).
+/// Generic process-group spawn request consumed by coder and verifier crates (`DD-2`, `DD-48-3`, `DD-62-3`, `DD-44-04`).
 pub struct SpawnJobRequest {
     /// Optional caller-precomputed `job_id` (validated via [`validate_job_id`]); auto-generated when `None`.
     pub job_id: Option<String>,
@@ -101,6 +105,8 @@ pub struct SpawnJobRequest {
     pub max_runtime: Duration,
     /// Optional sliding inactivity watchdog (`DD-62-3`, `#52`).
     pub idle_timeout: Option<Duration>,
+    /// Optional zero-output first-byte startup watchdog (`DD-44-04`).
+    pub first_byte_timeout: Option<Duration>,
     pub initial_metadata: BTreeMap<String, serde_json::Value>,
     pub line_transform: Option<LineTransform>,
     pub post_exit_hook: Option<PostExitHook>,
@@ -154,6 +160,13 @@ impl SpawnJobRequest {
                 return Err(SplitFlowError::ContractViolation(format!(
                     "SpawnJobRequest.idle_timeout ({:?}) must be >= {:?}",
                     idle, MIN_IDLE_TIMEOUT
+                )));
+            }
+        }
+        if let Some(fb) = self.first_byte_timeout {
+            if fb < MIN_FIRST_BYTE_TIMEOUT {
+                return Err(SplitFlowError::ContractViolation(format!(
+                    "SpawnJobRequest.first_byte_timeout ({fb:?}) must be >= {MIN_FIRST_BYTE_TIMEOUT:?}"
                 )));
             }
         }
@@ -409,6 +422,7 @@ impl UnixProcessSupervisor {
         let hook_timeout = self.config.post_exit_hook_timeout();
         let max_runtime = req.max_runtime;
         let idle_timeout = req.idle_timeout;
+        let first_byte_timeout = req.first_byte_timeout;
         let line_transform = req.line_transform;
         let post_exit_hook = req.post_exit_hook;
         let cwd = req.cwd;
@@ -439,6 +453,7 @@ impl UnixProcessSupervisor {
                 notifier,
                 max_runtime,
                 idle_timeout,
+                first_byte_timeout,
                 grace_period,
                 hook_timeout,
                 line_transform,
@@ -547,6 +562,7 @@ struct SuperviseArgs {
     notifier: Arc<dyn NotificationHookAdapter>,
     max_runtime: Duration,
     idle_timeout: Option<Duration>,
+    first_byte_timeout: Option<Duration>,
     grace_period: Duration,
     hook_timeout: Duration,
     line_transform: Option<LineTransform>,
@@ -579,11 +595,17 @@ async fn supervise_job(mut args: SuperviseArgs) {
         }
     };
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum TimeoutKind {
+        FirstByte,
+        Idle(u64),
+        MaxRuntime,
+    }
+
     enum TerminationTrigger {
         NaturalExit,
         Stopped(String),
-        MaxRuntimeTimedOut,
-        IdleTimedOut(u64),
+        TimedOut(TimeoutKind),
     }
 
     let mut child = args.child;
@@ -595,30 +617,34 @@ async fn supervise_job(mut args: SuperviseArgs) {
     let retry_on_failure = args.retry_on_failure;
     let attempt_outcome_hook = args.attempt_outcome_hook;
 
-    let (provisional_status, exit_code) = loop {
-        let need_raw_capture = (retry_on_failure.is_some() && !fallback_candidates.is_empty())
-            || attempt_outcome_hook.is_some();
-        let raw_capture = if need_raw_capture {
-            Some(Arc::new(Mutex::new(VecDeque::with_capacity(
-                MAX_CAPTURED_ATTEMPT_LINES.min(64),
-            ))))
-        } else {
-            None
-        };
+    let (provisional_status, exit_code, final_raw_bytes, final_captured_lines) = loop {
+        let attempt_raw_bytes = Arc::new(AtomicU64::new(0));
+        let first_byte_notify = Arc::new(tokio::sync::Notify::new());
+        let raw_capture = Arc::new(Mutex::new(VecDeque::with_capacity(
+            MAX_CAPTURED_ATTEMPT_LINES.min(64),
+        )));
 
         let mut stdout_task = stdout.take().map(|pipe| {
             let writer = log_writer.clone();
             let transform = args.line_transform.clone();
-            let capture = raw_capture.clone();
+            let capture = Some(Arc::clone(&raw_capture));
             let tracker = Arc::clone(&args.activity);
-            tokio::spawn(async move { pump_stream(pipe, writer, transform, capture, tracker).await })
+            let byte_counter = Arc::clone(&attempt_raw_bytes);
+            let notify = Arc::clone(&first_byte_notify);
+            tokio::spawn(async move {
+                pump_stream(pipe, writer, transform, capture, tracker, byte_counter, notify).await
+            })
         });
         let mut stderr_task = stderr.take().map(|pipe| {
             let writer = log_writer.clone();
             let transform = args.line_transform.clone();
-            let capture = raw_capture.clone();
+            let capture = Some(Arc::clone(&raw_capture));
             let tracker = Arc::clone(&args.activity);
-            tokio::spawn(async move { pump_stream(pipe, writer, transform, capture, tracker).await })
+            let byte_counter = Arc::clone(&attempt_raw_bytes);
+            let notify = Arc::clone(&first_byte_notify);
+            tokio::spawn(async move {
+                pump_stream(pipe, writer, transform, capture, tracker, byte_counter, notify).await
+            })
         });
 
         let leader_rx = spawn_leader_wnowait_waiter(pgid);
@@ -635,21 +661,65 @@ async fn supervise_job(mut args: SuperviseArgs) {
         };
         tokio::pin!(idle_fut);
 
+        let first_byte_deadline = args.first_byte_timeout.and_then(|fb| {
+            let dl = Instant::now() + fb;
+            if dl < overall_deadline {
+                Some((dl, fb))
+            } else {
+                None
+            }
+        });
+        let mut first_byte_armed = first_byte_deadline.is_some();
+
         let mut leader_exited = false;
 
-        let trigger = tokio::select! {
-            _ = &mut leader_rx => {
-                leader_exited = true;
-                TerminationTrigger::NaturalExit
+        let trigger = loop {
+            let notified = first_byte_notify.notified();
+            if first_byte_armed && attempt_raw_bytes.load(Ordering::Acquire) > 0 {
+                first_byte_armed = false;
             }
-            _ = &mut timeout_sleep => TerminationTrigger::MaxRuntimeTimedOut,
-            idle_secs = &mut idle_fut => TerminationTrigger::IdleTimedOut(idle_secs),
-            maybe_reason = args.stop_rx.recv() => {
-                TerminationTrigger::Stopped(maybe_reason.unwrap_or_default())
+            let active_fb = if first_byte_armed {
+                first_byte_deadline.map(|(dl, _)| dl)
+            } else {
+                None
+            };
+
+            tokio::select! {
+                _ = &mut leader_rx => {
+                    leader_exited = true;
+                    break TerminationTrigger::NaturalExit;
+                }
+                _ = &mut timeout_sleep => {
+                    break TerminationTrigger::TimedOut(TimeoutKind::MaxRuntime);
+                }
+                idle_secs = &mut idle_fut => {
+                    break TerminationTrigger::TimedOut(TimeoutKind::Idle(idle_secs));
+                }
+                _ = async {
+                    match active_fb {
+                        Some(dl) => tokio::time::sleep_until(dl).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    if attempt_raw_bytes.load(Ordering::Acquire) == 0 {
+                        break TerminationTrigger::TimedOut(TimeoutKind::FirstByte);
+                    }
+                    first_byte_armed = false;
+                }
+                _ = notified, if first_byte_armed => {
+                    first_byte_armed = false;
+                }
+                maybe_reason = args.stop_rx.recv() => {
+                    break TerminationTrigger::Stopped(maybe_reason.unwrap_or_default());
+                }
             }
         };
 
         let is_natural_exit = matches!(trigger, TerminationTrigger::NaturalExit);
+        let timeout_kind = match &trigger {
+            TerminationTrigger::TimedOut(kind) => Some(*kind),
+            _ => None,
+        };
 
         let mut provisional_status = match trigger {
             TerminationTrigger::NaturalExit => {
@@ -678,32 +748,7 @@ async fn supervise_job(mut args: SuperviseArgs) {
                 .await;
                 JobStatus::Stopped
             }
-            TerminationTrigger::MaxRuntimeTimedOut => {
-                args.snapshot
-                    .metadata
-                    .insert("timeout_reason".into(), json!("max_runtime"));
-                terminate_process_group(
-                    &args.handle.lifecycle,
-                    pgid,
-                    args.grace_period,
-                    &mut leader_exited,
-                    leader_rx.as_mut(),
-                )
-                .await;
-                JobStatus::TimedOut
-            }
-            TerminationTrigger::IdleTimedOut(idle_secs) => {
-                args.snapshot
-                    .metadata
-                    .insert("timeout_reason".into(), json!("idle_timeout"));
-                args.snapshot
-                    .metadata
-                    .insert("idle_elapsed_seconds".into(), json!(idle_secs));
-                if let Some(idle_cfg) = args.idle_timeout {
-                    args.snapshot
-                        .metadata
-                        .insert("idle_timeout_seconds".into(), json!(idle_cfg.as_secs()));
-                }
+            TerminationTrigger::TimedOut(_) => {
                 terminate_process_group(
                     &args.handle.lifecycle,
                     pgid,
@@ -761,11 +806,8 @@ async fn supervise_job(mut args: SuperviseArgs) {
             let _ = guard.flush().await;
         }
 
-        let captured_lines: Vec<String> = if let Some(ref capture) = raw_capture {
-            capture.lock().await.iter().cloned().collect()
-        } else {
-            Vec::new()
-        };
+        let attempt_bytes = attempt_raw_bytes.load(Ordering::Acquire);
+        let captured_lines: Vec<String> = raw_capture.lock().await.iter().cloned().collect();
 
         if is_natural_exit {
             if provisional_status == JobStatus::Succeeded {
@@ -779,7 +821,7 @@ async fn supervise_job(mut args: SuperviseArgs) {
                             .metadata
                             .insert("stop_reason".into(), json!(reason));
                     }
-                    break (JobStatus::Stopped, exit_code);
+                    break (JobStatus::Stopped, exit_code, attempt_bytes, captured_lines);
                 }
 
                 let is_quota = retry_on_failure
@@ -873,14 +915,14 @@ async fn supervise_job(mut args: SuperviseArgs) {
                                         "spawn_error".into(),
                                         json!("fallback child had no valid i32 OS PID"),
                                     );
-                                    break (JobStatus::Failed, None);
+                                    break (JobStatus::Failed, None, attempt_bytes, captured_lines);
                                 }
                             }
                             Err(err) => {
                                 args.snapshot
                                     .metadata
                                     .insert("spawn_error".into(), json!(err.to_string()));
-                                break (JobStatus::Failed, None);
+                                break (JobStatus::Failed, None, attempt_bytes, captured_lines);
                             }
                         }
                     }
@@ -888,10 +930,47 @@ async fn supervise_job(mut args: SuperviseArgs) {
             }
         }
 
-        break (provisional_status, exit_code);
+        if let Some(kind) = timeout_kind {
+            match kind {
+                TimeoutKind::FirstByte => {
+                    args.snapshot
+                        .metadata
+                        .insert("timeout_reason".into(), json!("first_byte_timeout"));
+                    if let Some((_, fb)) = first_byte_deadline {
+                        args.snapshot.metadata.insert(
+                            "first_byte_timeout_ms".into(),
+                            json!(fb.as_millis() as u64),
+                        );
+                        args.snapshot
+                            .metadata
+                            .insert("first_byte_timeout_seconds".into(), json!(fb.as_secs()));
+                    }
+                }
+                TimeoutKind::Idle(idle_secs) => {
+                    args.snapshot
+                        .metadata
+                        .insert("timeout_reason".into(), json!("idle_timeout"));
+                    args.snapshot
+                        .metadata
+                        .insert("idle_elapsed_seconds".into(), json!(idle_secs));
+                    if let Some(idle_cfg) = args.idle_timeout {
+                        args.snapshot
+                            .metadata
+                            .insert("idle_timeout_seconds".into(), json!(idle_cfg.as_secs()));
+                    }
+                }
+                TimeoutKind::MaxRuntime => {
+                    args.snapshot
+                        .metadata
+                        .insert("timeout_reason".into(), json!("max_runtime"));
+                }
+            }
+        }
+
+        break (provisional_status, exit_code, attempt_bytes, captured_lines);
     };
 
-    if let Some(writer) = log_writer {
+    if let Some(ref writer) = log_writer {
         let mut guard = writer.lock().await;
         let _ = guard.flush().await;
     }
@@ -899,6 +978,7 @@ async fn supervise_job(mut args: SuperviseArgs) {
     args.activity
         .inject_into_metadata(&mut args.snapshot.metadata);
 
+    // Run optional PostExitHook while job status remains JobStatus::Running (DD-2, DD-44-05).
     let mut final_status = provisional_status;
     if let Some(hook) = args.post_exit_hook {
         let ctx = PostExitContext {
@@ -907,6 +987,8 @@ async fn supervise_job(mut args: SuperviseArgs) {
             provisional_status,
             exit_code,
             metadata: args.snapshot.metadata.clone(),
+            raw_output_bytes: final_raw_bytes,
+            captured_raw_lines: final_captured_lines,
         };
 
         let outcome = match tokio::time::timeout(args.hook_timeout, hook(ctx)).await {
@@ -923,6 +1005,19 @@ async fn supervise_job(mut args: SuperviseArgs) {
             }
         };
 
+        if !outcome.append_log_lines.is_empty() {
+            if let Some(ref writer) = log_writer {
+                let mut guard = writer.lock().await;
+                for line in &outcome.append_log_lines {
+                    let mut buf = line.trim_end_matches(['\r', '\n']).to_owned();
+                    buf.push('\n');
+                    let _ = guard.write_all(buf.as_bytes()).await;
+                }
+                let _ = guard.flush().await;
+            }
+        }
+
+        // Monotonic status rule: PostExitHook can only downgrade Succeeded -> Failed.
         if provisional_status == JobStatus::Succeeded && outcome.override_failed {
             final_status = JobStatus::Failed;
         }
@@ -938,6 +1033,11 @@ async fn supervise_job(mut args: SuperviseArgs) {
         for (k, v) in outcome.extra_metadata {
             args.snapshot.metadata.insert(k, v);
         }
+    }
+
+    if let Some(writer) = log_writer {
+        let mut guard = writer.lock().await;
+        let _ = guard.flush().await;
     }
 
     args.snapshot.status = final_status;
@@ -1207,13 +1307,16 @@ fn record_fallback_metadata(
 }
 
 /// Chunk-bounded (`64 KiB`) pipe reader with atomic raw-byte activity tracking (`DD-62-3`),
-/// lossy UTF-8 decoding, bounded raw-line capture, and optional `line_transform` (`DD-4`, `DD-48-3`).
+/// per-attempt first-byte accounting (`DD-44-04`), lossy UTF-8 decoding, bounded raw-line capture,
+/// and optional `line_transform` (`DD-4`, `DD-48-3`).
 async fn pump_stream<R: AsyncRead + Unpin>(
     reader: R,
     writer: Option<Arc<Mutex<tokio::fs::File>>>,
     transform: Option<LineTransform>,
     raw_capture: Option<Arc<Mutex<VecDeque<String>>>>,
     activity: Arc<ActivityTracker>,
+    byte_counter: Arc<AtomicU64>,
+    first_byte_notify: Arc<tokio::sync::Notify>,
 ) {
     let mut buf_reader = BufReader::new(reader);
     let mut chunk = Vec::with_capacity(4096);
@@ -1239,18 +1342,30 @@ async fn pump_stream<R: AsyncRead + Unpin>(
             let remaining_cap = MAX_LINE_CHUNK_BYTES - chunk.len();
             let slice = &available[..available.len().min(remaining_cap)];
 
-            if let Some(pos) = slice.iter().position(|&b| b == b'\n') {
+            let consumed = if let Some(pos) = slice.iter().position(|&b| b == b'\n') {
                 chunk.extend_from_slice(&slice[..=pos]);
                 let consume = pos + 1;
                 buf_reader.consume(consume);
                 activity.record_bytes(consume);
                 saw_newline = true;
-                break;
+                consume
             } else {
                 let len = slice.len();
                 chunk.extend_from_slice(slice);
                 buf_reader.consume(len);
                 activity.record_bytes(len);
+                len
+            };
+
+            if consumed > 0 {
+                let prev = byte_counter.fetch_add(consumed as u64, Ordering::AcqRel);
+                if prev == 0 {
+                    first_byte_notify.notify_one();
+                }
+            }
+
+            if saw_newline {
+                break;
             }
         }
 
