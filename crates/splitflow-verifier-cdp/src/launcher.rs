@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Read;
 use std::net::TcpListener;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -14,18 +16,63 @@ use url::Url;
 
 use uuid::Uuid;
 
-use crate::cdp_client::{format_screenshot_filename, CdpSession};
+use crate::cdp_client::{
+    format_screenshot_filename, verify_cdp_ws_loopback_url, verify_cdp_ws_loopback_url_str,
+    CdpSession,
+};
 use crate::config::{
     resolve_effective_headless, resolve_effective_instances, validate_desktop_start_command,
     validate_route_entry, validate_target_url_or_entry, verify_loopback_url, CdpVerifierConfig,
     DEFAULT_DRAG_DURATION_MS, DEFAULT_DRAG_STEPS_COUNT, DEFAULT_HOVER_DURATION_MS,
     DEFAULT_STEP_TIMEOUT_MS,
 };
-use crate::process_guard::ProcessGroupGuard;
+use crate::process_guard::{CdpGracefulShutdown, ProcessGroupGuard};
 use crate::supervisor::ProbeJobLayout;
 use crate::tauri_driver::TauriDriverSession;
 
 const READINESS_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Chromium / Electron `DevToolsActivePort` handshake filename inside `--user-data-dir` (`DD-51-01`).
+pub const DEVTOOLS_ACTIVE_PORT_FILENAME: &str = "DevToolsActivePort";
+
+/// Hard upper bound (`4096` bytes) when reading `<profile_dir>/DevToolsActivePort` (`DD-51-01`).
+pub const MAX_DEVTOOLS_ACTIVE_PORT_BYTES: u64 = 4096;
+
+/// Validated port and browser-level WebSocket endpoint parsed from `DevToolsActivePort` (`DD-51-01`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DevToolsActivePortEndpoint {
+    pub port: u16,
+    pub browser_ws_path: String,
+    pub browser_ws_url: Url,
+}
+
+/// Port and endpoint negotiation strategy for CDP hosts (`DD-51-02`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CdpPortNegotiation {
+    /// Direct attach to an externally running loopback CDP endpoint (no `ProcessGroupGuard` spawned).
+    DirectAttach {
+        cdp_port: u16,
+        direct_ws_url: Option<Url>,
+    },
+    /// Default zero-TOCTOU mode (`--remote-debugging-port=0`): discover port via `<profile_dir>/DevToolsActivePort`.
+    AtomicDevToolsActivePort {
+        profile_dir: PathBuf,
+    },
+    /// Backward-compatible custom command mode (`{cdp_port}` placeholder or explicit fixed `--remote-debugging-port=<1..=65535>`).
+    CompatibleFallback {
+        profile_dir: PathBuf,
+        fallback_port: u16,
+    },
+}
+
+/// Prepared launch specification for a managed Electron CDP host instance (`DD-51-02`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ElectronLaunchPlan {
+    pub program: String,
+    pub args: Vec<String>,
+    pub extra_env: Vec<(&'static str, String)>,
+    pub negotiation: CdpPortNegotiation,
+}
 
 /// Result returned by a single runtime-specific probe execution (`DD-2`, `DD-39-2`).
 #[derive(Debug, Default)]
@@ -232,6 +279,550 @@ fn verify_tauri_http_or_loopback(url: &Url) -> SplitFlowResult<()> {
     verify_loopback_url(url, &["http", "https"])
 }
 
+/// Prepare an isolated temporary `--user-data-dir` for a CDP probe instance, rejecting symlinks
+/// and purging any stale `DevToolsActivePort` entry prior to spawning (`DD-51-01`).
+pub fn prepare_isolated_cdp_profile_dir(profile_dir: &Path) -> SplitFlowResult<PathBuf> {
+    if !profile_dir.is_absolute() {
+        return Err(SplitFlowError::ContractViolation(format!(
+            "CDP profile_dir '{}' must be an absolute path",
+            profile_dir.display()
+        )));
+    }
+
+    match fs::symlink_metadata(profile_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(SplitFlowError::ProcessSupervision(format!(
+                    "refusing symlink CDP profile_dir '{}'",
+                    profile_dir.display()
+                )));
+            }
+            if !meta.is_dir() {
+                return Err(SplitFlowError::ProcessSupervision(format!(
+                    "CDP profile_dir '{}' is not a directory",
+                    profile_dir.display()
+                )));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+                let mut builder = fs::DirBuilder::new();
+                builder.recursive(true).mode(0o700);
+                builder.create(profile_dir)?;
+                fs::set_permissions(profile_dir, fs::Permissions::from_mode(0o700))?;
+            }
+            #[cfg(not(unix))]
+            {
+                fs::create_dir_all(profile_dir)?;
+            }
+        }
+        Err(err) => return Err(SplitFlowError::Io(err)),
+    }
+
+    let active_port_path = profile_dir.join(DEVTOOLS_ACTIVE_PORT_FILENAME);
+    match fs::symlink_metadata(&active_port_path) {
+        Ok(meta) => {
+            if !meta.file_type().is_symlink() && meta.is_dir() {
+                fs::remove_dir_all(&active_port_path)?;
+            } else {
+                fs::remove_file(&active_port_path)?;
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(SplitFlowError::Io(err)),
+    }
+
+    Ok(active_port_path)
+}
+
+/// Strictly parse `<profile_dir>/DevToolsActivePort` contents (`line 1 = port in 1..=65535`,
+/// `line 2 = /devtools/...` browser WebSocket path) and synthesize `ws://127.0.0.1:<port><path>` (`DD-51-01`).
+pub fn parse_devtools_active_port(raw: &str) -> SplitFlowResult<DevToolsActivePortEndpoint> {
+    if raw.is_empty() {
+        return Err(SplitFlowError::Verifier(
+            "DevToolsActivePort is empty".into(),
+        ));
+    }
+    if raw
+        .chars()
+        .any(|c| c == '\0' || (c.is_control() && c != '\r' && c != '\n'))
+    {
+        return Err(SplitFlowError::Verifier(
+            "DevToolsActivePort contains forbidden NUL or control characters".into(),
+        ));
+    }
+
+    let lines: Vec<&str> = raw
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .collect();
+    if lines.len() < 2 {
+        return Err(SplitFlowError::Verifier(
+            "DevToolsActivePort is truncated (expected port line and browser WebSocket path line)"
+                .into(),
+        ));
+    }
+    if lines[2..].iter().any(|extra| !extra.is_empty()) {
+        return Err(SplitFlowError::Verifier(
+            "DevToolsActivePort contains unexpected trailing non-empty lines".into(),
+        ));
+    }
+
+    let port_line = lines[0];
+    if port_line.is_empty() || !port_line.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(SplitFlowError::Verifier(format!(
+            "DevToolsActivePort has invalid non-digit port line '{port_line}'"
+        )));
+    }
+    let port = port_line.parse::<u16>().map_err(|err| {
+        SplitFlowError::Verifier(format!(
+            "DevToolsActivePort port '{port_line}' is out of 1..=65535 range: {err}"
+        ))
+    })?;
+    if port == 0 {
+        return Err(SplitFlowError::Verifier(
+            "DevToolsActivePort port must be in 1..=65535, got 0".into(),
+        ));
+    }
+
+    let ws_path = lines[1];
+    if ws_path.is_empty() || !ws_path.starts_with('/') || ws_path.starts_with("//") {
+        return Err(SplitFlowError::Verifier(format!(
+            "DevToolsActivePort browser WebSocket path '{ws_path}' must start with a single '/'"
+        )));
+    }
+    if ws_path.contains('\\')
+        || ws_path.contains('?')
+        || ws_path.contains('#')
+        || ws_path.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(SplitFlowError::Verifier(format!(
+            "DevToolsActivePort browser WebSocket path '{ws_path}' contains forbidden characters"
+        )));
+    }
+    if ws_path.split('/').any(|seg| seg == ".." || seg == ".") {
+        return Err(SplitFlowError::Verifier(format!(
+            "DevToolsActivePort browser WebSocket path '{ws_path}' contains path traversal segment"
+        )));
+    }
+
+    let raw_ws = format!("ws://127.0.0.1:{port}{ws_path}");
+    let (browser_ws_url, _) = verify_cdp_ws_loopback_url_str(&raw_ws, Some(port))?;
+    if browser_ws_url.path() != ws_path {
+        return Err(SplitFlowError::Verifier(format!(
+            "DevToolsActivePort browser WebSocket path '{ws_path}' changed under URL normalization"
+        )));
+    }
+
+    Ok(DevToolsActivePortEndpoint {
+        port,
+        browser_ws_path: ws_path.to_string(),
+        browser_ws_url,
+    })
+}
+
+/// Safely read and parse `<profile_dir>/DevToolsActivePort` without following symlinks (`DD-51-01`).
+///
+/// - Returns `Ok(None)` when `DevToolsActivePort` does not yet exist.
+/// - Returns non-retryable `Err(SplitFlowError::ProcessSupervision(_))` if the target is a symlink,
+///   non-regular file (e.g. directory/FIFO), or exceeds [`MAX_DEVTOOLS_ACTIVE_PORT_BYTES`].
+/// - Returns retryable `Err(SplitFlowError::Verifier(_))` / `Err(SplitFlowError::ContractViolation(_))`
+///   on partial/corrupt UTF-8 or malformed content.
+pub fn read_devtools_active_port(
+    profile_dir: &Path,
+) -> SplitFlowResult<Option<DevToolsActivePortEndpoint>> {
+    let target = profile_dir.join(DEVTOOLS_ACTIVE_PORT_FILENAME);
+    let meta = match fs::symlink_metadata(&target) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(SplitFlowError::Io(err)),
+    };
+
+    if meta.file_type().is_symlink() {
+        return Err(SplitFlowError::ProcessSupervision(format!(
+            "refusing symlink DevToolsActivePort at '{}'",
+            target.display()
+        )));
+    }
+    if !meta.is_file() {
+        return Err(SplitFlowError::ProcessSupervision(format!(
+            "DevToolsActivePort at '{}' is not a regular file",
+            target.display()
+        )));
+    }
+    if meta.len() > MAX_DEVTOOLS_ACTIVE_PORT_BYTES {
+        return Err(SplitFlowError::ProcessSupervision(format!(
+            "DevToolsActivePort at '{}' exceeds {} bytes ({} bytes)",
+            target.display(),
+            MAX_DEVTOOLS_ACTIVE_PORT_BYTES,
+            meta.len()
+        )));
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+
+    let file = match opts.open(&target) {
+        Ok(f) => f,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            #[cfg(unix)]
+            if let Some(raw_os) = err.raw_os_error() {
+                if raw_os == libc::ELOOP {
+                    return Err(SplitFlowError::ProcessSupervision(format!(
+                        "refusing symlink DevToolsActivePort at '{}': {err}",
+                        target.display()
+                    )));
+                }
+                #[cfg(target_os = "macos")]
+                if raw_os == libc::EFTYPE {
+                    return Err(SplitFlowError::ProcessSupervision(format!(
+                        "refusing symlink DevToolsActivePort at '{}': {err}",
+                        target.display()
+                    )));
+                }
+            }
+            return Err(SplitFlowError::Io(err));
+        }
+    };
+
+    let fd_meta = file.metadata()?;
+    if !fd_meta.is_file() {
+        return Err(SplitFlowError::ProcessSupervision(format!(
+            "opened DevToolsActivePort at '{}' is not a regular file",
+            target.display()
+        )));
+    }
+    if fd_meta.len() > MAX_DEVTOOLS_ACTIVE_PORT_BYTES {
+        return Err(SplitFlowError::ProcessSupervision(format!(
+            "opened DevToolsActivePort at '{}' exceeds {} bytes ({} bytes)",
+            target.display(),
+            MAX_DEVTOOLS_ACTIVE_PORT_BYTES,
+            fd_meta.len()
+        )));
+    }
+
+    let mut buf = Vec::with_capacity(fd_meta.len() as usize);
+    file.take(MAX_DEVTOOLS_ACTIVE_PORT_BYTES + 1)
+        .read_to_end(&mut buf)?;
+    if buf.len() as u64 > MAX_DEVTOOLS_ACTIVE_PORT_BYTES {
+        return Err(SplitFlowError::ProcessSupervision(format!(
+            "DevToolsActivePort at '{}' grew beyond {} bytes during read",
+            target.display(),
+            MAX_DEVTOOLS_ACTIVE_PORT_BYTES
+        )));
+    }
+
+    let text = std::str::from_utf8(&buf).map_err(|err| {
+        SplitFlowError::Verifier(format!("DevToolsActivePort contains invalid UTF-8: {err}"))
+    })?;
+    parse_devtools_active_port(text).map(Some)
+}
+
+/// Build the launch plan and [`CdpPortNegotiation`] mode for a managed Electron probe instance,
+/// defaulting to `--remote-debugging-port=0` (`AtomicDevToolsActivePort`) while preserving
+/// `{cdp_port}` template and explicit fixed-port compatibility (`DD-51-02`).
+pub fn prepare_electron_launch_plan(
+    start_command: Option<&[String]>,
+    resolved_electron_bin: Option<&Path>,
+    target_url_or_entry: Option<&str>,
+    profile_dir: &Path,
+    inst_idx: u8,
+    effective_instances: u8,
+) -> SplitFlowResult<ElectronLaunchPlan> {
+    if !profile_dir.is_absolute() {
+        return Err(SplitFlowError::ContractViolation(format!(
+            "Electron profile_dir '{}' must be an absolute path",
+            profile_dir.display()
+        )));
+    }
+
+    let Some(cmd) = start_command else {
+        // Branch E-1: Default managed Electron binary with kernel-atomic port 0.
+        let electron_bin = resolved_electron_bin.ok_or_else(|| {
+            SplitFlowError::Verifier(
+                "Electron binary not found (set config.electron_bin or install node_modules/.bin/electron)"
+                    .into(),
+            )
+        })?;
+        let entry = target_url_or_entry.unwrap_or(".").to_string();
+        let args = vec![
+            entry,
+            "--remote-debugging-address=127.0.0.1".into(),
+            "--remote-debugging-port=0".into(),
+            format!("--user-data-dir={}", profile_dir.display()),
+        ];
+        return Ok(ElectronLaunchPlan {
+            program: electron_bin.to_string_lossy().to_string(),
+            args,
+            extra_env: Vec::new(),
+            negotiation: CdpPortNegotiation::AtomicDevToolsActivePort {
+                profile_dir: profile_dir.to_path_buf(),
+            },
+        });
+    };
+
+    validate_desktop_start_command(cmd, AppRuntimeKind::Electron)?;
+    if cmd[0].contains("{cdp_port}")
+        || cmd[0].contains("{user_data_dir}")
+        || cmd[0].contains("{profile_dir}")
+    {
+        return Err(SplitFlowError::ContractViolation(format!(
+            "Electron start_command executable '{}' must not contain template placeholders",
+            cmd[0]
+        )));
+    }
+
+    let raw_args = &cmd[1..];
+    let has_cdp_port_placeholder = raw_args.iter().any(|a| a.contains("{cdp_port}"));
+    let has_chromium_debug_flag = raw_args
+        .iter()
+        .any(|a| a.starts_with("--remote-debugging-"));
+
+    let mut raw_debug_addresses: Vec<String> = Vec::new();
+    let mut raw_user_data_dirs: Vec<String> = Vec::new();
+    let mut raw_debug_port: Option<String> = None;
+
+    let mut idx = 0usize;
+    while idx < raw_args.len() {
+        let arg = &raw_args[idx];
+        if arg == "--remote-debugging-address" {
+            let Some(val) = raw_args.get(idx + 1).filter(|v| !v.is_empty()) else {
+                return Err(SplitFlowError::ContractViolation(
+                    "dangling '--remote-debugging-address' flag missing value in Electron start_command"
+                        .into(),
+                ));
+            };
+            raw_debug_addresses.push(val.clone());
+            idx += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--remote-debugging-address=") {
+            if val.is_empty() {
+                return Err(SplitFlowError::ContractViolation(
+                    "empty '--remote-debugging-address=' value in Electron start_command".into(),
+                ));
+            }
+            raw_debug_addresses.push(val.to_string());
+            idx += 1;
+            continue;
+        }
+        if arg == "--user-data-dir" {
+            let Some(val) = raw_args.get(idx + 1).filter(|v| !v.is_empty()) else {
+                return Err(SplitFlowError::ContractViolation(
+                    "dangling '--user-data-dir' flag missing value in Electron start_command".into(),
+                ));
+            };
+            raw_user_data_dirs.push(val.clone());
+            idx += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--user-data-dir=") {
+            if val.is_empty() {
+                return Err(SplitFlowError::ContractViolation(
+                    "empty '--user-data-dir=' value in Electron start_command".into(),
+                ));
+            }
+            raw_user_data_dirs.push(val.to_string());
+            idx += 1;
+            continue;
+        }
+        if arg == "--remote-debugging-port" {
+            let Some(val) = raw_args.get(idx + 1).filter(|v| !v.is_empty()) else {
+                return Err(SplitFlowError::ContractViolation(
+                    "dangling '--remote-debugging-port' flag missing value in Electron start_command"
+                        .into(),
+                ));
+            };
+            if let Some(prev) = &raw_debug_port {
+                if prev != val {
+                    return Err(SplitFlowError::ContractViolation(format!(
+                        "conflicting '--remote-debugging-port' values ('{prev}' vs '{val}') in Electron start_command"
+                    )));
+                }
+            }
+            raw_debug_port = Some(val.clone());
+            idx += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--remote-debugging-port=") {
+            if val.is_empty() {
+                return Err(SplitFlowError::ContractViolation(
+                    "empty '--remote-debugging-port=' value in Electron start_command".into(),
+                ));
+            }
+            if let Some(prev) = &raw_debug_port {
+                if prev != val {
+                    return Err(SplitFlowError::ContractViolation(format!(
+                        "conflicting '--remote-debugging-port' values ('{prev}' vs '{val}') in Electron start_command"
+                    )));
+                }
+            }
+            raw_debug_port = Some(val.to_string());
+            idx += 1;
+            continue;
+        }
+        idx += 1;
+    }
+
+    for addr in &raw_debug_addresses {
+        if addr != "127.0.0.1" {
+            return Err(SplitFlowError::ContractViolation(format!(
+                "Electron '--remote-debugging-address' must be '127.0.0.1', got '{addr}'"
+            )));
+        }
+    }
+
+    let profile_str = profile_dir.to_string_lossy().to_string();
+
+    if has_cdp_port_placeholder {
+        // Branch E-3 / E-5: {cdp_port} compatibility template.
+        if let Some(port_flag_val) = &raw_debug_port {
+            if port_flag_val != "{cdp_port}" {
+                return Err(SplitFlowError::ContractViolation(format!(
+                    "Electron start_command cannot combine '{{cdp_port}}' placeholder with explicit '--remote-debugging-port={port_flag_val}'"
+                )));
+            }
+        }
+        let fallback_port = allocate_ephemeral_loopback_port()?;
+        let port_str = fallback_port.to_string();
+
+        let mut args: Vec<String> = raw_args
+            .iter()
+            .map(|a| {
+                a.replace("{cdp_port}", &port_str)
+                    .replace("{user_data_dir}", &profile_str)
+                    .replace("{profile_dir}", &profile_str)
+            })
+            .collect();
+
+        for dir_val in &raw_user_data_dirs {
+            let expanded = dir_val
+                .replace("{cdp_port}", &port_str)
+                .replace("{user_data_dir}", &profile_str)
+                .replace("{profile_dir}", &profile_str);
+            if Path::new(&expanded) != profile_dir {
+                return Err(SplitFlowError::ContractViolation(format!(
+                    "Electron '--user-data-dir={expanded}' must match isolated instance profile_dir '{}' (instance #{inst_idx})",
+                    profile_dir.display()
+                )));
+            }
+        }
+
+        if has_chromium_debug_flag {
+            if raw_debug_addresses.is_empty() {
+                args.push("--remote-debugging-address=127.0.0.1".into());
+            }
+            if raw_user_data_dirs.is_empty() {
+                args.push(format!("--user-data-dir={}", profile_dir.display()));
+            }
+        }
+
+        return Ok(ElectronLaunchPlan {
+            program: cmd[0].clone(),
+            args,
+            extra_env: vec![("SPLITFLOW_CDP_PORT", port_str)],
+            negotiation: CdpPortNegotiation::CompatibleFallback {
+                profile_dir: profile_dir.to_path_buf(),
+                fallback_port,
+            },
+        });
+    }
+
+    let mut args: Vec<String> = raw_args
+        .iter()
+        .map(|a| {
+            a.replace("{user_data_dir}", &profile_str)
+                .replace("{profile_dir}", &profile_str)
+        })
+        .collect();
+
+    for dir_val in &raw_user_data_dirs {
+        let expanded = dir_val
+            .replace("{user_data_dir}", &profile_str)
+            .replace("{profile_dir}", &profile_str);
+        if Path::new(&expanded) != profile_dir {
+            return Err(SplitFlowError::ContractViolation(format!(
+                "Electron '--user-data-dir={expanded}' must match isolated instance profile_dir '{}' (instance #{inst_idx})",
+                profile_dir.display()
+            )));
+        }
+    }
+
+    if let Some(port_flag_val) = raw_debug_port {
+        if port_flag_val.is_empty() || !port_flag_val.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(SplitFlowError::ContractViolation(format!(
+                "invalid Electron '--remote-debugging-port={port_flag_val}' (expected integer 0..=65535)"
+            )));
+        }
+        let parsed_port = port_flag_val.parse::<u16>().map_err(|err| {
+            SplitFlowError::ContractViolation(format!(
+                "invalid Electron '--remote-debugging-port={port_flag_val}': {err}"
+            ))
+        })?;
+
+        if raw_debug_addresses.is_empty() {
+            args.push("--remote-debugging-address=127.0.0.1".into());
+        }
+        if raw_user_data_dirs.is_empty() {
+            args.push(format!("--user-data-dir={}", profile_dir.display()));
+        }
+
+        if parsed_port == 0 {
+            // Branch E-2 (explicit 0): Atomic DevToolsActivePort negotiation.
+            return Ok(ElectronLaunchPlan {
+                program: cmd[0].clone(),
+                args,
+                extra_env: Vec::new(),
+                negotiation: CdpPortNegotiation::AtomicDevToolsActivePort {
+                    profile_dir: profile_dir.to_path_buf(),
+                },
+            });
+        }
+
+        // Branch E-4: Explicit fixed non-zero port.
+        if effective_instances > 1 {
+            return Err(SplitFlowError::ContractViolation(format!(
+                "Electron start_command hardcoded '--remote-debugging-port={parsed_port}' cannot be used with instances={effective_instances}; use '{{cdp_port}}' or omit '--remote-debugging-port'"
+            )));
+        }
+        return Ok(ElectronLaunchPlan {
+            program: cmd[0].clone(),
+            args,
+            extra_env: vec![("SPLITFLOW_CDP_PORT", parsed_port.to_string())],
+            negotiation: CdpPortNegotiation::CompatibleFallback {
+                profile_dir: profile_dir.to_path_buf(),
+                fallback_port: parsed_port,
+            },
+        });
+    }
+
+    // Branch E-2 (default custom Electron wrapper): upgrade to zero-TOCTOU port 0 + isolated profile.
+    if raw_debug_addresses.is_empty() {
+        args.push("--remote-debugging-address=127.0.0.1".into());
+    }
+    args.push("--remote-debugging-port=0".into());
+    if raw_user_data_dirs.is_empty() {
+        args.push(format!("--user-data-dir={}", profile_dir.display()));
+    }
+
+    Ok(ElectronLaunchPlan {
+        program: cmd[0].clone(),
+        args,
+        extra_env: Vec::new(),
+        negotiation: CdpPortNegotiation::AtomicDevToolsActivePort {
+            profile_dir: profile_dir.to_path_buf(),
+        },
+    })
+}
+
 /// Allocate an available ephemeral TCP port on `127.0.0.1`.
 pub fn allocate_ephemeral_loopback_port() -> SplitFlowResult<u16> {
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
@@ -342,8 +933,10 @@ pub async fn run_probe_for_runtime(
 }
 
 struct CdpInstanceSession {
-    session: CdpSession,
+    session: Arc<CdpSession>,
     cdp_port: u16,
+    browser_ws_url: Option<Url>,
+    host_guard_idx: Option<usize>,
     base_url: Url,
     checked_nav_idx: usize,
 }
@@ -597,7 +1190,7 @@ async fn run_electron_probe(
     let step_timeout = Duration::from_secs(spec.timeout_seconds);
     let http_client = build_loopback_http_client()?;
 
-    let mut instance_targets: Vec<(u16, Option<Url>, Option<usize>)> =
+    let mut instance_targets: Vec<(CdpPortNegotiation, Option<usize>)> =
         Vec::with_capacity(usize::from(effective_instances));
     let mut guard_indices: Vec<(&str, usize)> = Vec::new();
 
@@ -614,51 +1207,54 @@ async fn run_electron_probe(
             ));
         }
         let raw = target_url_or_entry.as_deref().unwrap();
-        let parsed = Url::parse(raw).map_err(|err| {
-            SplitFlowError::ContractViolation(format!("invalid Electron CDP target '{raw}': {err}"))
-        })?;
-        verify_loopback_url(&parsed, &["http", "https", "ws"])?;
-        let port = parsed.port_or_known_default().ok_or_else(|| {
-            SplitFlowError::ContractViolation(format!(
-                "Electron CDP target '{raw}' must specify an explicit port"
-            ))
-        })?;
-        let direct_ws = if parsed.scheme() == "ws" {
-            Some(parsed)
+        let (port, direct_ws) = if raw.starts_with("ws://") {
+            let (ws_url, ws_port) = verify_cdp_ws_loopback_url_str(raw, None)?;
+            (ws_port, Some(ws_url))
+        } else {
+            let parsed = Url::parse(raw).map_err(|err| {
+                SplitFlowError::ContractViolation(format!(
+                    "invalid Electron CDP target '{raw}': {err}"
+                ))
+            })?;
+            verify_loopback_url(&parsed, &["http", "https"])?;
+            let port = parsed.port_or_known_default().ok_or_else(|| {
+                SplitFlowError::ContractViolation(format!(
+                    "Electron CDP target '{raw}' must specify an explicit port"
+                ))
+            })?;
+            (port, None)
+        };
+        instance_targets.push((
+            CdpPortNegotiation::DirectAttach {
+                cdp_port: port,
+                direct_ws_url: direct_ws,
+            },
+            None,
+        ));
+    } else {
+        // Mode 1B: Spawn real Electron binary per instance with isolated profile & zero-TOCTOU port 0
+        // (or backward-compatible {cdp_port} / fixed-port plan) (`DD-51-01`, `DD-51-02`).
+        let resolved_electron_bin = if start_command.is_none() {
+            config.resolve_electron_bin(canonical_worktree)
         } else {
             None
         };
-        instance_targets.push((port, direct_ws, None));
-    } else {
-        // Mode 1B: Spawn real Electron binary with remote debugging port per instance.
+
         for inst_idx in 0..effective_instances {
-            let cdp_port = allocate_ephemeral_loopback_port()?;
             let profile_dir = layout.instance_profile_dir(inst_idx, effective_instances)?;
+            prepare_isolated_cdp_profile_dir(&profile_dir)?;
             let tmp_dir = layout.instance_tmp_dir(inst_idx, effective_instances)?;
 
-            let (program, mut args) = if let Some(cmd) = &start_command {
-                validate_desktop_start_command(cmd, AppRuntimeKind::Electron)?;
-                (cmd[0].clone(), cmd[1..].to_vec())
-            } else {
-                let electron_bin = config
-                    .resolve_electron_bin(canonical_worktree)
-                    .ok_or_else(|| {
-                        SplitFlowError::Verifier(
-                            "Electron binary not found (set config.electron_bin or install node_modules/.bin/electron)"
-                                .into(),
-                        )
-                    })?;
-                let entry = target_url_or_entry
-                    .clone()
-                    .unwrap_or_else(|| ".".to_string());
-                (electron_bin.to_string_lossy().to_string(), vec![entry])
-            };
+            let plan = prepare_electron_launch_plan(
+                start_command.as_deref(),
+                resolved_electron_bin.as_deref(),
+                target_url_or_entry.as_deref(),
+                &profile_dir,
+                inst_idx,
+                effective_instances,
+            )?;
 
-            args.push("--remote-debugging-address=127.0.0.1".into());
-            args.push(format!("--remote-debugging-port={cdp_port}"));
-            args.push(format!("--user-data-dir={}", profile_dir.display()));
-
-            let env_overrides = vec![
+            let mut env_overrides = vec![
                 ("SPLITFLOW_INSTANCE_INDEX", inst_idx.to_string()),
                 ("SPLITFLOW_DATA_DIR", profile_dir.to_string_lossy().to_string()),
                 (
@@ -667,9 +1263,11 @@ async fn run_electron_probe(
                 ),
                 ("TMPDIR", tmp_dir.to_string_lossy().to_string()),
             ];
+            env_overrides.extend(plan.extra_env);
+
             let guard = ProcessGroupGuard::spawn(
-                &program,
-                &args,
+                &plan.program,
+                &plan.args,
                 canonical_worktree,
                 &env_overrides,
                 &layout.output_log,
@@ -678,19 +1276,18 @@ async fn run_electron_probe(
             guards.push(guard);
             let g_idx = guards.len() - 1;
             guard_indices.push(("Electron host process", g_idx));
-            instance_targets.push((cdp_port, None, Some(g_idx)));
+            instance_targets.push((plan.negotiation, Some(g_idx)));
         }
     }
 
     let mut sessions: Vec<CdpInstanceSession> =
         Vec::with_capacity(usize::from(effective_instances));
 
-    for (cdp_port, direct_ws_url, host_guard_idx) in instance_targets {
-        // Mandatory Electron Anti-Spoofing Gate: poll /json/version and /json/list.
-        let ws_url = match discover_cdp_websocket(
+    for (negotiation, host_guard_idx) in instance_targets {
+        // Mandatory Electron Anti-Spoofing Gate + DevToolsActivePort negotiation (`DD-51-02`).
+        let (cdp_port, ws_url, browser_ws_url) = match negotiate_and_discover_cdp_endpoint(
             &http_client,
-            cdp_port,
-            direct_ws_url,
+            &negotiation,
             true,
             readiness_timeout,
             host_guard_idx,
@@ -699,7 +1296,7 @@ async fn run_electron_probe(
         )
         .await
         {
-            Ok(url) => url,
+            Ok(found) => found,
             Err(err) => {
                 collect_cdp_sessions_telemetry(&sessions, &mut output);
                 output.failure_reason = Some(err.to_string());
@@ -707,14 +1304,38 @@ async fn run_electron_probe(
             }
         };
 
-        let session = match CdpSession::connect(&ws_url, readiness_timeout).await {
-            Ok(s) => s,
+        if let Some(g_idx) = host_guard_idx {
+            if browser_ws_url.is_some() {
+                guards[g_idx].set_cdp_graceful_shutdown(CdpGracefulShutdown {
+                    session: None,
+                    browser_ws_url: browser_ws_url.clone(),
+                    expected_port: cdp_port,
+                });
+            }
+        }
+
+        let session = match CdpSession::connect_with_expected_port(
+            &ws_url,
+            Some(cdp_port),
+            readiness_timeout,
+        )
+        .await
+        {
+            Ok(s) => Arc::new(s),
             Err(err) => {
                 collect_cdp_sessions_telemetry(&sessions, &mut output);
                 output.failure_reason = Some(err.to_string());
                 return Ok(output);
             }
         };
+
+        if let Some(g_idx) = host_guard_idx {
+            guards[g_idx].set_cdp_graceful_shutdown(CdpGracefulShutdown {
+                session: Some(Arc::clone(&session)),
+                browser_ws_url: browser_ws_url.clone(),
+                expected_port: cdp_port,
+            });
+        }
 
         if let Err(err) = session.enable_domains(step_timeout).await {
             collect_cdp_telemetry(&session, &mut output);
@@ -787,6 +1408,8 @@ async fn run_electron_probe(
         sessions.push(CdpInstanceSession {
             session,
             cdp_port,
+            browser_ws_url,
+            host_guard_idx,
             base_url: initial_base_url,
             checked_nav_idx: 0,
         });
@@ -909,20 +1532,16 @@ async fn run_web_probe(
                     "Web direct ws:// CDP attach is only supported for instances=1".into(),
                 ));
             }
-            let parsed = Url::parse(raw).map_err(|err| {
-                SplitFlowError::ContractViolation(format!("invalid Web CDP ws URL '{raw}': {err}"))
-            })?;
-            verify_loopback_url(&parsed, &["ws"])?;
-            Some(parsed)
+            let (parsed, ws_port) = verify_cdp_ws_loopback_url_str(raw, None)?;
+            Some((parsed, ws_port))
         }
         _ => None,
     };
 
     let app_port = allocate_ephemeral_loopback_port()?;
-    let base_url = if let Some(ws_url) = &direct_ws_target {
+    let base_url = if let Some((ws_url, ws_port)) = &direct_ws_target {
         let host = ws_url.host_str().unwrap_or("127.0.0.1");
-        let port = ws_url.port_or_known_default().unwrap_or(app_port);
-        Url::parse(&format!("http://{host}:{port}/")).expect("loopback base URL is valid")
+        Url::parse(&format!("http://{host}:{ws_port}/")).expect("loopback base URL is valid")
     } else if let Some(raw) = &target_url_or_entry {
         let parsed = Url::parse(raw).map_err(|err| {
             SplitFlowError::ContractViolation(format!("invalid Web target URL '{raw}': {err}"))
@@ -979,10 +1598,15 @@ async fn run_web_probe(
     let mut sessions: Vec<CdpInstanceSession> =
         Vec::with_capacity(usize::from(effective_instances));
 
-    if let Some(ws_url) = direct_ws_target {
-        let cdp_port = ws_url.port_or_known_default().unwrap_or(app_port);
-        let session = match CdpSession::connect(&ws_url, readiness_timeout).await {
-            Ok(s) => s,
+    if let Some((ws_url, cdp_port)) = direct_ws_target {
+        let session = match CdpSession::connect_with_expected_port(
+            &ws_url,
+            Some(cdp_port),
+            readiness_timeout,
+        )
+        .await
+        {
+            Ok(s) => Arc::new(s),
             Err(err) => {
                 output.failure_reason = Some(err.to_string());
                 return Ok(output);
@@ -996,6 +1620,8 @@ async fn run_web_probe(
         sessions.push(CdpInstanceSession {
             session,
             cdp_port,
+            browser_ws_url: None,
+            host_guard_idx: None,
             base_url: base_url.clone(),
             checked_nav_idx: 0,
         });
@@ -1007,14 +1633,14 @@ async fn run_web_probe(
             )
         })?;
 
-        let mut browser_targets: Vec<(u16, usize)> =
+        let mut browser_targets: Vec<(CdpPortNegotiation, usize)> =
             Vec::with_capacity(usize::from(effective_instances));
 
         for inst_idx in 0..effective_instances {
-            let cdp_port = allocate_ephemeral_loopback_port()?;
             let profile_dir = layout.instance_profile_dir(inst_idx, effective_instances)?;
+            prepare_isolated_cdp_profile_dir(&profile_dir)?;
             let tmp_dir = layout.instance_tmp_dir(inst_idx, effective_instances)?;
-            let args = build_web_chromium_args(effective_headless, cdp_port, &profile_dir);
+            let args = build_web_chromium_args(effective_headless, 0, &profile_dir);
             let env_overrides = vec![
                 ("SPLITFLOW_INSTANCE_INDEX", inst_idx.to_string()),
                 ("TMPDIR", tmp_dir.to_string_lossy().to_string()),
@@ -1025,7 +1651,7 @@ async fn run_web_probe(
                 canonical_worktree,
                 &env_overrides,
                 &layout.output_log,
-                vec![profile_dir, tmp_dir],
+                vec![profile_dir.clone(), tmp_dir],
             )?;
             guards.push(guard);
             let b_idx = guards.len() - 1;
@@ -1037,14 +1663,16 @@ async fn run_web_probe(
                 },
                 b_idx,
             ));
-            browser_targets.push((cdp_port, b_idx));
+            browser_targets.push((
+                CdpPortNegotiation::AtomicDevToolsActivePort { profile_dir },
+                b_idx,
+            ));
         }
 
-        for (cdp_port, b_idx) in browser_targets {
-            let ws_url = match discover_cdp_websocket(
+        for (negotiation, b_idx) in browser_targets {
+            let (cdp_port, ws_url, browser_ws_url) = match negotiate_and_discover_cdp_endpoint(
                 &http_client,
-                cdp_port,
-                None,
+                &negotiation,
                 false,
                 readiness_timeout,
                 Some(b_idx),
@@ -1053,7 +1681,7 @@ async fn run_web_probe(
             )
             .await
             {
-                Ok(url) => url,
+                Ok(found) => found,
                 Err(err) => {
                     collect_cdp_sessions_telemetry(&sessions, &mut output);
                     output.failure_reason = Some(err.to_string());
@@ -1061,14 +1689,34 @@ async fn run_web_probe(
                 }
             };
 
-            let session = match CdpSession::connect(&ws_url, readiness_timeout).await {
-                Ok(s) => s,
+            if browser_ws_url.is_some() {
+                guards[b_idx].set_cdp_graceful_shutdown(CdpGracefulShutdown {
+                    session: None,
+                    browser_ws_url: browser_ws_url.clone(),
+                    expected_port: cdp_port,
+                });
+            }
+
+            let session = match CdpSession::connect_with_expected_port(
+                &ws_url,
+                Some(cdp_port),
+                readiness_timeout,
+            )
+            .await
+            {
+                Ok(s) => Arc::new(s),
                 Err(err) => {
                     collect_cdp_sessions_telemetry(&sessions, &mut output);
                     output.failure_reason = Some(err.to_string());
                     return Ok(output);
                 }
             };
+
+            guards[b_idx].set_cdp_graceful_shutdown(CdpGracefulShutdown {
+                session: Some(Arc::clone(&session)),
+                browser_ws_url: browser_ws_url.clone(),
+                expected_port: cdp_port,
+            });
 
             if let Err(err) = session.enable_domains(step_timeout).await {
                 collect_cdp_telemetry(&session, &mut output);
@@ -1080,6 +1728,8 @@ async fn run_web_probe(
             sessions.push(CdpInstanceSession {
                 session,
                 cdp_port,
+                browser_ws_url,
+                host_guard_idx: Some(b_idx),
                 base_url: base_url.clone(),
                 checked_nav_idx: 0,
             });
@@ -1453,90 +2103,150 @@ async fn run_cli_probe(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn discover_cdp_websocket(
+async fn negotiate_and_discover_cdp_endpoint(
     http_client: &reqwest::Client,
-    cdp_port: u16,
-    direct_ws_url: Option<Url>,
+    negotiation: &CdpPortNegotiation,
     require_electron: bool,
     timeout: Duration,
     guard_idx: Option<usize>,
     guards: &mut [ProcessGroupGuard],
     kill_grace: Duration,
-) -> SplitFlowResult<Url> {
-    let version_url = Url::parse(&format!("http://127.0.0.1:{cdp_port}/json/version"))
-        .expect("loopback version URL is valid");
-    let list_url = Url::parse(&format!("http://127.0.0.1:{cdp_port}/json/list"))
-        .expect("loopback list URL is valid");
-
+) -> SplitFlowResult<(u16, Url, Option<Url>)> {
     let deadline = Instant::now() + timeout;
+    let mut last_parse_error: Option<String> = None;
+
     loop {
         if let Some(idx) = guard_idx {
-            if let Some(code) = guards[idx].check_early_exit(kill_grace).await? {
+            if guards[idx].poll_leader_exited() {
+                // Read DevToolsActivePort BEFORE shutdown() cleans up scratch_dirs (`IR1-51-01`).
+                let final_port_res = match negotiation {
+                    CdpPortNegotiation::AtomicDevToolsActivePort { profile_dir }
+                    | CdpPortNegotiation::CompatibleFallback { profile_dir, .. } => {
+                        Some(read_devtools_active_port(profile_dir))
+                    }
+                    CdpPortNegotiation::DirectAttach { .. } => None,
+                };
+                let code = guards[idx].shutdown(kill_grace).await?;
+                match final_port_res {
+                    Some(Err(err @ SplitFlowError::ProcessSupervision(_))) => return Err(err),
+                    Some(Err(err)) => {
+                        last_parse_error = Some(err.to_string());
+                    }
+                    _ => {}
+                }
+                let detail = match &last_parse_error {
+                    Some(parse_err) => format!("; last DevToolsActivePort error: {parse_err}"),
+                    None => String::new(),
+                };
                 return Err(SplitFlowError::Verifier(format!(
-                    "CDP host process exited early during readiness polling (exit_code={code:?})"
+                    "CDP host process exited early during readiness polling (exit_code={code:?}){detail}"
                 )));
             }
         }
 
-        if let Ok(resp) = http_client.get(version_url.clone()).send().await {
-            if resp.status().is_success() {
-                if let Ok(ver_json) = resp.json::<Value>().await {
-                    if require_electron {
-                        let browser = ver_json
-                            .get("Browser")
-                            .and_then(Value::as_str)
-                            .unwrap_or("");
-                        let ua = ver_json
-                            .get("User-Agent")
-                            .and_then(Value::as_str)
-                            .unwrap_or("");
-                        if !browser.contains("Electron/") && !ua.contains("Electron/") {
-                            return Err(SplitFlowError::Verifier(format!(
-                                "anti-spoofing check failed: connected CDP host is not an Electron runtime (Browser='{browser}')"
-                            )));
-                        }
+        let candidate: Option<(u16, Option<Url>, Option<Url>)> = match negotiation {
+            CdpPortNegotiation::DirectAttach {
+                cdp_port,
+                direct_ws_url,
+            } => Some((*cdp_port, direct_ws_url.clone(), None)),
+            CdpPortNegotiation::AtomicDevToolsActivePort { profile_dir } => {
+                match read_devtools_active_port(profile_dir) {
+                    Ok(Some(ep)) => {
+                        last_parse_error = None;
+                        Some((ep.port, None, Some(ep.browser_ws_url)))
                     }
-
-                    if let Some(ws) = &direct_ws_url {
-                        verify_loopback_url(ws, &["ws"])?;
-                        if ws.port_or_known_default() != Some(cdp_port) {
-                            return Err(SplitFlowError::Verifier(format!(
-                                "CDP WebSocket port mismatch: expected {cdp_port}, got '{}'",
-                                ws
-                            )));
-                        }
-                        return Ok(ws.clone());
+                    Ok(None) => None,
+                    Err(err @ SplitFlowError::ProcessSupervision(_)) => return Err(err),
+                    Err(err) => {
+                        last_parse_error = Some(err.to_string());
+                        None
                     }
+                }
+            }
+            CdpPortNegotiation::CompatibleFallback {
+                profile_dir,
+                fallback_port,
+            } => match read_devtools_active_port(profile_dir) {
+                Ok(Some(ep)) => {
+                    last_parse_error = None;
+                    Some((ep.port, None, Some(ep.browser_ws_url)))
+                }
+                Ok(None) => Some((*fallback_port, None, None)),
+                Err(err @ SplitFlowError::ProcessSupervision(_)) => return Err(err),
+                Err(err) => {
+                    // Do not silently mask a malformed/malicious DevToolsActivePort file.
+                    last_parse_error = Some(err.to_string());
+                    None
+                }
+            },
+        };
 
-                    if let Ok(list_resp) = http_client.get(list_url.clone()).send().await {
-                        if list_resp.status().is_success() {
-                            if let Ok(targets) = list_resp.json::<Vec<Value>>().await {
-                                if let Some(ws_str) = targets.iter().find_map(|t| {
-                                    let is_page = t
-                                        .get("type")
-                                        .and_then(Value::as_str)
-                                        .map(|ty| ty == "page")
-                                        .unwrap_or(false);
-                                    if is_page {
-                                        t.get("webSocketDebuggerUrl")
+        if let Some((cdp_port, direct_ws_url, active_browser_ws)) = candidate {
+            let version_url = Url::parse(&format!("http://127.0.0.1:{cdp_port}/json/version"))
+                .expect("loopback version URL is valid");
+            let list_url = Url::parse(&format!("http://127.0.0.1:{cdp_port}/json/list"))
+                .expect("loopback list URL is valid");
+
+            if let Ok(resp) = http_client.get(version_url).send().await {
+                if resp.status().is_success() {
+                    if let Ok(ver_json) = resp.json::<Value>().await {
+                        if require_electron {
+                            let browser = ver_json
+                                .get("Browser")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            let ua = ver_json
+                                .get("User-Agent")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            if !browser.contains("Electron/") && !ua.contains("Electron/") {
+                                return Err(SplitFlowError::Verifier(format!(
+                                    "anti-spoofing check failed: connected CDP host is not an Electron runtime (Browser='{browser}')"
+                                )));
+                            }
+                        }
+
+                        let mut browser_ws_url = active_browser_ws;
+                        if let Some(ver_ws_str) = ver_json
+                            .get("webSocketDebuggerUrl")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            let (validated_ver_ws, _) =
+                                verify_cdp_ws_loopback_url_str(ver_ws_str, Some(cdp_port))?;
+                            if browser_ws_url.is_none() {
+                                browser_ws_url = Some(validated_ver_ws);
+                            }
+                        }
+
+                        if let Some(ws) = &direct_ws_url {
+                            verify_cdp_ws_loopback_url(ws, Some(cdp_port))?;
+                            return Ok((cdp_port, ws.clone(), browser_ws_url));
+                        }
+
+                        if let Ok(list_resp) = http_client.get(list_url).send().await {
+                            if list_resp.status().is_success() {
+                                if let Ok(targets) = list_resp.json::<Vec<Value>>().await {
+                                    if let Some(ws_str) = targets.iter().find_map(|t| {
+                                        let is_page = t
+                                            .get("type")
                                             .and_then(Value::as_str)
-                                            .map(str::to_string)
-                                    } else {
-                                        None
+                                            .map(|ty| ty == "page")
+                                            .unwrap_or(false);
+                                        if is_page {
+                                            t.get("webSocketDebuggerUrl")
+                                                .and_then(Value::as_str)
+                                                .map(str::to_string)
+                                        } else {
+                                            None
+                                        }
+                                    }) {
+                                        let (ws_url, _) = verify_cdp_ws_loopback_url_str(
+                                            &ws_str,
+                                            Some(cdp_port),
+                                        )?;
+                                        return Ok((cdp_port, ws_url, browser_ws_url));
                                     }
-                                }) {
-                                    let ws_url = Url::parse(&ws_str).map_err(|err| {
-                                        SplitFlowError::Verifier(format!(
-                                            "invalid webSocketDebuggerUrl '{ws_str}': {err}"
-                                        ))
-                                    })?;
-                                    verify_loopback_url(&ws_url, &["ws"])?;
-                                    if ws_url.port_or_known_default() != Some(cdp_port) {
-                                        return Err(SplitFlowError::Verifier(format!(
-                                            "webSocketDebuggerUrl '{ws_url}' port does not match expected CDP port {cdp_port}"
-                                        )));
-                                    }
-                                    return Ok(ws_url);
                                 }
                             }
                         }
@@ -1546,8 +2256,27 @@ async fn discover_cdp_websocket(
         }
 
         if Instant::now() >= deadline {
+            let target_desc = match negotiation {
+                CdpPortNegotiation::DirectAttach { cdp_port, .. } => {
+                    format!("127.0.0.1:{cdp_port}")
+                }
+                CdpPortNegotiation::AtomicDevToolsActivePort { profile_dir } => {
+                    format!(
+                        "{}/{}",
+                        profile_dir.display(),
+                        DEVTOOLS_ACTIVE_PORT_FILENAME
+                    )
+                }
+                CdpPortNegotiation::CompatibleFallback { fallback_port, .. } => {
+                    format!("127.0.0.1:{fallback_port}")
+                }
+            };
+            let detail = match last_parse_error {
+                Some(parse_err) => format!(" (last DevToolsActivePort error: {parse_err})"),
+                None => String::new(),
+            };
             return Err(SplitFlowError::Verifier(format!(
-                "timed out waiting for CDP endpoint on 127.0.0.1:{cdp_port}"
+                "timed out waiting for CDP endpoint on {target_desc}{detail}"
             )));
         }
         tokio::time::sleep(READINESS_POLL_INTERVAL).await;
@@ -2101,10 +2830,19 @@ async fn execute_cdp_steps(
                             "switch_window step missing value".into(),
                         )
                     })?;
-                    let matched_url = inst
+                    let (new_session, matched_url) = inst
                         .session
-                        .switch_window(http_client, inst.cdp_port, target, effective_timeout)
+                        .switch_window_session(http_client, inst.cdp_port, target, effective_timeout)
                         .await?;
+                    let new_arc = Arc::new(new_session);
+                    inst.session = Arc::clone(&new_arc);
+                    if let Some(g_idx) = inst.host_guard_idx {
+                        guards[g_idx].set_cdp_graceful_shutdown(CdpGracefulShutdown {
+                            session: Some(new_arc),
+                            browser_ws_url: inst.browser_ws_url.clone(),
+                            expected_port: inst.cdp_port,
+                        });
+                    }
                     if !matched_url.is_empty() {
                         verify_active_location_url(
                             runtime_kind,

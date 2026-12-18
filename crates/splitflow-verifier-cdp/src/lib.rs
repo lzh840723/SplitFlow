@@ -6,7 +6,10 @@ pub mod supervisor;
 pub mod tauri_driver;
 pub mod verifier;
 
-pub use cdp_client::{CdpSession, CdpTelemetry};
+pub use cdp_client::{
+    send_browser_close_to_endpoint, verify_cdp_ws_loopback_url, verify_cdp_ws_loopback_url_str,
+    BrowserCloseOutcome, CdpSession, CdpTelemetry, DEFAULT_BROWSER_CLOSE_TIMEOUT,
+};
 pub use config::{
     parse_ioreg_screen_locked, resolve_effective_headless, resolve_effective_instances,
     validate_desktop_start_command, validate_electron_start_command, validate_isolated_worktree,
@@ -20,10 +23,14 @@ pub use config::{
 };
 pub use launcher::{
     allocate_ephemeral_loopback_port, build_web_chromium_args, load_exempt_ignored_paths,
-    resolve_and_verify_navigation_url, validate_exempt_ignored_path, verify_active_location_url,
+    parse_devtools_active_port, prepare_electron_launch_plan, prepare_isolated_cdp_profile_dir,
+    read_devtools_active_port, resolve_and_verify_navigation_url, validate_exempt_ignored_path,
+    verify_active_location_url, CdpPortNegotiation, DevToolsActivePortEndpoint, ElectronLaunchPlan,
+    DEVTOOLS_ACTIVE_PORT_FILENAME, MAX_DEVTOOLS_ACTIVE_PORT_BYTES,
 };
 pub use process_guard::{
-    is_exempt_ignored_path, ProcessGroupGuard, WorktreePuritySnapshot, EXEMPT_IGNORED_BUILD_DIRS,
+    is_exempt_ignored_path, CdpGracefulShutdown, ProcessGroupGuard, WorktreePuritySnapshot,
+    EXEMPT_IGNORED_BUILD_DIRS,
 };
 pub use supervisor::{ProbeJobLayout, ProbeSessionSupervisor, StandaloneProbeSupervisor};
 pub use tauri_driver::{
@@ -4618,10 +4625,13 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
                 r#"#!/usr/bin/env python3
 import base64, hashlib, json, os, socket, struct, sys, threading
 
-port = None
+port = 0
+user_data_dir = None
 for arg in sys.argv[1:]:
     if arg.startswith("--remote-debugging-port="):
         port = int(arg.split("=", 1)[1])
+    elif arg.startswith("--user-data-dir="):
+        user_data_dir = arg.split("=", 1)[1]
 inst_idx = os.environ.get("SPLITFLOW_INSTANCE_INDEX", "0")
 witness_path = os.path.join({web_witness_dir:?}, f"web_inst_{{inst_idx}}.json")
 png_b64 = {png_b64:?}
@@ -4734,6 +4744,9 @@ def handle_ws(conn):
             ws_send_text(conn, json.dumps({{"id": req_id, "result": {{"result": {{"value": {{"ok": True}}}}}}}}))
         elif method == "Page.captureScreenshot":
             ws_send_text(conn, json.dumps({{"id": req_id, "result": {{"data": png_b64}}}}))
+        elif method == "Browser.close":
+            ws_send_text(conn, json.dumps({{"id": req_id, "result": {{}}}}))
+            os._exit(0)
         else:
             ws_send_text(conn, json.dumps({{"id": req_id, "result": {{}}}}))
 
@@ -4759,7 +4772,7 @@ def handle_client(conn):
         elif path == "/json/list":
             body = json.dumps([{{"id": "1", "type": "page", "title": "Mock", "url": "about:blank", "webSocketDebuggerUrl": f"ws://127.0.0.1:{{port}}/devtools/page/1"}}]).encode()
             conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + str(len(body)).encode() + b"\r\nConnection: close\r\n\r\n" + body)
-        elif path == "/devtools/page/1" and "sec-websocket-key" in headers:
+        elif path in ("/devtools/page/1", f"/devtools/browser/mock-{{inst_idx}}") and "sec-websocket-key" in headers:
             key = headers["sec-websocket-key"]
             accept = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
             conn.sendall(f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {{accept}}\r\n\r\n".encode())
@@ -4772,7 +4785,11 @@ def handle_client(conn):
 srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 srv.bind(("127.0.0.1", port))
+port = srv.getsockname()[1]
 srv.listen(16)
+if user_data_dir:
+    with open(os.path.join(user_data_dir, "DevToolsActivePort"), "w") as f:
+        f.write(f"{{port}}\n/devtools/browser/mock-{{inst_idx}}\n")
 while True:
     c, _ = srv.accept()
     threading.Thread(target=handle_client, args=(c,), daemon=True).start()
@@ -5001,5 +5018,1271 @@ while True:
             fs::read_dir(state_tmp.path()).unwrap().next().is_none(),
             "rejected specs must create 0 job directories"
         );
+    }
+
+    #[tokio::test]
+    async fn tc51_01_devtools_active_port_parser_profile_prep_and_strict_ws_loopback() {
+        // 1) Valid DevToolsActivePort inputs (LF, CRLF, port 1, port 80, port 65535).
+        let ep_std = parse_devtools_active_port("54321\n/devtools/browser/3b5a1e7c-1234\n")
+            .expect("standard LF");
+        assert_eq!(ep_std.port, 54321);
+        assert_eq!(ep_std.browser_ws_path, "/devtools/browser/3b5a1e7c-1234");
+        assert_eq!(
+            ep_std.browser_ws_url.as_str(),
+            "ws://127.0.0.1:54321/devtools/browser/3b5a1e7c-1234"
+        );
+
+        let ep_min =
+            parse_devtools_active_port("1\r\n/devtools/browser/min-port").expect("CRLF min port");
+        assert_eq!(ep_min.port, 1);
+        assert_eq!(ep_min.browser_ws_path, "/devtools/browser/min-port");
+        assert_eq!(
+            ep_min.browser_ws_url.as_str(),
+            "ws://127.0.0.1:1/devtools/browser/min-port"
+        );
+
+        let ep_max = parse_devtools_active_port("65535\n/devtools/browser/max-port\n\n")
+            .expect("max port with trailing blank lines");
+        assert_eq!(ep_max.port, 65535);
+        assert_eq!(
+            ep_max.browser_ws_url.as_str(),
+            "ws://127.0.0.1:65535/devtools/browser/max-port"
+        );
+
+        let ep_80 =
+            parse_devtools_active_port("80\n/devtools/browser/http-default-port").expect("port 80");
+        assert_eq!(ep_80.port, 80);
+        assert_eq!(
+            verify_cdp_ws_loopback_url(&ep_80.browser_ws_url, Some(80)).unwrap(),
+            80
+        );
+
+        // 2) Malformed / truncated / adversarial DevToolsActivePort inputs.
+        let invalid_active_port_inputs = [
+            "",
+            "9222",
+            "9222\n",
+            "0\n/devtools/browser/x",
+            "65536\n/devtools/browser/x",
+            " 9222\n/devtools/browser/x",
+            "+9222\n/devtools/browser/x",
+            "-1\n/devtools/browser/x",
+            "9222\nws://example.invalid:9222/x",
+            "9222\n//example.invalid/devtools",
+            "9222\n/devtools/../outside/target",
+            "9222\n/devtools/%2e%2e/x",
+            "9222\n/devtools/%2e/x",
+            "9222\n/devtools/browser/x?tok=1",
+            "9222\n/devtools/browser/x#frag",
+            "9222\n/devtools\\browser",
+            "9222\n/devtools/browser/a b",
+            "9222\n/devtools/browser/x\nextra",
+            "9222\n/devtools/\0x",
+        ];
+        assert!(
+            matches!(
+                parse_devtools_active_port("0\n/devtools/browser/x"),
+                Err(SplitFlowError::Verifier(_))
+            ),
+            "port 0 must be rejected directly by parse_devtools_active_port port range check"
+        );
+        for bad in invalid_active_port_inputs {
+            let res = parse_devtools_active_port(bad);
+            assert!(
+                matches!(
+                    res,
+                    Err(SplitFlowError::Verifier(_)) | Err(SplitFlowError::ContractViolation(_))
+                ),
+                "expected rejection for DevToolsActivePort input {bad:?}, got {res:?}"
+            );
+        }
+
+        // 3) Disk profile preparation, stale cleanup, symlink rejection, and oversize rejection.
+        let tmp = TempDir::new().unwrap();
+        let profile_dir = tmp.path().join("isolated-profile");
+        fs::create_dir_all(&profile_dir).unwrap();
+        let stale_path = profile_dir.join(DEVTOOLS_ACTIVE_PORT_FILENAME);
+        fs::write(&stale_path, "12345\n/devtools/browser/stale\n").unwrap();
+        assert!(read_devtools_active_port(&profile_dir).unwrap().is_some());
+
+        let cleaned_path = prepare_isolated_cdp_profile_dir(&profile_dir).unwrap();
+        assert_eq!(cleaned_path, stale_path);
+        assert!(!stale_path.exists(), "stale DevToolsActivePort must be purged");
+        assert_eq!(read_devtools_active_port(&profile_dir).unwrap(), None);
+
+        #[cfg(unix)]
+        {
+            let target_note = tmp.path().join("external-note.txt");
+            fs::write(&target_note, "keep-intact").unwrap();
+            std::os::unix::fs::symlink(&target_note, &stale_path).unwrap();
+
+            let sym_read = read_devtools_active_port(&profile_dir);
+            assert!(
+                matches!(sym_read, Err(SplitFlowError::ProcessSupervision(_))),
+                "symlink DevToolsActivePort must fail with ProcessSupervision: {sym_read:?}"
+            );
+
+            prepare_isolated_cdp_profile_dir(&profile_dir).unwrap();
+            assert!(!stale_path.exists());
+            assert_eq!(fs::read_to_string(&target_note).unwrap(), "keep-intact");
+        }
+
+        let oversized = "9".repeat((MAX_DEVTOOLS_ACTIVE_PORT_BYTES as usize) + 500);
+        fs::write(&stale_path, oversized).unwrap();
+        let big_read = read_devtools_active_port(&profile_dir);
+        assert!(
+            matches!(big_read, Err(SplitFlowError::ProcessSupervision(_))),
+            "oversized DevToolsActivePort must fail with ProcessSupervision: {big_read:?}"
+        );
+
+        // 4) Strict ws://127.0.0.1:<port>/... validation and CdpSession::connect guard.
+        let (ws_ok, port_ok) =
+            verify_cdp_ws_loopback_url_str("ws://127.0.0.1:9222/devtools/page/1", Some(9222))
+                .expect("valid loopback ws");
+        assert_eq!(port_ok, 9222);
+        assert_eq!(verify_cdp_ws_loopback_url(&ws_ok, Some(9222)).unwrap(), 9222);
+
+        let (ws_80, port_80) =
+            verify_cdp_ws_loopback_url_str("ws://127.0.0.1:80/devtools/browser/1", Some(80))
+                .expect("valid port 80 ws");
+        assert_eq!(port_80, 80);
+        assert_eq!(verify_cdp_ws_loopback_url(&ws_80, Some(80)).unwrap(), 80);
+        assert!(matches!(
+            verify_cdp_ws_loopback_url(&ws_80, None),
+            Err(SplitFlowError::ContractViolation(_))
+        ));
+        assert!(matches!(
+            CdpSession::connect(&ws_80, Duration::from_millis(50)).await,
+            Err(SplitFlowError::ContractViolation(_))
+        ));
+
+        let invalid_ws_cases: &[(&str, Option<u16>)] = &[
+            ("ws://localhost:9222/devtools/page/1", Some(9222)),
+            ("ws://[::1]:9222/devtools/page/1", Some(9222)),
+            ("ws://0.0.0.0:9222/devtools/page/1", Some(9222)),
+            ("wss://127.0.0.1:9222/devtools/page/1", Some(9222)),
+            ("http://127.0.0.1:9222/devtools/page/1", Some(9222)),
+            ("ws://acct@127.0.0.1:9222/devtools/page/1", Some(9222)),
+            ("ws://127.0.0.1/devtools/page/1", None),
+            ("ws://127.0.0.1/devtools/page/1", Some(80)),
+            ("ws://127.0.0.1:9222/devtools/page/1", Some(9223)),
+            ("ws://127.0.0.1:9222//example.invalid/p", Some(9222)),
+            ("ws://127.0.0.1:9222/devtools/page/1#frag", Some(9222)),
+        ];
+        for (raw_ws, exp_port) in invalid_ws_cases {
+            let str_res = verify_cdp_ws_loopback_url_str(raw_ws, *exp_port);
+            assert!(
+                matches!(str_res, Err(SplitFlowError::ContractViolation(_))),
+                "expected ContractViolation for ({raw_ws:?}, {exp_port:?}), got {str_res:?}"
+            );
+            if let Ok(parsed_url) = url::Url::parse(raw_ws) {
+                if *exp_port != Some(80) || raw_ws != &"ws://127.0.0.1/devtools/page/1" {
+                    let url_res = verify_cdp_ws_loopback_url(&parsed_url, *exp_port);
+                    assert!(
+                        matches!(url_res, Err(SplitFlowError::ContractViolation(_))),
+                        "expected Url ContractViolation for ({raw_ws:?}, {exp_port:?}), got {url_res:?}"
+                    );
+                }
+                if exp_port.is_none() {
+                    let conn_res = CdpSession::connect(&parsed_url, Duration::from_millis(50)).await;
+                    assert!(
+                        matches!(conn_res, Err(SplitFlowError::ContractViolation(_))),
+                        "CdpSession::connect must reject {raw_ws:?} upfront"
+                    );
+                }
+            }
+        }
+        for pct_dot_ws in [
+            "ws://127.0.0.1:9222/devtools/%2e%2e/p",
+            "ws://127.0.0.1:9222/devtools/%2e/p",
+        ] {
+            assert!(
+                matches!(
+                    verify_cdp_ws_loopback_url_str(pct_dot_ws, Some(9222)),
+                    Err(SplitFlowError::ContractViolation(_))
+                ),
+                "percent-encoded dot segments must be rejected in {pct_dot_ws:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn tc51_03_custom_start_command_cdp_port_placeholder_and_probe_json_compat() {
+        let tmp = TempDir::new().unwrap();
+        let profile_dir = fs::canonicalize(tmp.path()).unwrap().join("profile");
+        fs::create_dir_all(&profile_dir).unwrap();
+
+        // Subcase B: Unit tests on prepare_electron_launch_plan fixed-port & rejection rules.
+        let fixed_cmd = vec![
+            "./my-electron".to_string(),
+            "--remote-debugging-port=19222".to_string(),
+        ];
+        let fixed_plan =
+            prepare_electron_launch_plan(Some(&fixed_cmd), None, None, &profile_dir, 0, 1)
+                .expect("valid single-instance fixed port plan");
+        assert!(
+            !fixed_plan.args.iter().any(|a| a == "--remote-debugging-port=0"),
+            "must not overwrite explicit port 19222 with 0: {:?}",
+            fixed_plan.args
+        );
+        assert!(fixed_plan
+            .args
+            .iter()
+            .any(|a| a == "--remote-debugging-port=19222"));
+        assert_eq!(
+            fixed_plan.negotiation,
+            CdpPortNegotiation::CompatibleFallback {
+                profile_dir: profile_dir.clone(),
+                fallback_port: 19222,
+            }
+        );
+
+        // Multi-instance with hardcoded non-zero port -> ContractViolation.
+        assert!(matches!(
+            prepare_electron_launch_plan(Some(&fixed_cmd), None, None, &profile_dir, 0, 2),
+            Err(SplitFlowError::ContractViolation(_))
+        ));
+
+        let bad_cmds: Vec<Vec<String>> = vec![
+            vec!["./my-electron".into(), "--remote-debugging-address=0.0.0.0".into()],
+            vec!["./my-electron".into(), "--remote-debugging-port=70000".into()],
+            vec!["./my-electron".into(), "--user-data-dir=/tmp/other-profile".into()],
+            vec!["./my-electron".into(), "--remote-debugging-port".into()],
+            vec!["./my-electron".into(), "--remote-debugging-address".into()],
+            vec!["./my-electron".into(), "--user-data-dir".into()],
+            vec!["./my-electron".into(), "--remote-debugging-port=".into()],
+            vec!["./{cdp_port}".into(), "arg".into()],
+        ];
+        for bad_cmd in bad_cmds {
+            let res = prepare_electron_launch_plan(Some(&bad_cmd), None, None, &profile_dir, 0, 1);
+            assert!(
+                matches!(res, Err(SplitFlowError::ContractViolation(_))),
+                "expected ContractViolation for {bad_cmd:?}, got {res:?}"
+            );
+        }
+
+        // Subcase A: End-to-end .splitflow/probe.json {cdp_port} template that rejects unknown
+        // Chromium flags and does NOT write DevToolsActivePort.
+        let fixture = GitWorktreeFixture::new();
+        let witness_tmp = TempDir::new().unwrap();
+        let witness_file = witness_tmp.path().join("compat_witness.json");
+        let custom_host = witness_tmp.path().join("custom_electron_host.py");
+        let index_file = fixture.linked_worktree.join("dist/index.html");
+        let file_url = url::Url::from_file_path(&index_file).unwrap().to_string();
+
+        fs::write(
+            &custom_host,
+            format!(
+                r#"#!/usr/bin/env python3
+import base64, hashlib, json, os, socket, struct, sys, threading
+
+args = sys.argv[1:]
+for a in args:
+    if a.startswith("--remote-debugging-") or a.startswith("--user-data-dir"):
+        sys.exit(92)
+if len(args) != 2 or args[0] != "--listen-port":
+    sys.exit(93)
+port = int(args[1])
+
+witness = {{
+    "pid": os.getpid(),
+    "argv": args,
+    "port": port,
+    "env_cdp_port": os.environ.get("SPLITFLOW_CDP_PORT"),
+}}
+with open({witness_path:?}, "w") as f:
+    json.dump(witness, f)
+
+initial_href = {file_url:?}
+
+def recv_exact(conn, n):
+    buf = b""
+    while len(buf) < n:
+        chunk = conn.recv(n - len(buf))
+        if not chunk:
+            return None
+        buf += chunk
+    return buf
+
+def ws_send_text(conn, text):
+    payload = text.encode("utf-8")
+    n = len(payload)
+    header = bytes([0x81, n]) if n < 126 else bytes([0x81, 126]) + struct.pack("!H", n)
+    conn.sendall(header + payload)
+
+def ws_recv_frame(conn):
+    hdr = recv_exact(conn, 2)
+    if hdr is None:
+        return None
+    opcode = hdr[0] & 0x0F
+    masked = (hdr[1] & 0x80) != 0
+    length = hdr[1] & 0x7F
+    if length == 126:
+        ext = recv_exact(conn, 2)
+        if ext is None:
+            return None
+        length = struct.unpack("!H", ext)[0]
+    mask = recv_exact(conn, 4) if masked else b""
+    data = recv_exact(conn, length) if length > 0 else b""
+    if data is None:
+        return None
+    if masked:
+        data = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+    return opcode, data
+
+def handle_ws(conn):
+    while True:
+        frame = ws_recv_frame(conn)
+        if frame is None:
+            break
+        opcode, data = frame
+        if opcode == 8:
+            break
+        if opcode != 1:
+            continue
+        req = json.loads(data.decode("utf-8"))
+        req_id = req.get("id", 0)
+        method = req.get("method", "")
+        params = req.get("params", {{}})
+        if method == "Page.reload":
+            ws_send_text(conn, json.dumps({{"id": req_id, "result": {{}}}}))
+            ws_send_text(conn, json.dumps({{"method": "Page.loadEventFired", "params": {{"timestamp": 1.0}}}}))
+        elif method == "Runtime.evaluate":
+            expr = params.get("expression", "")
+            if "window.location.href" in expr:
+                ws_send_text(conn, json.dumps({{"id": req_id, "result": {{"result": {{"value": initial_href}}}}}}))
+            else:
+                ws_send_text(conn, json.dumps({{"id": req_id, "result": {{"result": {{"value": True}}}}}}))
+        elif method == "Browser.close":
+            ws_send_text(conn, json.dumps({{"id": req_id, "result": {{}}}}))
+            os._exit(0)
+        else:
+            ws_send_text(conn, json.dumps({{"id": req_id, "result": {{}}}}))
+
+def handle_client(conn):
+    try:
+        raw = b""
+        while b"\r\n\r\n" not in raw:
+            chunk = conn.recv(4096)
+            if not chunk:
+                return
+            raw += chunk
+        lines = raw.split(b"\r\n\r\n", 1)[0].decode("latin1").split("\r\n")
+        path = lines[0].split(" ")[1]
+        headers = {{}}
+        for line in lines[1:]:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                headers[k.strip().lower()] = v.strip()
+        if path == "/json/version":
+            body = json.dumps({{"Browser": "Electron/33.2.0", "Protocol-Version": "1.3"}}).encode()
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + str(len(body)).encode() + b"\r\nConnection: close\r\n\r\n" + body)
+        elif path == "/json/list":
+            body = json.dumps([{{"id": "1", "type": "page", "title": "Compat", "url": initial_href, "webSocketDebuggerUrl": f"ws://127.0.0.1:{{port}}/devtools/page/1"}}]).encode()
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + str(len(body)).encode() + b"\r\nConnection: close\r\n\r\n" + body)
+        elif path == "/devtools/page/1" and "sec-websocket-key" in headers:
+            key = headers["sec-websocket-key"]
+            accept = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+            conn.sendall(f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {{accept}}\r\n\r\n".encode())
+            handle_ws(conn)
+        else:
+            conn.sendall(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    finally:
+        conn.close()
+
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", port))
+srv.listen(8)
+while True:
+    c, _ = srv.accept()
+    threading.Thread(target=handle_client, args=(c,), daemon=True).start()
+"#,
+                witness_path = witness_file.to_string_lossy(),
+                file_url = file_url,
+            ),
+        )
+        .unwrap();
+
+        let probe_dir = fixture.linked_worktree.join(".splitflow");
+        fs::create_dir_all(&probe_dir).unwrap();
+        fs::write(
+            probe_dir.join("probe.json"),
+            serde_json::to_string_pretty(&json!({
+                "electron": {
+                    "start_command": [
+                        "python3",
+                        custom_host.to_string_lossy(),
+                        "--listen-port",
+                        "{cdp_port}"
+                    ]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        run_git(&fixture.linked_worktree, &["add", ".splitflow/probe.json"]);
+        run_git(&fixture.linked_worktree, &["commit", "-m", "add probe.json"]);
+
+        let state_tmp = TempDir::new().unwrap();
+        let verifier = test_verifier(state_tmp.path().to_path_buf());
+        let job_id = verifier
+            .dispatch_probe(IntegrationProbeSpec {
+                worktree: fixture.worktree_context(),
+                runtime_kind: AppRuntimeKind::Electron,
+                start_command: None,
+                target_url_or_entry: None,
+                routes_or_scenarios: vec![],
+                steps: vec![],
+                headless: Some(true),
+                instances: Some(1),
+                capture_screenshots: false,
+                fail_on_console_error: true,
+                timeout_seconds: 15,
+            })
+            .await
+            .unwrap();
+        let snap = wait_for_terminal(&verifier, &job_id, Duration::from_secs(10)).await;
+        assert_eq!(
+            snap.status,
+            JobStatus::Succeeded,
+            "metadata={:?} log={:?}",
+            snap.metadata,
+            snap.log_tail
+        );
+
+        let witness: Value =
+            serde_json::from_str(&fs::read_to_string(&witness_file).unwrap()).unwrap();
+        let port = witness["port"].as_u64().unwrap();
+        assert!((1..=65535).contains(&port));
+        assert_eq!(witness["env_cdp_port"], json!(port.to_string()));
+        assert_eq!(witness["argv"], json!(["--listen-port", port.to_string()]));
+        assert_process_dead(witness["pid"].as_i64().unwrap() as i32);
+        assert_worktree_git_clean(&fixture.linked_worktree);
+    }
+
+    #[tokio::test]
+    async fn tc51_02_managed_chromium_and_electron_zero_toctou_devtools_active_port() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        let fixture = GitWorktreeFixture::new();
+        let witness_tmp = TempDir::new().unwrap();
+        let witness_dir = witness_tmp.path().join("atomic_witness");
+        fs::create_dir_all(&witness_dir).unwrap();
+        let png_b64 = base64::engine::general_purpose::STANDARD.encode(TINY_PNG_BYTES);
+        let index_file = fixture.linked_worktree.join("dist/index.html");
+        let file_url = url::Url::from_file_path(&index_file).unwrap().to_string();
+
+        let mock_atomic_host = witness_tmp.path().join("mock_atomic_cdp_host.py");
+        fs::write(
+            &mock_atomic_host,
+            format!(
+                r#"#!/usr/bin/env python3
+import base64, hashlib, json, os, socket, struct, sys, threading, time
+
+port_arg = None
+addr_arg = None
+user_data_dir = None
+for arg in sys.argv[1:]:
+    if arg.startswith("--remote-debugging-port="):
+        port_arg = arg.split("=", 1)[1]
+    elif arg.startswith("--remote-debugging-address="):
+        addr_arg = arg.split("=", 1)[1]
+    elif arg.startswith("--user-data-dir="):
+        user_data_dir = arg.split("=", 1)[1]
+
+if port_arg != "0" or addr_arg != "127.0.0.1" or not user_data_dir:
+    sys.exit(91)
+
+mode = os.environ.get("MOCK_CDP_MODE", "electron")
+inst_idx = os.environ.get("SPLITFLOW_INSTANCE_INDEX", "0")
+witness_file = os.path.join({witness_dir:?}, f"{{mode}}_inst_{{inst_idx}}.json")
+active_port_file = os.path.join(user_data_dir, "DevToolsActivePort")
+png_b64 = {png_b64:?}
+initial_href = {file_url:?} if mode.startswith("electron") else "about:blank"
+
+if mode == "corrupt":
+    with open(witness_file, "w") as f:
+        json.dump({{"pid": os.getpid(), "argv": sys.argv[1:]}}, f)
+    with open(active_port_file, "w") as f:
+        f.write("99999\n//example.invalid/ws\n")
+    time.sleep(30)
+    sys.exit(0)
+
+if mode == "corrupt_fast_exit":
+    with open(witness_file, "w") as f:
+        json.dump({{"pid": os.getpid(), "argv": sys.argv[1:]}}, f)
+    with open(active_port_file, "w") as f:
+        f.write("99999\n//example.invalid/ws\n")
+    sys.exit(1)
+
+# Pre-write delay (80ms) so any uncleaned stale DevToolsActivePort would be hit first,
+# followed by transient partial-write simulation (empty -> 1-line truncated -> full).
+time.sleep(0.08)
+with open(active_port_file, "w") as f:
+    f.write("")
+time.sleep(0.05)
+with open(active_port_file, "w") as f:
+    f.write("123")
+time.sleep(0.05)
+
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", 0))
+port = srv.getsockname()[1]
+srv.listen(16)
+
+with open(active_port_file, "w") as f:
+    f.write(f"{{port}}\n/devtools/browser/atomic-{{mode}}-{{inst_idx}}\n")
+
+state = {{
+    "pid": os.getpid(),
+    "argv": sys.argv[1:],
+    "bound_port": port,
+    "current_href": initial_href,
+}}
+lock = threading.Lock()
+with open(witness_file, "w") as f:
+    json.dump(state, f)
+
+def recv_exact(conn, n):
+    buf = b""
+    while len(buf) < n:
+        chunk = conn.recv(n - len(buf))
+        if not chunk:
+            return None
+        buf += chunk
+    return buf
+
+def ws_send_text(conn, text):
+    payload = text.encode("utf-8")
+    n = len(payload)
+    if n < 126:
+        header = bytes([0x81, n])
+    elif n < 65536:
+        header = bytes([0x81, 126]) + struct.pack("!H", n)
+    else:
+        header = bytes([0x81, 127]) + struct.pack("!Q", n)
+    conn.sendall(header + payload)
+
+def ws_recv_frame(conn):
+    hdr = recv_exact(conn, 2)
+    if hdr is None:
+        return None
+    opcode = hdr[0] & 0x0F
+    masked = (hdr[1] & 0x80) != 0
+    length = hdr[1] & 0x7F
+    if length == 126:
+        ext = recv_exact(conn, 2)
+        if ext is None:
+            return None
+        length = struct.unpack("!H", ext)[0]
+    elif length == 127:
+        ext = recv_exact(conn, 8)
+        if ext is None:
+            return None
+        length = struct.unpack("!Q", ext)[0]
+    mask = recv_exact(conn, 4) if masked else b""
+    data = recv_exact(conn, length) if length > 0 else b""
+    if data is None:
+        return None
+    if masked:
+        data = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+    return opcode, data
+
+def handle_ws(conn):
+    while True:
+        frame = ws_recv_frame(conn)
+        if frame is None:
+            break
+        opcode, data = frame
+        if opcode == 8:
+            break
+        if opcode != 1:
+            continue
+        req = json.loads(data.decode("utf-8"))
+        req_id = req.get("id", 0)
+        method = req.get("method", "")
+        params = req.get("params", {{}})
+        if method == "Page.reload":
+            ws_send_text(conn, json.dumps({{"id": req_id, "result": {{}}}}))
+            ws_send_text(conn, json.dumps({{"method": "Page.loadEventFired", "params": {{"timestamp": 1.0}}}}))
+        elif method == "Page.navigate":
+            url = params.get("url", "")
+            with lock:
+                old_doc = state["current_href"].split('#', 1)[0]
+                new_doc = url.split('#', 1)[0]
+                same_doc = ('#' in url) and (old_doc == new_doc)
+                state["current_href"] = url
+            if same_doc:
+                ws_send_text(conn, json.dumps({{"id": req_id, "result": {{"frameId": "F1"}}}}))
+                ws_send_text(conn, json.dumps({{"method": "Page.navigatedWithinDocument", "params": {{"frameId": "F1", "url": url}}}}))
+            else:
+                ws_send_text(conn, json.dumps({{"id": req_id, "result": {{"frameId": "F1", "loaderId": "L1"}}}}))
+                ws_send_text(conn, json.dumps({{"method": "Page.loadEventFired", "params": {{"timestamp": 1.0}}}}))
+        elif method == "Runtime.evaluate":
+            expr = params.get("expression", "")
+            ret_val = params.get("returnByValue", True)
+            if expr == "globalThis" and not ret_val:
+                ws_send_text(conn, json.dumps({{"id": req_id, "result": {{"result": {{"type": "object", "objectId": "obj-1"}}}}}}))
+            elif "window.location.href" in expr:
+                with lock:
+                    href = state["current_href"]
+                ws_send_text(conn, json.dumps({{"id": req_id, "result": {{"result": {{"value": href}}}}}}))
+            else:
+                ws_send_text(conn, json.dumps({{"id": req_id, "result": {{"result": {{"value": True}}}}}}))
+        elif method == "Runtime.callFunctionOn":
+            ws_send_text(conn, json.dumps({{"id": req_id, "result": {{"result": {{"value": {{"ok": True, "found": True, "visible": True, "matched": True}}}}}}}}))
+        elif method == "Page.captureScreenshot":
+            ws_send_text(conn, json.dumps({{"id": req_id, "result": {{"data": png_b64}}}}))
+        elif method == "Browser.close":
+            ws_send_text(conn, json.dumps({{"id": req_id, "result": {{}}}}))
+            os._exit(0)
+        else:
+            ws_send_text(conn, json.dumps({{"id": req_id, "result": {{}}}}))
+
+browser_name = "Electron/33.2.0" if mode.startswith("electron") else "HeadlessChrome/131.0.0.0"
+
+def handle_client(conn):
+    try:
+        raw = b""
+        while b"\r\n\r\n" not in raw:
+            chunk = conn.recv(4096)
+            if not chunk:
+                return
+            raw += chunk
+        lines = raw.split(b"\r\n\r\n", 1)[0].decode("latin1").split("\r\n")
+        path = lines[0].split(" ")[1]
+        headers = {{}}
+        for line in lines[1:]:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                headers[k.strip().lower()] = v.strip()
+        if path == "/json/version":
+            body = json.dumps({{"Browser": browser_name, "Protocol-Version": "1.3"}}).encode()
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + str(len(body)).encode() + b"\r\nConnection: close\r\n\r\n" + body)
+        elif path == "/json/list":
+            body = json.dumps([{{"id": "1", "type": "page", "title": "AtomicMock", "url": state["current_href"], "webSocketDebuggerUrl": f"ws://127.0.0.1:{{port}}/devtools/page/1"}}]).encode()
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + str(len(body)).encode() + b"\r\nConnection: close\r\n\r\n" + body)
+        elif (path == "/devtools/page/1" or path.startswith("/devtools/browser/")) and "sec-websocket-key" in headers:
+            key = headers["sec-websocket-key"]
+            accept = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+            conn.sendall(f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {{accept}}\r\n\r\n".encode())
+            handle_ws(conn)
+        else:
+            conn.sendall(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    finally:
+        conn.close()
+
+while True:
+    c, _ = srv.accept()
+    threading.Thread(target=handle_client, args=(c,), daemon=True).start()
+"#,
+                witness_dir = witness_dir.to_string_lossy(),
+                png_b64 = png_b64,
+                file_url = file_url,
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&mock_atomic_host, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        // Write thin wrapper scripts for electron / web / corrupt modes so env vars don't rely on global process env.
+        let make_wrapper = |name: &str, mode: &str| -> PathBuf {
+            let p = witness_tmp.path().join(name);
+            fs::write(
+                &p,
+                format!(
+                    "#!/bin/sh\nexport MOCK_CDP_MODE={mode}\nexec python3 {:?} \"$@\"\n",
+                    mock_atomic_host.to_string_lossy()
+                ),
+            )
+            .unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            p
+        };
+        let electron_bin = make_wrapper("electron-atomic-wrapper.sh", "electron");
+        let web_bin = make_wrapper("chromium-atomic-wrapper.sh", "web");
+        let corrupt_bin = make_wrapper("electron-corrupt-wrapper.sh", "corrupt");
+        let corrupt_fast_bin = make_wrapper("electron-corrupt-fast-wrapper.sh", "corrupt_fast_exit");
+
+        // Subcase A: Live non-Electron decoy server + pre-seeded stale DevToolsActivePort (kills M-51-03),
+        // plus full dispatch_probe Electron run with partial-write simulation & screenshot.
+        let decoy_hits = Arc::new(AtomicUsize::new(0));
+        let decoy_hits_srv = Arc::clone(&decoy_hits);
+        let decoy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let decoy_port = decoy_listener.local_addr().unwrap().port();
+        let decoy_app = Router::new().route(
+            "/json/version",
+            get(move || {
+                let hits = Arc::clone(&decoy_hits_srv);
+                async move {
+                    hits.fetch_add(1, AtomicOrdering::SeqCst);
+                    Json(json!({ "Browser": "Chrome/131.0.0.0", "Protocol-Version": "1.3" }))
+                }
+            }),
+        );
+        let _decoy_srv = tokio::spawn(async move {
+            let _ = axum::serve(decoy_listener, decoy_app).await;
+        });
+
+        let state_tmp = TempDir::new().unwrap();
+        let mut elec_cfg =
+            CdpVerifierConfig::with_state_dir(state_tmp.path().to_path_buf()).expect("config");
+        elec_cfg.post_load_settle = Duration::from_millis(20);
+        elec_cfg.kill_grace_period = Duration::from_millis(100);
+        elec_cfg.readiness_timeout = Duration::from_secs(5);
+        elec_cfg.electron_bin = Some(electron_bin);
+        let elec_verifier = CdpProbeVerifier::new(elec_cfg.clone());
+
+        let layout_stale = elec_verifier
+            .supervisor()
+            .create_job_layout("probe-tc5102-stale")
+            .unwrap();
+        fs::write(
+            layout_stale.profile_dir.join(DEVTOOLS_ACTIVE_PORT_FILENAME),
+            format!("{decoy_port}\n/devtools/browser/stale\n"),
+        )
+        .unwrap();
+        let elec_spec = IntegrationProbeSpec {
+            worktree: fixture.worktree_context(),
+            runtime_kind: AppRuntimeKind::Electron,
+            start_command: None,
+            target_url_or_entry: Some("dist/index.html".into()),
+            routes_or_scenarios: vec!["#/deck".into()],
+            steps: vec![],
+            headless: Some(true),
+            instances: Some(1),
+            capture_screenshots: true,
+            fail_on_console_error: true,
+            timeout_seconds: 15,
+        };
+        let mut stale_guards = Vec::new();
+        let stale_out = launcher::run_probe_for_runtime(
+            &elec_cfg,
+            &elec_spec,
+            &fixture.linked_worktree,
+            &layout_stale,
+            &mut stale_guards,
+        )
+        .await
+        .unwrap();
+        for g in stale_guards.iter_mut().rev() {
+            let _ = g
+                .shutdown_with_cdp_grace(DEFAULT_BROWSER_CLOSE_TIMEOUT, elec_cfg.kill_grace_period)
+                .await;
+        }
+        assert_eq!(
+            stale_out.failure_reason, None,
+            "stale DevToolsActivePort must be purged before spawn"
+        );
+        assert_eq!(
+            decoy_hits.load(AtomicOrdering::SeqCst),
+            0,
+            "decoy server must receive 0 hits when stale DevToolsActivePort is purged"
+        );
+
+        let e2e_elec_job = elec_verifier.dispatch_probe(elec_spec).await.unwrap();
+        let e2e_elec_snap =
+            wait_for_terminal(&elec_verifier, &e2e_elec_job, Duration::from_secs(10)).await;
+        assert_eq!(
+            e2e_elec_snap.status,
+            JobStatus::Succeeded,
+            "metadata={:?}",
+            e2e_elec_snap.metadata
+        );
+        assert_eq!(e2e_elec_snap.screenshot_paths.len(), 1);
+        let elec_w: Value = serde_json::from_str(
+            &fs::read_to_string(witness_dir.join("electron_inst_0.json")).unwrap(),
+        )
+        .unwrap();
+        let elec_argv = elec_w["argv"].as_array().unwrap();
+        assert!(elec_argv.contains(&json!("--remote-debugging-port=0")));
+        assert!(elec_argv.contains(&json!("--remote-debugging-address=127.0.0.1")));
+        let elec_port = elec_w["bound_port"].as_u64().unwrap();
+        assert!((1..=65535).contains(&elec_port));
+        assert_process_dead(elec_w["pid"].as_i64().unwrap() as i32);
+
+        // Subcase B: Managed Web Chromium instances=2 concurrent atomic negotiation.
+        let app_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let app_port = app_listener.local_addr().unwrap().port();
+        let app_router = Router::new().fallback(get(|| async { "<html><body>ok</body></html>" }));
+        let _app_srv = tokio::spawn(async move {
+            let _ = axum::serve(app_listener, app_router).await;
+        });
+
+        let mut web_cfg = elec_cfg.clone();
+        web_cfg.chromium_bin = Some(web_bin);
+        let web_verifier = CdpProbeVerifier::new(web_cfg);
+        let web_job = web_verifier
+            .dispatch_probe(IntegrationProbeSpec {
+                worktree: fixture.worktree_context(),
+                runtime_kind: AppRuntimeKind::Web,
+                start_command: None,
+                target_url_or_entry: Some(format!("http://127.0.0.1:{app_port}/")),
+                routes_or_scenarios: vec![],
+                steps: vec![
+                    ProbeActionStep {
+                        selector: Some("#peer-0".into()),
+                        instance: Some(0),
+                        ..make_step(ProbeActionKind::WaitFor)
+                    },
+                    ProbeActionStep {
+                        selector: Some("#peer-1".into()),
+                        instance: Some(1),
+                        ..make_step(ProbeActionKind::WaitFor)
+                    },
+                ],
+                headless: Some(true),
+                instances: Some(2),
+                capture_screenshots: false,
+                fail_on_console_error: true,
+                timeout_seconds: 15,
+            })
+            .await
+            .unwrap();
+        let web_snap = wait_for_terminal(&web_verifier, &web_job, Duration::from_secs(10)).await;
+        assert_eq!(
+            web_snap.status,
+            JobStatus::Succeeded,
+            "metadata={:?}",
+            web_snap.metadata
+        );
+        let w0: Value =
+            serde_json::from_str(&fs::read_to_string(witness_dir.join("web_inst_0.json")).unwrap())
+                .unwrap();
+        let w1: Value =
+            serde_json::from_str(&fs::read_to_string(witness_dir.join("web_inst_1.json")).unwrap())
+                .unwrap();
+        assert!(w0["argv"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("--remote-debugging-port=0")));
+        assert!(w1["argv"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("--remote-debugging-port=0")));
+        let p0 = w0["bound_port"].as_u64().unwrap();
+        let p1 = w1["bound_port"].as_u64().unwrap();
+        assert!((1..=65535).contains(&p0) && (1..=65535).contains(&p1) && p0 != p1);
+        assert_process_dead(w0["pid"].as_i64().unwrap() as i32);
+        assert_process_dead(w1["pid"].as_i64().unwrap() as i32);
+
+        // Subcase C: Permanently corrupt DevToolsActivePort fails closed with diagnostic & reaps host.
+        let mut corrupt_cfg = elec_cfg.clone();
+        corrupt_cfg.electron_bin = Some(corrupt_bin);
+        corrupt_cfg.readiness_timeout = Duration::from_millis(2500);
+        let corrupt_verifier = CdpProbeVerifier::new(corrupt_cfg);
+        let corrupt_job = corrupt_verifier
+            .dispatch_probe(IntegrationProbeSpec {
+                worktree: fixture.worktree_context(),
+                runtime_kind: AppRuntimeKind::Electron,
+                start_command: None,
+                target_url_or_entry: Some("dist/index.html".into()),
+                routes_or_scenarios: vec![],
+                steps: vec![],
+                headless: Some(true),
+                instances: Some(1),
+                capture_screenshots: false,
+                fail_on_console_error: true,
+                timeout_seconds: 15,
+            })
+            .await
+            .unwrap();
+        let corrupt_snap =
+            wait_for_terminal(&corrupt_verifier, &corrupt_job, Duration::from_secs(10)).await;
+        assert_eq!(corrupt_snap.status, JobStatus::Failed);
+        let fail_reason = corrupt_snap
+            .metadata
+            .get("failure_reason")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        assert!(
+            fail_reason.contains("last DevToolsActivePort error") && fail_reason.contains("99999"),
+            "expected explicit DevToolsActivePort parse rejection in failure_reason, got '{fail_reason}'"
+        );
+        let corrupt_w: Value = serde_json::from_str(
+            &fs::read_to_string(witness_dir.join("corrupt_inst_0.json")).unwrap(),
+        )
+        .unwrap();
+        assert_process_dead(corrupt_w["pid"].as_i64().unwrap() as i32);
+        let corrupt_job_dir = corrupt_verifier.supervisor().job_dir(&corrupt_job).unwrap();
+        assert!(!corrupt_job_dir.join("profile").exists());
+
+        // Subcase D: Fast-exiting corrupt DevToolsActivePort snapshots parse error BEFORE scratch cleanup (IR1-51-01).
+        let mut fast_cfg = elec_cfg;
+        fast_cfg.electron_bin = Some(corrupt_fast_bin);
+        fast_cfg.readiness_timeout = Duration::from_secs(5);
+        let fast_verifier = CdpProbeVerifier::new(fast_cfg);
+        let fast_job = fast_verifier
+            .dispatch_probe(IntegrationProbeSpec {
+                worktree: fixture.worktree_context(),
+                runtime_kind: AppRuntimeKind::Electron,
+                start_command: None,
+                target_url_or_entry: Some("dist/index.html".into()),
+                routes_or_scenarios: vec![],
+                steps: vec![],
+                headless: Some(true),
+                instances: Some(1),
+                capture_screenshots: false,
+                fail_on_console_error: true,
+                timeout_seconds: 15,
+            })
+            .await
+            .unwrap();
+        let fast_snap =
+            wait_for_terminal(&fast_verifier, &fast_job, Duration::from_secs(10)).await;
+        assert_eq!(fast_snap.status, JobStatus::Failed);
+        let fast_reason = fast_snap
+            .metadata
+            .get("failure_reason")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        assert!(
+            fast_reason.contains("exited early")
+                && fast_reason.contains("last DevToolsActivePort error")
+                && fast_reason.contains("99999"),
+            "fast-exiting corrupt DevToolsActivePort must surface parse error before profile cleanup, got '{fast_reason}'"
+        );
+        let fast_job_dir = fast_verifier.supervisor().job_dir(&fast_job).unwrap();
+        assert!(!fast_job_dir.join("profile").exists());
+        assert_worktree_git_clean(&fixture.linked_worktree);
+    }
+
+    #[tokio::test]
+    async fn tc51_04_browser_close_graceful_exit_and_timeout_force_kill_fallback() {
+        let fixture = GitWorktreeFixture::new();
+        let witness_tmp = TempDir::new().unwrap();
+        let witness_dir = witness_tmp.path().join("close_witness");
+        fs::create_dir_all(&witness_dir).unwrap();
+        let png_b64 = base64::engine::general_purpose::STANDARD.encode(TINY_PNG_BYTES);
+
+        let app_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let app_port = app_listener.local_addr().unwrap().port();
+        let app_router = Router::new().fallback(get(|| async { "<html><body>ok</body></html>" }));
+        let _app_srv = tokio::spawn(async move {
+            let _ = axum::serve(app_listener, app_router).await;
+        });
+
+        let mock_close_host = witness_tmp.path().join("mock_close_host.py");
+        fs::write(
+            &mock_close_host,
+            format!(
+                r#"#!/usr/bin/env python3
+import base64, hashlib, json, os, signal, socket, struct, subprocess, sys, threading, time
+
+user_data_dir = None
+for arg in sys.argv[1:]:
+    if arg.startswith("--user-data-dir="):
+        user_data_dir = arg.split("=", 1)[1]
+
+behavior = os.environ.get("MOCK_CLOSE_BEHAVIOR", "graceful")
+witness_file = os.path.join({witness_dir:?}, f"{{behavior}}.json")
+png_b64 = {png_b64:?}
+
+state = {{
+    "pid": os.getpid(),
+    "grandchild_pid": None,
+    "behavior": behavior,
+    "browser_close_count": 0,
+    "browser_close_received": False,
+    "browser_ws_fallback_closed": False,
+    "graceful_flushed": False,
+    "sigterm_received": False,
+    "current_href": "about:blank",
+}}
+lock = threading.Lock()
+
+def flush_state():
+    tmp = witness_file + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(state, f)
+    os.replace(tmp, witness_file)
+
+if behavior == "hang":
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    child = subprocess.Popen(["sleep", "60"])
+    state["grandchild_pid"] = child.pid
+else:
+    def on_sigterm(_signum, _frame):
+        with lock:
+            state["sigterm_received"] = True
+            flush_state()
+        os._exit(143)
+    signal.signal(signal.SIGTERM, on_sigterm)
+
+flush_state()
+
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", 0))
+port = srv.getsockname()[1]
+srv.listen(16)
+
+with open(os.path.join(user_data_dir, "DevToolsActivePort"), "w") as f:
+    f.write(f"{{port}}\n/devtools/browser/{{behavior}}\n")
+
+def recv_exact(conn, n):
+    buf = b""
+    while len(buf) < n:
+        chunk = conn.recv(n - len(buf))
+        if not chunk:
+            return None
+        buf += chunk
+    return buf
+
+def ws_send_text(conn, text):
+    payload = text.encode("utf-8")
+    n = len(payload)
+    header = bytes([0x81, n]) if n < 126 else bytes([0x81, 126]) + struct.pack("!H", n)
+    conn.sendall(header + payload)
+
+def ws_recv_frame(conn):
+    hdr = recv_exact(conn, 2)
+    if hdr is None:
+        return None
+    opcode = hdr[0] & 0x0F
+    masked = (hdr[1] & 0x80) != 0
+    length = hdr[1] & 0x7F
+    if length == 126:
+        ext = recv_exact(conn, 2)
+        if ext is None:
+            return None
+        length = struct.unpack("!H", ext)[0]
+    mask = recv_exact(conn, 4) if masked else b""
+    data = recv_exact(conn, length) if length > 0 else b""
+    if data is None:
+        return None
+    if masked:
+        data = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+    return opcode, data
+
+def handle_ws(conn, is_browser_endpoint):
+    while True:
+        frame = ws_recv_frame(conn)
+        if frame is None:
+            break
+        opcode, data = frame
+        if opcode == 8:
+            break
+        if opcode != 1:
+            continue
+        req = json.loads(data.decode("utf-8"))
+        req_id = req.get("id", 0)
+        method = req.get("method", "")
+        params = req.get("params", {{}})
+        if method == "Page.navigate":
+            url = params.get("url", "")
+            with lock:
+                state["current_href"] = url
+            ws_send_text(conn, json.dumps({{"id": req_id, "result": {{"frameId": "F1", "loaderId": "L1"}}}}))
+            ws_send_text(conn, json.dumps({{"method": "Page.loadEventFired", "params": {{"timestamp": 1.0}}}}))
+        elif method == "Runtime.evaluate":
+            expr = params.get("expression", "")
+            ret_val = params.get("returnByValue", True)
+            if expr == "globalThis" and not ret_val:
+                ws_send_text(conn, json.dumps({{"id": req_id, "result": {{"result": {{"type": "object", "objectId": "obj-1"}}}}}}))
+            elif "window.location.href" in expr:
+                ws_send_text(conn, json.dumps({{"id": req_id, "result": {{"result": {{"value": state["current_href"]}}}}}}))
+            else:
+                ws_send_text(conn, json.dumps({{"id": req_id, "result": {{"result": {{"value": True}}}}}}))
+        elif method == "Page.captureScreenshot":
+            ws_send_text(conn, json.dumps({{"id": req_id, "result": {{"data": png_b64}}}}))
+            if behavior == "page_closed" and not is_browser_endpoint:
+                # Close the page WebSocket immediately after final screenshot while main process stays alive.
+                conn.sendall(bytes([0x88, 0x00]))
+                break
+        elif method == "Browser.close":
+            if behavior == "graceful":
+                with lock:
+                    state["browser_close_count"] += 1
+                    state["browser_close_received"] = True
+                ws_send_text(conn, json.dumps({{"id": req_id, "result": {{}}}}))
+                time.sleep(0.04)
+                with lock:
+                    state["graceful_flushed"] = True
+                    flush_state()
+                os._exit(0)
+            elif behavior in ("rpc_fallback", "page_closed"):
+                if not is_browser_endpoint:
+                    ws_send_text(conn, json.dumps({{"id": req_id, "error": {{"code": -32601, "message": "'Browser.close' wasn't found"}}}}))
+                else:
+                    ws_send_text(conn, json.dumps({{"id": req_id, "result": {{}}}}))
+                    time.sleep(0.03)
+                    with lock:
+                        state["browser_ws_fallback_closed"] = True
+                        state["graceful_flushed"] = True
+                        flush_state()
+                    os._exit(0)
+            elif behavior == "hang":
+                with lock:
+                    state["browser_close_received"] = True
+                    flush_state()
+                # Never reply and never exit on Browser.close
+                time.sleep(60)
+        else:
+            ws_send_text(conn, json.dumps({{"id": req_id, "result": {{}}}}))
+
+def handle_client(conn):
+    try:
+        raw = b""
+        while b"\r\n\r\n" not in raw:
+            chunk = conn.recv(4096)
+            if not chunk:
+                return
+            raw += chunk
+        lines = raw.split(b"\r\n\r\n", 1)[0].decode("latin1").split("\r\n")
+        path = lines[0].split(" ")[1]
+        headers = {{}}
+        for line in lines[1:]:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                headers[k.strip().lower()] = v.strip()
+        if path == "/json/version":
+            body = json.dumps({{"Browser": "HeadlessChrome/131.0.0.0", "Protocol-Version": "1.3"}}).encode()
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + str(len(body)).encode() + b"\r\nConnection: close\r\n\r\n" + body)
+        elif path == "/json/list":
+            body = json.dumps([{{"id": "1", "type": "page", "title": "CloseMock", "url": "about:blank", "webSocketDebuggerUrl": f"ws://127.0.0.1:{{port}}/devtools/page/1"}}]).encode()
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + str(len(body)).encode() + b"\r\nConnection: close\r\n\r\n" + body)
+        elif path == "/devtools/page/1" and "sec-websocket-key" in headers:
+            key = headers["sec-websocket-key"]
+            accept = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+            conn.sendall(f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {{accept}}\r\n\r\n".encode())
+            handle_ws(conn, False)
+        elif path.startswith("/devtools/browser/") and "sec-websocket-key" in headers:
+            key = headers["sec-websocket-key"]
+            accept = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+            conn.sendall(f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {{accept}}\r\n\r\n".encode())
+            handle_ws(conn, True)
+        else:
+            conn.sendall(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    finally:
+        conn.close()
+
+while True:
+    c, _ = srv.accept()
+    threading.Thread(target=handle_client, args=(c,), daemon=True).start()
+"#,
+                witness_dir = witness_dir.to_string_lossy(),
+                png_b64 = png_b64,
+            ),
+        )
+        .unwrap();
+
+        let make_behavior_bin = |behavior: &str| -> PathBuf {
+            let p = witness_tmp.path().join(format!("chromium-{behavior}.sh"));
+            fs::write(
+                &p,
+                format!(
+                    "#!/bin/sh\nexport MOCK_CLOSE_BEHAVIOR={behavior}\nexec python3 {:?} \"$@\"\n",
+                    mock_close_host.to_string_lossy()
+                ),
+            )
+            .unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            p
+        };
+
+        let run_case = |behavior: &'static str| {
+            let bin = make_behavior_bin(behavior);
+            let worktree = fixture.worktree_context();
+            async move {
+                let state_tmp = TempDir::new().unwrap();
+                let mut cfg = CdpVerifierConfig::with_state_dir(state_tmp.path().to_path_buf())
+                    .expect("config");
+                cfg.post_load_settle = Duration::from_millis(20);
+                cfg.kill_grace_period = Duration::from_millis(100);
+                cfg.readiness_timeout = Duration::from_secs(5);
+                cfg.chromium_bin = Some(bin);
+                let verifier = CdpProbeVerifier::new(cfg);
+
+                let t0 = Instant::now();
+                let job_id = verifier
+                    .dispatch_probe(IntegrationProbeSpec {
+                        worktree,
+                        runtime_kind: AppRuntimeKind::Web,
+                        start_command: None,
+                        target_url_or_entry: Some(format!("http://127.0.0.1:{app_port}/")),
+                        routes_or_scenarios: vec!["/".into()],
+                        steps: vec![],
+                        headless: Some(true),
+                        instances: Some(1),
+                        capture_screenshots: true,
+                        fail_on_console_error: true,
+                        timeout_seconds: 15,
+                    })
+                    .await
+                    .unwrap();
+                let snap = wait_for_terminal(&verifier, &job_id, Duration::from_secs(10)).await;
+                let elapsed = t0.elapsed();
+                let job_dir = verifier.supervisor().job_dir(&job_id).unwrap();
+                assert!(!job_dir.join("profile").exists());
+                assert!(!job_dir.join("tmp").exists());
+                (snap, elapsed, state_tmp)
+            }
+        };
+
+        // Subcase A: Graceful exit via Browser.close with 0 SIGTERM signals.
+        let (snap_a, _, _st_a) = run_case("graceful").await;
+        assert_eq!(snap_a.status, JobStatus::Succeeded);
+        let wa: Value =
+            serde_json::from_str(&fs::read_to_string(witness_dir.join("graceful.json")).unwrap())
+                .unwrap();
+        assert_eq!(wa["browser_close_count"], json!(1));
+        assert_eq!(wa["graceful_flushed"], json!(true));
+        assert_eq!(wa["sigterm_received"], json!(false));
+        assert_process_dead(wa["pid"].as_i64().unwrap() as i32);
+
+        // Subcase B1: Page-level JSON-RPC -32601 error falls back to DevToolsActivePort browser WS.
+        let (snap_b1, _, _st_b1) = run_case("rpc_fallback").await;
+        assert_eq!(snap_b1.status, JobStatus::Succeeded);
+        let wb1: Value = serde_json::from_str(
+            &fs::read_to_string(witness_dir.join("rpc_fallback.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(wb1["browser_ws_fallback_closed"], json!(true));
+        assert_eq!(wb1["sigterm_received"], json!(false));
+        assert_process_dead(wb1["pid"].as_i64().unwrap() as i32);
+
+        // Subcase B2: Pre-closed page WebSocket fails fast via PendingRpcMap.closed (0ms) and falls back to browser WS.
+        let (snap_b2, _, _st_b2) = run_case("page_closed").await;
+        assert_eq!(snap_b2.status, JobStatus::Succeeded);
+        let wb2: Value = serde_json::from_str(
+            &fs::read_to_string(witness_dir.join("page_closed.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(wb2["browser_ws_fallback_closed"], json!(true));
+        assert_eq!(wb2["sigterm_received"], json!(false));
+        assert_process_dead(wb2["pid"].as_i64().unwrap() as i32);
+
+        // Subcase C: Hung host ignoring Browser.close + ignoring SIGTERM + grandchild -> ProcessGroupGuard force-kills tree.
+        let (snap_c, elapsed_c, _st_c) = run_case("hang").await;
+        assert_eq!(
+            snap_c.status,
+            JobStatus::Succeeded,
+            "hung Browser.close after passing assertions must fall back to force-kill without corrupting verdict"
+        );
+        assert!(
+            elapsed_c < Duration::from_secs(5),
+            "force-kill fallback must complete promptly (~400ms + 100ms), took {elapsed_c:?}"
+        );
+        let wc: Value =
+            serde_json::from_str(&fs::read_to_string(witness_dir.join("hang.json")).unwrap())
+                .unwrap();
+        assert_eq!(wc["browser_close_received"], json!(true));
+        assert_process_dead(wc["pid"].as_i64().unwrap() as i32);
+        assert_process_dead(wc["grandchild_pid"].as_i64().unwrap() as i32);
+        assert_worktree_git_clean(&fixture.linked_worktree);
     }
 }

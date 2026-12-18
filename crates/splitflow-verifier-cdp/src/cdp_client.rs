@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::net::Ipv4Addr;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -15,11 +16,11 @@ use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::warn;
-use url::Url;
+use url::{Host, Url};
 use uuid::Uuid;
 
-use crate::config::verify_loopback_url;
-
+pub const DEFAULT_BROWSER_CLOSE_TIMEOUT: Duration = Duration::from_millis(400);
+const SOCKET_CLOSED_AFTER_SEND_PREFIX: &str = "[socket_closed]";
 const MAX_CDP_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
 pub(crate) const PNG_MAGIC_HEADER: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 const SAME_DOC_FALLBACK_WAIT: Duration = Duration::from_millis(500);
@@ -430,6 +431,198 @@ pub(crate) const JS_PRESS_KEY: &str = r#"function(key) {
   return { ok: true };
 }"#;
 
+/// Outcome of sending `Browser.close` over CDP (`DD-51-04`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrowserCloseOutcome {
+    /// Host explicitly replied with JSON-RPC `{"id": ..., "result": {}}`.
+    Acknowledged,
+    /// Command was queued onto a live WebSocket which then hit EOF before JSON-RPC reply.
+    SocketClosedAfterSend,
+}
+
+#[derive(Default)]
+struct PendingRpcMap {
+    closed: bool,
+    callers: HashMap<u64, oneshot::Sender<Result<Value, String>>>,
+}
+
+impl PendingRpcMap {
+    fn mark_closed_and_drain(&mut self, reason: &str) {
+        self.closed = true;
+        for (_, tx) in self.callers.drain() {
+            let _ = tx.send(Err(format!("{SOCKET_CLOSED_AFTER_SEND_PREFIX} {reason}")));
+        }
+    }
+}
+
+/// Strictly validate a raw CDP WebSocket URL string (`ws://127.0.0.1:<port>/...`), enforcing
+/// explicit port presence (`1..=65535`), exact `127.0.0.1` IPv4 loopback host, no userinfo,
+/// no fragment, no path traversal, and optional `expected_port` consistency (`DD-51-03`).
+pub fn verify_cdp_ws_loopback_url_str(
+    raw: &str,
+    expected_port: Option<u16>,
+) -> SplitFlowResult<(Url, u16)> {
+    if raw.is_empty() || raw.trim() != raw {
+        return Err(SplitFlowError::ContractViolation(format!(
+            "CDP WebSocket URL '{raw}' must be non-empty without surrounding whitespace"
+        )));
+    }
+    if raw.contains('\\') || raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(SplitFlowError::ContractViolation(format!(
+            "CDP WebSocket URL '{raw}' contains forbidden backslash, whitespace, or control characters"
+        )));
+    }
+    let after_scheme = raw.strip_prefix("ws://").ok_or_else(|| {
+        SplitFlowError::ContractViolation(format!(
+            "CDP WebSocket URL '{raw}' must use 'ws://' scheme"
+        ))
+    })?;
+    let slash_pos = after_scheme.find('/').ok_or_else(|| {
+        SplitFlowError::ContractViolation(format!(
+            "CDP WebSocket URL '{raw}' must include an explicit '/' path"
+        ))
+    })?;
+    let authority = &after_scheme[..slash_pos];
+    if authority.contains('@') {
+        return Err(SplitFlowError::ContractViolation(format!(
+            "URL userinfo is forbidden in CDP WebSocket URL '{raw}'"
+        )));
+    }
+    let port_str = authority.strip_prefix("127.0.0.1:").ok_or_else(|| {
+        SplitFlowError::ContractViolation(format!(
+            "CDP WebSocket URL '{raw}' must strictly target '127.0.0.1:<port>' with an explicit port"
+        ))
+    })?;
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(SplitFlowError::ContractViolation(format!(
+            "CDP WebSocket URL '{raw}' has invalid explicit port '{port_str}'"
+        )));
+    }
+    let explicit_port = port_str.parse::<u16>().map_err(|err| {
+        SplitFlowError::ContractViolation(format!(
+            "CDP WebSocket URL '{raw}' port '{port_str}' out of u16 range: {err}"
+        ))
+    })?;
+    if explicit_port == 0 {
+        return Err(SplitFlowError::ContractViolation(format!(
+            "CDP WebSocket URL '{raw}' port must be in 1..=65535, got 0"
+        )));
+    }
+    if let Some(exp) = expected_port {
+        if exp == 0 || explicit_port != exp {
+            return Err(SplitFlowError::ContractViolation(format!(
+                "CDP WebSocket URL '{raw}' port {explicit_port} does not match expected port {exp}"
+            )));
+        }
+    }
+
+    let raw_path_and_rest = &after_scheme[slash_pos..];
+    if raw_path_and_rest.starts_with("//") {
+        return Err(SplitFlowError::ContractViolation(format!(
+            "CDP WebSocket URL '{raw}' path must not start with '//'"
+        )));
+    }
+    if raw_path_and_rest.contains('#') {
+        return Err(SplitFlowError::ContractViolation(format!(
+            "CDP WebSocket URL '{raw}' must not contain a URL fragment"
+        )));
+    }
+    let raw_path = raw_path_and_rest.split('?').next().unwrap_or("");
+    if raw_path.split('/').any(|seg| seg == ".." || seg == ".") {
+        return Err(SplitFlowError::ContractViolation(format!(
+            "CDP WebSocket URL '{raw}' contains disallowed path traversal segment"
+        )));
+    }
+
+    let parsed = Url::parse(raw).map_err(|err| {
+        SplitFlowError::ContractViolation(format!("invalid CDP WebSocket URL '{raw}': {err}"))
+    })?;
+    if parsed.path() != raw_path {
+        return Err(SplitFlowError::ContractViolation(format!(
+            "CDP WebSocket URL '{raw}' path changed under normalization ('{}' != '{raw_path}')",
+            parsed.path()
+        )));
+    }
+    verify_cdp_ws_loopback_url(&parsed, Some(explicit_port))?;
+    Ok((parsed, explicit_port))
+}
+
+/// Strictly validate a parsed CDP WebSocket [`Url`] against `ws://127.0.0.1:<port>/...` (`DD-51-03`).
+pub fn verify_cdp_ws_loopback_url(
+    ws_url: &Url,
+    expected_port: Option<u16>,
+) -> SplitFlowResult<u16> {
+    if ws_url.scheme() != "ws" {
+        return Err(SplitFlowError::ContractViolation(format!(
+            "disallowed CDP WebSocket scheme '{}' in '{ws_url}' (only 'ws' allowed)",
+            ws_url.scheme()
+        )));
+    }
+    if !ws_url.username().is_empty() || ws_url.password().is_some() {
+        return Err(SplitFlowError::ContractViolation(format!(
+            "URL userinfo is forbidden in CDP WebSocket URL '{ws_url}'"
+        )));
+    }
+    if ws_url.host() != Some(Host::Ipv4(Ipv4Addr::LOCALHOST)) {
+        return Err(SplitFlowError::ContractViolation(format!(
+            "non-127.0.0.1 CDP WebSocket host rejected in '{ws_url}'"
+        )));
+    }
+    let port = match ws_url.port() {
+        Some(p) if p >= 1 => p,
+        None if expected_port == Some(80) => 80,
+        _ => {
+            return Err(SplitFlowError::ContractViolation(format!(
+                "CDP WebSocket URL '{ws_url}' must specify an explicit port in 1..=65535"
+            )));
+        }
+    };
+    if let Some(exp) = expected_port {
+        if exp == 0 || port != exp {
+            return Err(SplitFlowError::ContractViolation(format!(
+                "CDP WebSocket URL '{ws_url}' port {port} does not match expected CDP port {exp}"
+            )));
+        }
+    }
+    let path = ws_url.path();
+    if !path.starts_with('/')
+        || path.starts_with("//")
+        || path.contains('\\')
+        || path.split('/').any(|seg| seg == ".." || seg == ".")
+    {
+        return Err(SplitFlowError::ContractViolation(format!(
+            "CDP WebSocket URL '{ws_url}' has invalid path '{path}'"
+        )));
+    }
+    if ws_url.fragment().is_some() {
+        return Err(SplitFlowError::ContractViolation(format!(
+            "CDP WebSocket URL '{ws_url}' must not contain a fragment"
+        )));
+    }
+    Ok(port)
+}
+
+/// Connect to a validated browser-level CDP WebSocket endpoint (`ws://127.0.0.1:<port>/...`)
+/// and issue `Browser.close` within `timeout` (`DD-51-04`).
+pub async fn send_browser_close_to_endpoint(
+    browser_ws_url: &Url,
+    expected_port: Option<u16>,
+    timeout: Duration,
+) -> SplitFlowResult<BrowserCloseOutcome> {
+    verify_cdp_ws_loopback_url(browser_ws_url, expected_port)?;
+    if timeout.is_zero() {
+        return Err(SplitFlowError::Verifier(
+            "Browser.close endpoint connect timed out".into(),
+        ));
+    }
+    let deadline = Instant::now() + timeout;
+    let sess = CdpSession::connect_with_expected_port(browser_ws_url, expected_port, timeout).await?;
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let res = sess.request_browser_close(remaining).await;
+    drop(sess);
+    res
+}
+
 /// Accumulated CDP telemetry collected asynchronously by [`CdpSession`] (`DD-3`, `DD-39-2`).
 #[derive(Debug, Default, Clone)]
 pub struct CdpTelemetry {
@@ -439,11 +632,11 @@ pub struct CdpTelemetry {
     pub navigated_urls: Vec<String>,
 }
 
-/// Lightweight `tokio-tungstenite` Chrome DevTools Protocol (CDP) multiplexer (`DD-3`).
+/// Lightweight `tokio-tungstenite` Chrome DevTools Protocol (CDP) multiplexer (`DD-3`, `DD-51-03`, `DD-51-04`).
 pub struct CdpSession {
     next_id: AtomicU64,
     outbound_tx: mpsc::UnboundedSender<String>,
-    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>,
+    pending: Arc<Mutex<PendingRpcMap>>,
     telemetry: Arc<Mutex<CdpTelemetry>>,
     load_event_tx: broadcast::Sender<()>,
     same_doc_tx: broadcast::Sender<String>,
@@ -453,6 +646,18 @@ pub struct CdpSession {
 impl CdpSession {
     /// Connect to a validated loopback CDP WebSocket endpoint (`ws://127.0.0.1:<port>/...`).
     pub async fn connect(ws_url: &Url, timeout: Duration) -> SplitFlowResult<Self> {
+        Self::connect_with_expected_port(ws_url, None, timeout).await
+    }
+
+    /// Connect to a validated loopback CDP WebSocket endpoint while verifying `expected_port`
+    /// consistency (including WHATWG `:80` default port normalization) (`DD-51-03`).
+    pub async fn connect_with_expected_port(
+        ws_url: &Url,
+        expected_port: Option<u16>,
+        timeout: Duration,
+    ) -> SplitFlowResult<Self> {
+        verify_cdp_ws_loopback_url(ws_url, expected_port)?;
+
         let mut ws_config = WebSocketConfig::default();
         ws_config.max_message_size = Some(MAX_CDP_MESSAGE_BYTES);
         ws_config.max_frame_size = Some(MAX_CDP_MESSAGE_BYTES);
@@ -471,16 +676,19 @@ impl CdpSession {
 
         let (mut ws_sink, mut ws_source) = ws_stream.split();
         let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<String>();
-        let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let pending: Arc<Mutex<PendingRpcMap>> = Arc::new(Mutex::new(PendingRpcMap::default()));
         let telemetry = Arc::new(Mutex::new(CdpTelemetry::default()));
         let (load_event_tx, _) = broadcast::channel::<()>(64);
         let (same_doc_tx, _) = broadcast::channel::<String>(64);
 
+        let pending_writer = Arc::clone(&pending);
         let writer_handle = tokio::spawn(async move {
             while let Some(text) = outbound_rx.recv().await {
                 if let Err(err) = ws_sink.send(Message::Text(text.into())).await {
                     warn!(error = %err, "CDP WebSocket write failed");
+                    if let Ok(mut map) = pending_writer.lock() {
+                        map.mark_closed_and_drain("CDP WebSocket write failed");
+                    }
                     break;
                 }
             }
@@ -515,7 +723,7 @@ impl CdpSession {
                     let tx_opt = pending_reader
                         .lock()
                         .ok()
-                        .and_then(|mut map| map.remove(&id));
+                        .and_then(|mut map| map.callers.remove(&id));
                     if let Some(tx) = tx_opt {
                         if let Some(err_obj) = msg.get("error") {
                             let message = err_obj
@@ -541,11 +749,9 @@ impl CdpSession {
                 }
             }
 
-            // Fail any remaining in-flight RPC callers if the socket closed unexpectedly.
+            // Mark session closed and fail any remaining in-flight RPC callers immediately (`DD-51-04`).
             if let Ok(mut map) = pending_reader.lock() {
-                for (_, tx) in map.drain() {
-                    let _ = tx.send(Err("CDP WebSocket closed before response".into()));
-                }
+                map.mark_closed_and_drain("CDP WebSocket closed before response");
             }
         });
 
@@ -574,7 +780,12 @@ impl CdpSession {
                 .pending
                 .lock()
                 .map_err(|_| SplitFlowError::Verifier("CDP pending map lock poisoned".into()))?;
-            map.insert(id, tx);
+            if map.closed {
+                return Err(SplitFlowError::Verifier(format!(
+                    "CDP WebSocket already closed before sending '{method}'"
+                )));
+            }
+            map.callers.insert(id, tx);
         }
 
         let payload = json!({
@@ -586,7 +797,8 @@ impl CdpSession {
 
         if self.outbound_tx.send(payload).is_err() {
             if let Ok(mut map) = self.pending.lock() {
-                map.remove(&id);
+                map.closed = true;
+                map.callers.remove(&id);
             }
             return Err(SplitFlowError::Verifier(format!(
                 "CDP WebSocket channel closed while sending '{method}'"
@@ -595,20 +807,47 @@ impl CdpSession {
 
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(Ok(val))) => Ok(val),
-            Ok(Ok(Err(err_msg))) => Err(SplitFlowError::Verifier(format!(
-                "CDP command '{method}' failed: {err_msg}"
-            ))),
+            Ok(Ok(Err(err_msg))) => {
+                if err_msg.starts_with(SOCKET_CLOSED_AFTER_SEND_PREFIX) {
+                    Err(SplitFlowError::Verifier(format!(
+                        "{SOCKET_CLOSED_AFTER_SEND_PREFIX} during '{method}': {err_msg}"
+                    )))
+                } else {
+                    Err(SplitFlowError::Verifier(format!(
+                        "CDP command '{method}' failed: {err_msg}"
+                    )))
+                }
+            }
             Ok(Err(_)) => Err(SplitFlowError::Verifier(format!(
-                "CDP command '{method}' dropped before reply"
+                "{SOCKET_CLOSED_AFTER_SEND_PREFIX} CDP command '{method}' dropped before reply"
             ))),
             Err(_) => {
                 if let Ok(mut map) = self.pending.lock() {
-                    map.remove(&id);
+                    map.callers.remove(&id);
                 }
                 Err(SplitFlowError::Verifier(format!(
                     "CDP command '{method}' timed out"
                 )))
             }
+        }
+    }
+
+    /// Request graceful browser shutdown via CDP `Browser.close` within `timeout` (`DD-51-04`).
+    pub async fn request_browser_close(
+        &self,
+        timeout: Duration,
+    ) -> SplitFlowResult<BrowserCloseOutcome> {
+        if timeout.is_zero() {
+            return Err(SplitFlowError::Verifier(
+                "CDP command 'Browser.close' timed out".into(),
+            ));
+        }
+        match self.send_command("Browser.close", json!({}), timeout).await {
+            Ok(_) => Ok(BrowserCloseOutcome::Acknowledged),
+            Err(SplitFlowError::Verifier(msg)) if msg.starts_with(SOCKET_CLOSED_AFTER_SEND_PREFIX) => {
+                Ok(BrowserCloseOutcome::SocketClosedAfterSend)
+            }
+            Err(other) => Err(other),
         }
     }
 
@@ -1229,15 +1468,16 @@ impl CdpSession {
     }
 
     /// Poll `/json/list` on `cdp_port` for a `"type": "page"` target whose `title` or `url`
-    /// contains `target_query`, reconnect this session's WebSocket to that target, enable CDP
-    /// domains, preserve prior telemetry, and return the matched target's URL (`DD-59-3`).
-    pub async fn switch_window(
-        &mut self,
+    /// contains `target_query`, connect a new `CdpSession` to that target with strict
+    /// `ws://127.0.0.1:<cdp_port>/...` validation, enable CDP domains, merge prior telemetry,
+    /// and return `(new_session, matched_url)` (`DD-59-3`, `DD-51-03`).
+    pub async fn switch_window_session(
+        &self,
         http_client: &reqwest::Client,
         cdp_port: u16,
         target_query: &str,
         timeout: Duration,
-    ) -> SplitFlowResult<String> {
+    ) -> SplitFlowResult<(Self, String)> {
         let list_url = Url::parse(&format!("http://127.0.0.1:{cdp_port}/json/list"))
             .expect("loopback /json/list URL is valid");
         let deadline = Instant::now() + timeout;
@@ -1265,17 +1505,8 @@ impl CdpSession {
                                 None
                             }
                         }) {
-                            let ws_url = Url::parse(&ws_str).map_err(|err| {
-                                SplitFlowError::Verifier(format!(
-                                    "switch_window invalid webSocketDebuggerUrl '{ws_str}': {err}"
-                                ))
-                            })?;
-                            verify_loopback_url(&ws_url, &["ws"])?;
-                            if ws_url.port_or_known_default() != Some(cdp_port) {
-                                return Err(SplitFlowError::Verifier(format!(
-                                    "switch_window webSocketDebuggerUrl '{ws_url}' port does not match expected CDP port {cdp_port}"
-                                )));
-                            }
+                            let (ws_url, _) =
+                                verify_cdp_ws_loopback_url_str(&ws_str, Some(cdp_port))?;
                             break (ws_url, page_url);
                         }
                     }
@@ -1298,10 +1529,27 @@ impl CdpSession {
         let remaining = deadline
             .saturating_duration_since(Instant::now())
             .max(Duration::from_secs(2));
-        let new_session = Self::connect(&matched_ws, remaining).await?;
+        let new_session =
+            Self::connect_with_expected_port(&matched_ws, Some(cdp_port), remaining).await?;
         new_session.enable_domains(remaining).await?;
         let prior = self.telemetry_snapshot();
         new_session.merge_telemetry(&prior);
+        Ok((new_session, matched_url))
+    }
+
+    /// Poll `/json/list` on `cdp_port` for a `"type": "page"` target whose `title` or `url`
+    /// contains `target_query`, reconnect this session's WebSocket to that target, enable CDP
+    /// domains, preserve prior telemetry, and return the matched target's URL (`DD-59-3`).
+    pub async fn switch_window(
+        &mut self,
+        http_client: &reqwest::Client,
+        cdp_port: u16,
+        target_query: &str,
+        timeout: Duration,
+    ) -> SplitFlowResult<String> {
+        let (new_session, matched_url) = self
+            .switch_window_session(http_client, cdp_port, target_query, timeout)
+            .await?;
         *self = new_session;
         Ok(matched_url)
     }
