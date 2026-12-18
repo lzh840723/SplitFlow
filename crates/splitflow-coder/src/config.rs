@@ -23,7 +23,10 @@ pub const MAX_MODEL_CHAIN_LEN: usize = 8;
 /// Default timeout in milliseconds for the 0-token `agy usage --json` preflight probe (`DD-48-1`).
 pub const DEFAULT_USAGE_PREFLIGHT_TIMEOUT_MS: u64 = 3_000;
 
-/// Configuration for [`crate::HeadlessCoderAdapter`] (`DD-1`, `DD-48-1`, `DD-62-2`, `DD-62-3`).
+/// Default zero-output first-byte startup timeout in seconds (`DD-44-04`).
+pub const DEFAULT_FIRST_BYTE_TIMEOUT_SECS: u64 = 60;
+
+/// Configuration for [`crate::HeadlessCoderAdapter`] (`DD-1`, `DD-48-1`, `DD-62-2`, `DD-62-3`, `DD-44-04`).
 #[derive(Debug, Clone)]
 pub struct CoderConfig {
     pub engine: CoderEngineKind,
@@ -38,6 +41,8 @@ pub struct CoderConfig {
     pub usage_preflight_timeout: Duration,
     /// Optional sliding inactivity timeout (`None` disables idle watchdog).
     pub idle_timeout: Option<Duration>,
+    /// Optional zero-output first-byte startup timeout (`None` disables first-byte watchdog, `DD-44-04`).
+    pub first_byte_timeout: Option<Duration>,
     /// Optional path to `<state_dir>/model_cooldowns.json` persistent 429 cooldown ledger (`#54`).
     pub cooldown_ledger_path: Option<PathBuf>,
     /// Base exponential-backoff cooldown duration in seconds (`#54`, default `300`).
@@ -63,6 +68,7 @@ impl Default for CoderConfig {
             agy_usage_preflight: true,
             usage_preflight_timeout: Duration::from_millis(DEFAULT_USAGE_PREFLIGHT_TIMEOUT_MS),
             idle_timeout: Some(Duration::from_secs(DEFAULT_CODER_IDLE_TIMEOUT_SECS)),
+            first_byte_timeout: Some(Duration::from_secs(DEFAULT_FIRST_BYTE_TIMEOUT_SECS)),
             cooldown_ledger_path: None,
             model_cooldown_base_secs: DEFAULT_MODEL_COOLDOWN_BASE_SECS,
             enable_codex_engine: false,
@@ -176,6 +182,12 @@ impl CoderConfig {
                 };
             }
         }
+        if let Ok(raw_fb) = std::env::var("SPLITFLOW_CODER_FIRST_BYTE_TIMEOUT_SECONDS") {
+            let trimmed = raw_fb.trim();
+            if !trimmed.is_empty() {
+                cfg.first_byte_timeout = parse_first_byte_timeout_seconds(trimmed)?;
+            }
+        }
         if let Ok(raw_cd) = std::env::var("SPLITFLOW_MODEL_COOLDOWN_BASE_SECS") {
             let trimmed = raw_cd.trim();
             if !trimmed.is_empty() {
@@ -194,6 +206,25 @@ impl CoderConfig {
         }
 
         Ok(cfg)
+    }
+}
+
+/// Parse `SPLITFLOW_CODER_FIRST_BYTE_TIMEOUT_SECONDS` (`0` = disabled, `1..=MAX_RUNTIME_SECONDS`).
+pub fn parse_first_byte_timeout_seconds(raw: &str) -> SplitFlowResult<Option<Duration>> {
+    let secs: u64 = raw.trim().parse().map_err(|_| {
+        SplitFlowError::ContractViolation(format!(
+            "SPLITFLOW_CODER_FIRST_BYTE_TIMEOUT_SECONDS '{raw}' must be an integer in 0..={MAX_RUNTIME_SECONDS}"
+        ))
+    })?;
+    if secs > MAX_RUNTIME_SECONDS {
+        return Err(SplitFlowError::ContractViolation(format!(
+            "SPLITFLOW_CODER_FIRST_BYTE_TIMEOUT_SECONDS ({secs}) exceeds maximum {MAX_RUNTIME_SECONDS}"
+        )));
+    }
+    if secs == 0 {
+        Ok(None)
+    } else {
+        Ok(Some(Duration::from_secs(secs)))
     }
 }
 

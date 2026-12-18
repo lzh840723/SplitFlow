@@ -15,7 +15,8 @@ use splitflow_core::{
     AppRuntimeKind, AuthGuardAdapter, CoderEngineAdapter, CoderEngineKind, CoderTaskSpec,
     GuiPlaybookSpec, IntegrationProbeSpec, JobSnapshot, JobStatus, JobSupervisor,
     LocalVerifierAdapter, NotificationHookAdapter, ProbeActionKind, SplitFlowError,
-    SplitFlowResult, WorkspaceInspection, WorkspaceManagerAdapter, WorktreeContext,
+    SplitFlowResult, WorkspaceInspection, WorkspaceManagerAdapter, WorkspacePrepareOutcome,
+    WorktreeContext,
 };
 use splitflowd::{
     serve_gateway_with_shutdown, AgyQaVerifierAdapter, CoderEngineKey, DaemonConfig,
@@ -80,6 +81,8 @@ struct PrepareCall {
     issue_number: u64,
     branch: String,
     install_deps: bool,
+    update_lockfile: bool,
+    push_lockfile: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,20 +116,57 @@ impl WorkspaceManagerAdapter for MockWorkspaceManager {
         branch_name: &str,
         install_deps: bool,
     ) -> SplitFlowResult<WorktreeContext> {
+        let out = self
+            .prepare_with_lockfile_sync(repo_name, issue_number, branch_name, install_deps, false, false)
+            .await?;
+        Ok(out.worktree)
+    }
+
+    async fn prepare_with_lockfile_sync(
+        &self,
+        repo_name: &str,
+        issue_number: u64,
+        branch_name: &str,
+        install_deps: bool,
+        update_lockfile: bool,
+        push_lockfile: bool,
+    ) -> SplitFlowResult<WorkspacePrepareOutcome> {
+        if push_lockfile && !update_lockfile {
+            return Err(SplitFlowError::ContractViolation(
+                "push_lockfile=true requires update_lockfile=true".into(),
+            ));
+        }
         self.prepare_calls.lock().unwrap().push(PrepareCall {
             repo: repo_name.to_owned(),
             issue_number,
             branch: branch_name.to_owned(),
             install_deps,
+            update_lockfile,
+            push_lockfile,
         });
-        Ok(WorktreeContext {
+        let head_commit = if update_lockfile {
+            "4444444444444444444444444444444444444444".to_owned()
+        } else {
+            "07f5b07cb6d9ee5f77e0c2bacfb61613cdf1899d".to_owned()
+        };
+        let worktree = WorktreeContext {
             repo_name: repo_name.to_owned(),
             issue_number,
             branch_name: branch_name.to_owned(),
             worktree_path: PathBuf::from(format!("/tmp/{repo_name}-wt-{issue_number}")),
             base_commit: "07f5b07cb6d9ee5f77e0c2bacfb61613cdf1899d".into(),
-            head_commit: "07f5b07cb6d9ee5f77e0c2bacfb61613cdf1899d".into(),
-        })
+            head_commit: head_commit.clone(),
+        };
+        if update_lockfile {
+            Ok(WorkspacePrepareOutcome {
+                worktree,
+                updated_lockfiles: vec!["pnpm-lock.yaml".into()],
+                lockfile_commit: Some(head_commit),
+                lockfile_pushed: push_lockfile,
+            })
+        } else {
+            Ok(WorkspacePrepareOutcome::from_worktree(worktree))
+        }
     }
 
     async fn inspect(
@@ -1128,6 +1168,8 @@ async fn tc_07_channel1_workspace_tools_and_cache_lifecycle() {
             issue_number: 10,
             branch: "feat/10".into(),
             install_deps: true,
+            update_lockfile: false,
+            push_lockfile: false,
         }]
     );
     assert_eq!(
@@ -3637,6 +3679,7 @@ async fn tc_59_07_mcp_tauri_headless_instances_forwarding_and_schema_parity() {
     server.shutdown().await.unwrap();
 }
 
+
 // ---------------------------------------------------------------------------
 // TC-62-07: Server-Side Inline Wait Clamp, Codex Disablement & dispatch_agy_qa Contract
 // ---------------------------------------------------------------------------
@@ -3806,6 +3849,8 @@ async fn tc_62_07_mcp_inline_wait_clamp_codex_disabled_and_dispatch_agy_qa_contr
             issue_number: DEFAULT_QA_WORKTREE_ISSUE_NUMBER,
             branch: DEFAULT_QA_BRANCH.into(),
             install_deps: true,
+            update_lockfile: false,
+            push_lockfile: false,
         }]
     );
     let qa_calls = server.agy_qa_verifier.qa_calls.lock().unwrap();
@@ -3989,4 +4034,315 @@ async fn tc_62_07_mcp_inline_wait_clamp_codex_disabled_and_dispatch_agy_qa_contr
     }
 
     server.shutdown().await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// TC-44-07: workspace_prepare Lockfile Sync Wire Contract, Cache Coherence &
+//           SPLITFLOW_CODER_FIRST_BYTE_TIMEOUT_SECONDS Production Assembly
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn tc_44_07_workspace_prepare_lockfile_sync_wire_cache_and_first_byte_assembly() {
+    // 1. DaemonConfig::from_lookup parsing & range validation for SPLITFLOW_CODER_FIRST_BYTE_TIMEOUT_SECONDS
+    let mut env = full_env_map();
+    let default_cfg = DaemonConfig::from_lookup(|k| env.get(k).cloned()).unwrap();
+    assert_eq!(default_cfg.coder_first_byte_timeout_seconds, 60);
+
+    env.insert("SPLITFLOW_CODER_FIRST_BYTE_TIMEOUT_SECONDS".into(), "0".into());
+    let zero_cfg = DaemonConfig::from_lookup(|k| env.get(k).cloned()).unwrap();
+    assert_eq!(zero_cfg.coder_first_byte_timeout_seconds, 0);
+
+    for bad_val in ["-1", "7201", "abc"] {
+        env.insert(
+            "SPLITFLOW_CODER_FIRST_BYTE_TIMEOUT_SECONDS".into(),
+            bad_val.into(),
+        );
+        assert!(
+            matches!(
+                DaemonConfig::from_lookup(|k| env.get(k).cloned()),
+                Err(SplitFlowError::ContractViolation(_))
+            ),
+            "expected ContractViolation for SPLITFLOW_CODER_FIRST_BYTE_TIMEOUT_SECONDS='{bad_val}'"
+        );
+    }
+    env.remove("SPLITFLOW_CODER_FIRST_BYTE_TIMEOUT_SECONDS");
+
+    // 2. MCP JSON-RPC wire validation, backward-compatible defaults, and GatewayState head_commit cache refresh
+    let cfg = DaemonConfig::from_lookup(|k| env.get(k).cloned()).unwrap();
+    let server = TestServer::spawn(cfg, Arc::new(MockAuthGuard::default_users())).await;
+    let (session_id, _) = server.mcp_initialize("tok-lzh").await;
+
+    // 2a. push_lockfile=true with update_lockfile=false (or omitted) -> JSON-RPC -32602 invalid_params
+    let (bad_status, bad_resp) = server
+        .mcp_rpc(
+            "tok-lzh",
+            &session_id,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 44071,
+                "method": "tools/call",
+                "params": {
+                    "name": "workspace_prepare",
+                    "arguments": {
+                        "repo": "DropZone",
+                        "issue_number": 203,
+                        "branch": "feat/203-livekit",
+                        "push_lockfile": true
+                    }
+                }
+            }),
+        )
+        .await;
+    assert_eq!(bad_status, 200);
+    assert_eq!(bad_resp["error"]["code"], json!(-32602));
+    assert!(server.workspace.prepare_calls.lock().unwrap().is_empty());
+
+    // 2b. Default call omitting update_lockfile/push_lockfile -> exact 6 WorktreeContext keys
+    let (def_status, def_resp) = server
+        .mcp_rpc(
+            "tok-lzh",
+            &session_id,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 44072,
+                "method": "tools/call",
+                "params": {
+                    "name": "workspace_prepare",
+                    "arguments": {
+                        "repo": "DropZone",
+                        "issue_number": 203,
+                        "branch": "feat/203-livekit"
+                    }
+                }
+            }),
+        )
+        .await;
+    assert_eq!(def_status, 200);
+    assert_ne!(def_resp["result"]["isError"], json!(true));
+    let def_payload: Value =
+        serde_json::from_str(def_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(def_payload.get("updated_lockfiles").is_none());
+    assert!(def_payload.get("lockfile_commit").is_none());
+    assert!(def_payload.get("lockfile_pushed").is_none());
+
+    // 2c. Explicit opt-in update_lockfile=true, push_lockfile=true -> updates GatewayState cached head_commit
+    let (sync_status, sync_resp) = server
+        .mcp_rpc(
+            "tok-lzh",
+            &session_id,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 44073,
+                "method": "tools/call",
+                "params": {
+                    "name": "workspace_prepare",
+                    "arguments": {
+                        "repo": "DropZone",
+                        "issue_number": 203,
+                        "branch": "feat/203-livekit",
+                        "install_deps": true,
+                        "update_lockfile": true,
+                        "push_lockfile": true
+                    }
+                }
+            }),
+        )
+        .await;
+    assert_eq!(sync_status, 200);
+    assert_ne!(sync_resp["result"]["isError"], json!(true));
+    let sync_payload: Value =
+        serde_json::from_str(sync_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(sync_payload["updated_lockfiles"], json!(["pnpm-lock.yaml"]));
+    assert_eq!(
+        sync_payload["lockfile_commit"],
+        json!("4444444444444444444444444444444444444444")
+    );
+    assert_eq!(
+        sync_payload["head_commit"],
+        json!("4444444444444444444444444444444444444444")
+    );
+    assert_eq!(sync_payload["lockfile_pushed"], json!(true));
+
+    // Verify Stage 4a run_integration_probe immediately sees the updated lockfile head_commit
+    let (probe_status, probe_resp) = server
+        .mcp_rpc(
+            "tok-lzh",
+            &session_id,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 44074,
+                "method": "tools/call",
+                "params": {
+                    "name": "run_integration_probe",
+                    "arguments": {
+                        "repo": "DropZone",
+                        "issue_number": 203,
+                        "runtime_kind": "cli"
+                    }
+                }
+            }),
+        )
+        .await;
+    assert_eq!(probe_status, 200);
+    assert_ne!(probe_resp["result"]["isError"], json!(true));
+    {
+        let probe_calls = server.probe_verifier.probe_calls.lock().unwrap();
+        assert_eq!(probe_calls.len(), 1);
+        assert_eq!(
+            probe_calls[0].worktree.head_commit,
+            "4444444444444444444444444444444444444444"
+        );
+    }
+
+    server.supervisor.set_status("job-probe-1", JobStatus::Succeeded);
+    let _ = server
+        .mcp_rpc(
+            "tok-lzh",
+            &session_id,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 44075,
+                "method": "tools/call",
+                "params": {
+                    "name": "poll_job",
+                    "arguments": { "job_id": "job-probe-1" }
+                }
+            }),
+        )
+        .await;
+    server.shutdown().await.unwrap();
+
+    // 3. Production assembly check: SupervisorCoderSpawner wires first_byte_timeout + coder_diagnostic
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command as StdCmd;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let roots = tmp.path().join("roots");
+        let origin = tmp.path().join("origin");
+        let origin_bare = origin.join("Demo.git");
+        let repo_dir = roots.join("Demo");
+        let state_dir = tmp.path().join("state");
+        std::fs::create_dir_all(&roots).unwrap();
+        std::fs::create_dir_all(&origin).unwrap();
+
+        let git = |cwd: &std::path::Path, args: &[&str]| {
+            let st = StdCmd::new("git")
+                .arg("-C")
+                .arg(cwd)
+                .args(args)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .status()
+                .unwrap();
+            assert!(st.success());
+        };
+        git(&origin, &["init", "--bare", "--initial-branch=main", "Demo.git"]);
+        git(
+            &roots,
+            &[
+                "clone",
+                origin_bare.to_str().unwrap(),
+                repo_dir.to_str().unwrap(),
+            ],
+        );
+        git(&repo_dir, &["config", "user.email", "t@splitflow.local"]);
+        git(&repo_dir, &["config", "user.name", "T"]);
+        std::fs::create_dir_all(repo_dir.join("docs/design/issue-44")).unwrap();
+        std::fs::create_dir_all(repo_dir.join("src")).unwrap();
+        std::fs::write(repo_dir.join("docs/design/issue-44/design.md"), "# Frozen\n").unwrap();
+        std::fs::write(repo_dir.join("src/lib.rs"), "// init\n").unwrap();
+        git(&repo_dir, &["add", "."]);
+        git(&repo_dir, &["commit", "-m", "init"]);
+        git(&repo_dir, &["push", "-u", "origin", "main"]);
+        git(&origin_bare, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+
+        let silent_claude = tmp.path().join("silent-claude.sh");
+        std::fs::write(&silent_claude, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        let mut p = std::fs::metadata(&silent_claude).unwrap().permissions();
+        p.set_mode(0o755);
+        std::fs::set_permissions(&silent_claude, p).unwrap();
+
+        let mut prod_env = full_env_map();
+        prod_env.insert("SPLITFLOW_INGRESS_MODE".into(), "local".into());
+        prod_env.insert(
+            "SPLITFLOW_PUBLIC_BASE_URL".into(),
+            "http://127.0.0.1:8765".into(),
+        );
+        prod_env.insert("SPLITFLOW_AUTH_PROVIDER".into(), "github_oauth".into());
+        prod_env.insert("GITHUB_OAUTH_CLIENT_ID".into(), "gh-client-44".into());
+        prod_env.insert("GITHUB_OAUTH_CLIENT_SECRET".into(), "gh-secret-44".into());
+        prod_env.insert("SPLITFLOW_ALLOWED_GITHUB_USERS".into(), "lzh840723".into());
+        prod_env.insert(
+            "SPLITFLOW_ALLOWED_REDIRECT_URIS".into(),
+            "https://client.example.com/oauth/callback".into(),
+        );
+        prod_env.insert(
+            "SPLITFLOW_ALLOWED_CLIENT_IDS".into(),
+            "gemini-mobile-mcp".into(),
+        );
+        prod_env.insert(
+            "SPLITFLOW_JWT_SIGNING_SECRET".into(),
+            "0123456789abcdef0123456789abcdef".into(),
+        );
+        prod_env.insert("SPLITFLOW_REPO_ROOTS".into(), roots.display().to_string());
+        prod_env.insert("SPLITFLOW_STATE_DIR".into(), state_dir.display().to_string());
+        prod_env.insert(
+            "SPLITFLOW_CLAUDE_BIN".into(),
+            silent_claude.display().to_string(),
+        );
+        prod_env.insert(
+            "SPLITFLOW_CODER_FIRST_BYTE_TIMEOUT_SECONDS".into(),
+            "1".into(),
+        );
+        let prod_cfg = DaemonConfig::from_lookup(|k| prod_env.get(k).cloned()).unwrap();
+        let auth_cfg = splitflowd::build_auth_config(&prod_cfg).unwrap();
+        let auth_guard = Arc::new(splitflow_auth::SplitFlowAuthGuard::new(auth_cfg).unwrap());
+        let (adapters, _) =
+            splitflowd::build_production_adapters_with_auth_guard(&prod_cfg, auth_guard).unwrap();
+
+        let wt = adapters
+            .workspace_manager
+            .prepare("Demo", 44, "feat/44-prod", false)
+            .await
+            .unwrap();
+        let claude_engine = adapters.coder_engine(CoderEngineKind::Claude).unwrap();
+        let job_id = claude_engine
+            .dispatch_coding(CoderTaskSpec {
+                worktree: wt,
+                spec_path: "docs/design/issue-44/design.md".into(),
+                allowed_paths: vec!["src".into()],
+                instruction: "noop".into(),
+                test_commands: Vec::new(),
+                engine: CoderEngineKind::Claude,
+                model_hint: None,
+                effort_hint: None,
+                max_runtime_seconds: 15,
+            })
+            .await
+            .unwrap();
+
+        let mut terminal: Option<JobSnapshot> = None;
+        for _ in 0..80 {
+            let snap = adapters.job_supervisor.poll(&job_id, 50).await.unwrap();
+            if matches!(snap.status, JobStatus::TimedOut | JobStatus::Failed | JobStatus::Succeeded) {
+                terminal = Some(snap);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let snap = terminal.expect("production supervisor must trigger 1s first_byte_timeout");
+        assert_eq!(snap.status, JobStatus::TimedOut);
+        assert_eq!(
+            snap.metadata.get("timeout_reason"),
+            Some(&json!("first_byte_timeout"))
+        );
+        assert_eq!(
+            snap.metadata["coder_diagnostic"]["category"],
+            json!("stdin_or_interactive_blocked")
+        );
+        assert!(snap
+            .log_tail
+            .iter()
+            .any(|l| l.contains("[splitflow:diagnostic] stdin_or_interactive_blocked:")));
+    }
 }

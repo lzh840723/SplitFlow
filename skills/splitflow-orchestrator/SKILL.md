@@ -18,8 +18,9 @@ description: >-
    - 绝不允许在没有冻结设计文档（`spec_path`）和明确写入白名单（`allowed_paths`）的情况下调用 `dispatch_coder_job`。
    - 绝不允许使用 `dispatch_coder_job`（如本地 `agy -p`）去做需求探索、全仓盲搜、拉起开发服务器、点击浏览器画面或排查冗长报错日志。
    - **严禁在 `dispatch_coder_job` 中要求 `agy` 执行全仓测试套件（如 `pnpm verify:release`、`cargo test --workspace`）或生产打包构建**：`agy` 仅负责编写实现源码与单元测试源码（至多执行一次极速单文件语法/类型/单测检查），写完即提交并推送分支，将全量单测与构建全部卸载给 Stage 4a 0-Agy-Token CLI 门禁。
-2. **确定性动作 0-Token 优先**
+2. **确定性动作 0-Token 优先（含受控锁文件同步兜底）**
    - 凡是建/删 `git worktree`、装锁文件依赖、查本地分支状态、拉尾部日志，一律调用通道一（`workspace_*`），禁止派发 AI 子任务。
+   - 当你在云端通过 `gh_branch_push` 修改了 `package.json` 或 `Cargo.toml`（或本机编码 CLI 因 `coder_diagnostic` 报告鉴权/交互阻塞而改走云端推代码）需要同步大型锁文件时，直接调用 `workspace_prepare(repo, issue_number, branch, install_deps=true, update_lockfile=true, push_lockfile=true)`，在 **0 AI Token** 下自动生成锁文件、强制校验仅根级锁文件白名单变更、提交并推送到特性分支，随后直接进入 Stage 4a/4b。
 3. **结合测试、全量构建/单测与画面确认 0-Agy-Token 两段式隔离（Stage 4a → Stage 4b）**
    - **Stage 4a（0-Agy-Token CLI 全量单测与构建门禁）**：先调用 `run_integration_probe(runtime_kind="cli", routes_or_scenarios=[...])` 在 Mac 本机以 0 Agy Token 执行全仓单测与构建（复用 `.splitflow/probe.json` 命名场景如 `"test"` / `"verify"` 或自动探测 `package.json` 脚本），通过后再进入真机宿主探测。
    - **Stage 4b（0-Agy-Token 真机宿主探针与多模态视觉裁决）**：调用 `run_integration_probe(runtime_kind="tauri"|"electron"|"web"|"backend_service", ..., headless=false, instances=1..=2, steps=[...], capture_screenshots=true)`：
@@ -31,7 +32,7 @@ description: >-
 4. **同回合连续服务端长轮询（严禁 `invoke_subagent` 定时唤醒断帧）**
    - `dispatch_coder_job`、`run_integration_probe`、`dispatch_agy_qa`、`dispatch_local_gemini_gui` 均为异步接口，拿到 `job_id` 后必须在**当前同一用户回合（same turn）内连续循环调用 `poll_job(job_id, wait_seconds=25, tail_lines=10)`**（服务端通过 `SPLITFLOW_MCP_MAX_INLINE_WAIT_SECONDS` 默认 25s 安全钳制防云端 ~45s 网关断连，最多 20–24 次 ≈ 8–10 分钟，期间状态变终态立即返回），直至进入终态。
    - **严禁使用 `invoke_subagent` 创建后台定时器或异步唤醒子代理去轮询**：子代理跨回合唤醒会剥离 Custom MCP 的 OAuth Token 导致鉴权帧断裂（OAuth frame break）。
-   - 若 `poll_job` 发现任务偏离 `allowed_paths`、陷入重复报错死循环或耗时异常，立即调用 `stop_job` 熔断止损。
+   - 若 `poll_job` 发现任务偏离 `allowed_paths`、陷入重复报错死循环、耗时异常或命中 `metadata.coder_diagnostic`（`auth_expired` / `stdin_or_interactive_blocked` / `network_timeout` / `quota_exhausted`），立即调用 `stop_job` 熔断止损或按诊断建议切换模型 / 改走 `gh_branch_push` + `workspace_prepare(update_lockfile=true, push_lockfile=true)` 0-Token 锁文件兜底。
 5. **Fail-Closed 收尾门禁**
    - 未确认 PR 行内 Review 评论全部闭环、未拿到真机探针 `uncaught_exceptions == []` 且 `console_errors == []` 证据前，严禁执行 `gh_pr_merge`（或外部 `merge_pull_request`）或关闭 Issue。
 

@@ -6,14 +6,24 @@
     {
       "name": "workspace_prepare",
       "channel": "workspace_deterministic",
-      "description": "Create or reuse an isolated sibling git worktree for an issue, install frozen dependencies, and verify pre-coding readiness (0 AI tokens).",
+      "description": "Create or reuse an isolated sibling git worktree for an issue, optionally sync and push allowlisted dependency lockfiles on the feature branch (update_lockfile / push_lockfile, default false), install frozen dependencies, and verify pre-coding readiness (0 AI tokens).",
       "inputSchema": {
         "type": "object",
         "properties": {
           "repo": { "type": "string", "description": "Local repository directory name." },
           "issue_number": { "type": "integer", "minimum": 1 },
           "branch": { "type": "string", "description": "Target feature branch name." },
-          "install_deps": { "type": "boolean", "default": true }
+          "install_deps": { "type": "boolean", "default": true },
+          "update_lockfile": {
+            "type": "boolean",
+            "default": false,
+            "description": "Explicit opt-in (0 AI tokens): regenerate out-of-date lockfiles via allowlisted package managers, verify git diff touches only root lockfiles, and commit on the feature branch."
+          },
+          "push_lockfile": {
+            "type": "boolean",
+            "default": false,
+            "description": "Explicit opt-in (requires update_lockfile=true): push the verified lockfile-only commit to origin/<branch> (never main/master)."
+          }
         },
         "required": ["repo", "issue_number", "branch"]
       }

@@ -57,6 +57,7 @@ mod tests {
             clear_env: false,
             max_runtime,
             idle_timeout: None,
+            first_byte_timeout: None,
             initial_metadata: BTreeMap::new(),
             line_transform: None,
             post_exit_hook: None,
@@ -589,6 +590,7 @@ mod tests {
                     uncaught_exceptions: vec!["ReferenceError".into()],
                     console_errors: vec!["boom".into()],
                     extra_metadata: BTreeMap::new(),
+                    append_log_lines: Vec::new(),
                 }
             })
         }));
@@ -1189,5 +1191,112 @@ done
         let job_fb = supervisor.spawn_job(req_fb).await.unwrap();
         let snap_fb = wait_for_terminal(&supervisor, &job_fb, Duration::from_secs(3)).await;
         assert_eq!(snap_fb.status, JobStatus::Succeeded);
+    }
+
+    /// `TC-44-04`: `first_byte_timeout` terminates silent 0-byte hangs + reaps `-pgid`,
+    /// while disarming once the first raw byte arrives (even if dropped by `line_transform`).
+    #[tokio::test]
+    async fn tc_44_04_first_byte_timeout_reaps_silent_hang_and_disarms_on_first_raw_byte() {
+        let temp = TempDir::new().unwrap();
+        let state_dir = temp.path().join("state");
+        let work_dir = temp.path().join("work");
+        fs::create_dir_all(&work_dir).unwrap();
+
+        let supervisor = UnixProcessSupervisor::with_noop_notifier(
+            SupervisorConfig::with_state_dir(&state_dir),
+        )
+        .unwrap();
+
+        // 1. Silent 0-byte hang with detached grandchild -> TimedOut("first_byte_timeout") well before max_runtime
+        let witness_pid = temp.path().join("tc44-gpid");
+        let witness_fifo = temp.path().join("tc44-witness.fifo");
+        create_fifo(&witness_fifo);
+        let fifo_clone = witness_fifo.clone();
+        let fifo_open =
+            tokio::spawn(async move { tokio::fs::File::open(fifo_clone).await.unwrap() });
+
+        let silent_script = format!(
+            "sleep 60 >/dev/null 2>&1 3>\"{fifo}\" & gpid=$!; echo $gpid > \"{witness}\"; sleep 60",
+            fifo = witness_fifo.display(),
+            witness = witness_pid.display(),
+        );
+        let mut req_silent = sh_request(&work_dir, &silent_script, Duration::from_secs(10));
+        req_silent.first_byte_timeout = Some(Duration::from_millis(150));
+        req_silent.post_exit_hook = Some(Box::new(|ctx| {
+            Box::pin(async move {
+                assert_eq!(ctx.raw_output_bytes, 0);
+                PostExitOutcome {
+                    append_log_lines: vec![
+                        "[splitflow:diagnostic] stdin_or_interactive_blocked: zero output".into(),
+                    ],
+                    ..PostExitOutcome::default()
+                }
+            })
+        }));
+
+        let t0 = Instant::now();
+        let job_silent = supervisor.spawn_job(req_silent).await.unwrap();
+        let gpid: i32 = wait_for_file_nonempty(&witness_pid, Duration::from_secs(2))
+            .await
+            .parse()
+            .unwrap();
+        let fifo_reader = fifo_open.await.unwrap();
+
+        let term_silent =
+            wait_for_terminal(&supervisor, &job_silent, Duration::from_secs(3)).await;
+        assert!(
+            t0.elapsed() < Duration::from_millis(1800),
+            "expected fast first_byte_timeout, took {:?}",
+            t0.elapsed()
+        );
+        assert_eq!(term_silent.status, JobStatus::TimedOut);
+        assert_eq!(
+            term_silent.metadata.get("timeout_reason"),
+            Some(&serde_json::json!("first_byte_timeout"))
+        );
+        assert_eq!(
+            term_silent.metadata.get("raw_output_bytes"),
+            Some(&serde_json::json!(0))
+        );
+        assert!(
+            term_silent
+                .log_tail
+                .iter()
+                .any(|l| l.contains("[splitflow:diagnostic] stdin_or_interactive_blocked")),
+            "append_log_lines must be flushed before terminal snapshot: {:?}",
+            term_silent.log_tail
+        );
+        assert_pid_terminated(gpid, Some(fifo_reader)).await;
+
+        // 2. Process emits a JSON line dropped by line_transform within 20ms, then works silently for 350ms (> 2x 150ms)
+        let mut req_alive = sh_request(
+            &work_dir,
+            "printf '{\"type\":\"system\"}\\n'; sleep 0.35; echo DONE",
+            Duration::from_secs(5),
+        );
+        req_alive.first_byte_timeout = Some(Duration::from_millis(150));
+        req_alive.line_transform = Some(Arc::new(|line: &str| {
+            if line.contains("\"system\"") {
+                None
+            } else {
+                Some(line.to_owned())
+            }
+        }));
+
+        let job_alive = supervisor.spawn_job(req_alive).await.unwrap();
+        let term_alive =
+            wait_for_terminal(&supervisor, &job_alive, Duration::from_secs(3)).await;
+        assert_eq!(term_alive.status, JobStatus::Succeeded);
+        assert_eq!(term_alive.exit_code, Some(0));
+        assert!(!term_alive.metadata.contains_key("timeout_reason"));
+        assert!(
+            term_alive
+                .metadata
+                .get("raw_output_bytes")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                > 0
+        );
+        assert_eq!(term_alive.log_tail, vec!["DONE".to_string()]);
     }
 }

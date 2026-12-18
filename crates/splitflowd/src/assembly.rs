@@ -219,6 +219,8 @@ impl CoderProcessSpawner for SupervisorCoderSpawner {
         };
 
         let post_exit_audit = req.post_exit_audit;
+        let diagnostic_hook = req.diagnostic_hook;
+        let first_byte_timeout = req.first_byte_timeout;
         let post_exit_hook = Box::new(move |ctx: PostExitContext| {
             Box::pin(async move {
                 let outcome = post_exit_audit(ctx.exit_code).await;
@@ -228,6 +230,33 @@ impl CoderProcessSpawner for SupervisorCoderSpawner {
                         "boundary_violations".to_owned(),
                         json!(outcome.violations),
                     );
+                }
+                let effective_status =
+                    if ctx.provisional_status == JobStatus::Succeeded && !outcome.passed {
+                        JobStatus::Failed
+                    } else {
+                        ctx.provisional_status
+                    };
+                let mut append_log_lines = Vec::new();
+                if let Some(diag_hook) = diagnostic_hook {
+                    let timeout_reason = ctx
+                        .metadata
+                        .get("timeout_reason")
+                        .and_then(|v| v.as_str())
+                        .map(ToOwned::to_owned);
+                    let coder_ctx = splitflow_coder::CoderPostExitContext {
+                        provisional_status: effective_status,
+                        exit_code: ctx.exit_code,
+                        raw_output_bytes: ctx.raw_output_bytes,
+                        timeout_reason,
+                        captured_raw_lines: ctx.captured_raw_lines,
+                    };
+                    if let Some(diag) = diag_hook(&coder_ctx) {
+                        if let Ok(val) = serde_json::to_value(&diag) {
+                            extra_metadata.insert("coder_diagnostic".to_owned(), val);
+                        }
+                        append_log_lines.push(diag.to_log_line());
+                    }
                 }
                 let failure_reason = if !outcome.passed {
                     Some(if outcome.violations.is_empty() {
@@ -249,6 +278,7 @@ impl CoderProcessSpawner for SupervisorCoderSpawner {
                     uncaught_exceptions: Vec::new(),
                     console_errors: Vec::new(),
                     extra_metadata,
+                    append_log_lines,
                 }
             })
                 as std::pin::Pin<Box<dyn std::future::Future<Output = PostExitOutcome> + Send>>
@@ -276,6 +306,7 @@ impl CoderProcessSpawner for SupervisorCoderSpawner {
             clear_env: false,
             max_runtime: req.max_runtime,
             idle_timeout: req.idle_timeout,
+            first_byte_timeout,
             initial_metadata: req.initial_metadata,
             line_transform: Some(req.line_filter),
             post_exit_hook: Some(post_exit_hook),
@@ -329,6 +360,7 @@ impl AgyQaProcessSpawner for SupervisorQaSpawner {
                     uncaught_exceptions: outcome.uncaught_exceptions,
                     console_errors: outcome.console_errors,
                     extra_metadata: outcome.extra_metadata,
+                    append_log_lines: Vec::new(),
                 }
             })
                 as std::pin::Pin<Box<dyn std::future::Future<Output = PostExitOutcome> + Send>>
@@ -356,6 +388,7 @@ impl AgyQaProcessSpawner for SupervisorQaSpawner {
             clear_env: false,
             max_runtime: req.max_runtime,
             idle_timeout: req.idle_timeout,
+            first_byte_timeout: None,
             initial_metadata: req.initial_metadata,
             line_transform: Some(req.line_filter),
             post_exit_hook: Some(post_exit_hook),
@@ -743,6 +776,12 @@ pub fn build_production_adapters_with_auth_guard(
     let coder_spawner =
         SupervisorCoderSpawner::new(Arc::clone(&process_supervisor), Arc::clone(&job_owners));
 
+    let first_byte_timeout = if config.coder_first_byte_timeout_seconds == 0 {
+        None
+    } else {
+        Some(Duration::from_secs(config.coder_first_byte_timeout_seconds))
+    };
+
     let mut coder_engines: BTreeMap<CoderEngineKey, Arc<dyn CoderEngineAdapter>> = BTreeMap::new();
     let mut enabled_engines = vec![CoderEngineKind::Agy, CoderEngineKind::Claude];
     if config.enable_codex_engine {
@@ -760,6 +799,7 @@ pub fn build_production_adapters_with_auth_guard(
             agy_model_chain: config.agy_model_chain.clone(),
             agy_usage_preflight: config.agy_usage_preflight,
             idle_timeout,
+            first_byte_timeout,
             cooldown_ledger_path: Some(cooldown_ledger_path.clone()),
             model_cooldown_base_secs: config.model_cooldown_base_secs,
             enable_codex_engine: config.enable_codex_engine,
@@ -782,6 +822,7 @@ pub fn build_production_adapters_with_auth_guard(
             agy_model_chain: config.agy_model_chain.clone(),
             agy_usage_preflight: config.agy_usage_preflight,
             idle_timeout,
+            first_byte_timeout,
             cooldown_ledger_path: Some(cooldown_ledger_path.clone()),
             model_cooldown_base_secs: config.model_cooldown_base_secs,
             enable_codex_engine: config.enable_codex_engine,

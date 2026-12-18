@@ -146,6 +146,10 @@ pub struct WorkspacePrepareArgs {
     pub branch: String,
     #[serde(default = "default_true")]
     pub install_deps: bool,
+    #[serde(default)]
+    pub update_lockfile: bool,
+    #[serde(default)]
+    pub push_lockfile: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -266,14 +270,24 @@ pub fn build_tool_definitions() -> Vec<Tool> {
     vec![
         Tool::new(
             Cow::Borrowed("workspace_prepare"),
-            Cow::Borrowed("Create or reuse an isolated sibling git worktree for an issue, install frozen dependencies, and verify pre-coding readiness (0 AI tokens)."),
+            Cow::Borrowed("Create or reuse an isolated sibling git worktree for an issue, optionally sync and push allowlisted dependency lockfiles on the feature branch (update_lockfile / push_lockfile, default false), install frozen dependencies, and verify pre-coding readiness (0 AI tokens)."),
             schema_object(json!({
                 "type": "object",
                 "properties": {
                     "repo": { "type": "string", "description": "Local repository directory name." },
                     "issue_number": { "type": "integer", "minimum": 1 },
                     "branch": { "type": "string", "description": "Target feature branch name." },
-                    "install_deps": { "type": "boolean", "default": true }
+                    "install_deps": { "type": "boolean", "default": true },
+                    "update_lockfile": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Explicit opt-in (0 AI tokens): regenerate out-of-date lockfiles via allowlisted package managers, verify git diff touches only root lockfiles, and commit on the feature branch."
+                    },
+                    "push_lockfile": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Explicit opt-in (requires update_lockfile=true): push the verified lockfile-only commit to origin/<branch> (never main/master)."
+                    }
                 },
                 "required": ["repo", "issue_number", "branch"]
             })),
@@ -656,17 +670,30 @@ impl SplitFlowMcpHandler {
                 require_nonempty(&args.repo, "repo")?;
                 require_issue_number(args.issue_number)?;
                 require_nonempty(&args.branch, "branch")?;
+                if args.push_lockfile && !args.update_lockfile {
+                    return Err(ErrorData::invalid_params(
+                        "parameter 'push_lockfile=true' requires 'update_lockfile=true'",
+                        None,
+                    ));
+                }
 
                 match self
                     .state
                     .adapters
                     .workspace_manager
-                    .prepare(&args.repo, args.issue_number, &args.branch, args.install_deps)
+                    .prepare_with_lockfile_sync(
+                        &args.repo,
+                        args.issue_number,
+                        &args.branch,
+                        args.install_deps,
+                        args.update_lockfile,
+                        args.push_lockfile,
+                    )
                     .await
                 {
-                    Ok(ctx) => {
-                        self.state.record_prepared_worktree(ctx.clone());
-                        ok_json(&ctx)
+                    Ok(outcome) => {
+                        self.state.record_prepared_worktree(outcome.worktree.clone());
+                        ok_json(&outcome)
                     }
                     Err(err) => Ok(domain_error_result(err)),
                 }

@@ -55,7 +55,21 @@ pub type CoderPostExitAudit = Box<
     dyn FnOnce(Option<i32>) -> Pin<Box<dyn Future<Output = PostRunAuditOutcome> + Send>> + Send,
 >;
 
-/// Decoupled process spawn contract matching `splitflow-supervisor` 1-to-1 (`DD-5`, `DD-48-3`, `DD-62-3`).
+/// Terminal stream/status context supplied to [`CoderDiagnosticHook`] (`DD-44-05`).
+#[derive(Debug, Clone)]
+pub struct CoderPostExitContext {
+    pub provisional_status: JobStatus,
+    pub exit_code: Option<i32>,
+    pub raw_output_bytes: u64,
+    pub timeout_reason: Option<String>,
+    pub captured_raw_lines: Vec<String>,
+}
+
+/// Pure terminal diagnostic classifier hook attached by [`crate::HeadlessCoderAdapter`] (`DD-44-05`).
+pub type CoderDiagnosticHook =
+    Box<dyn FnOnce(&CoderPostExitContext) -> Option<crate::diagnostics::CoderDiagnostic> + Send>;
+
+/// Decoupled process spawn contract matching `splitflow-supervisor` 1-to-1 (`DD-5`, `DD-48-3`, `DD-62-3`, `DD-44-04`).
 pub struct CoderSpawnRequest {
     pub engine: CoderEngineKind,
     pub program: OsString,
@@ -64,9 +78,11 @@ pub struct CoderSpawnRequest {
     pub env: BTreeMap<String, String>,
     pub max_runtime: Duration,
     pub idle_timeout: Option<Duration>,
+    pub first_byte_timeout: Option<Duration>,
     pub initial_metadata: BTreeMap<String, serde_json::Value>,
     pub line_filter: CoderLineFilter,
     pub post_exit_audit: CoderPostExitAudit,
+    pub diagnostic_hook: Option<CoderDiagnosticHook>,
     pub attempt_label: Option<String>,
     pub fallback_candidates: Vec<FallbackCommandCandidate>,
     pub retry_on_failure: Option<RetryOnFailurePredicate>,
@@ -155,7 +171,9 @@ impl CoderProcessSpawner for LocalTestSupervisor {
 
         let line_filter = req.line_filter;
         let post_exit_audit = req.post_exit_audit;
+        let diagnostic_hook = req.diagnostic_hook;
         let max_runtime = req.max_runtime;
+        let first_byte_timeout = req.first_byte_timeout;
         let cwd = req.cwd;
         let env = req.env;
         let mut current_label = req
@@ -169,92 +187,113 @@ impl CoderProcessSpawner for LocalTestSupervisor {
         tokio::spawn(async move {
             let overall_deadline = Instant::now() + max_runtime;
             let mut stopped_reason: Option<String> = None;
-            let mut timed_out = false;
+            let mut timeout_reason: Option<&'static str>;
             let mut exit_code: Option<i32>;
+            let mut final_raw_bytes: u64;
+            let mut final_captured_lines: Vec<String>;
 
             loop {
-                let need_capture = (retry_on_failure.is_some() && !fallback_candidates.is_empty())
-                    || attempt_outcome_hook.is_some();
-                let raw_capture = if need_capture {
-                    Some(Arc::new(Mutex::new(VecDeque::with_capacity(
-                        MAX_CAPTURED_ATTEMPT_LINES.min(64),
-                    ))))
-                } else {
-                    None
-                };
+                let attempt_raw_bytes = Arc::new(AtomicU64::new(0));
+                let first_byte_notify = Arc::new(tokio::sync::Notify::new());
+                let raw_capture = Arc::new(Mutex::new(VecDeque::with_capacity(
+                    MAX_CAPTURED_ATTEMPT_LINES.min(64),
+                )));
 
                 let stdout_task = stdout.take().map(|out| {
                     let state = Arc::clone(&state);
                     let filter = Arc::clone(&line_filter);
-                    let capture = raw_capture.clone();
+                    let capture = Arc::clone(&raw_capture);
+                    let bytes = Arc::clone(&attempt_raw_bytes);
+                    let notify = Arc::clone(&first_byte_notify);
                     tokio::spawn(async move {
-                        let mut lines = BufReader::new(out).lines();
-                        while let Ok(Some(line)) = lines.next_line().await {
-                            if let Some(ref cap) = capture {
-                                let mut buf = cap.lock().await;
-                                if buf.len() >= MAX_CAPTURED_ATTEMPT_LINES {
-                                    buf.pop_front();
-                                }
-                                buf.push_back(line.clone());
-                            }
-                            if let Some(condensed) = filter(&line) {
-                                let mut guard = state.lock().await;
-                                guard.logs.push(condensed);
-                            }
-                        }
+                        read_local_stream(out, state, filter, capture, bytes, notify).await;
                     })
                 });
 
                 let stderr_task = stderr.take().map(|err_stream| {
                     let state = Arc::clone(&state);
                     let filter = Arc::clone(&line_filter);
-                    let capture = raw_capture.clone();
+                    let capture = Arc::clone(&raw_capture);
+                    let bytes = Arc::clone(&attempt_raw_bytes);
+                    let notify = Arc::clone(&first_byte_notify);
                     tokio::spawn(async move {
-                        let mut lines = BufReader::new(err_stream).lines();
-                        while let Ok(Some(line)) = lines.next_line().await {
-                            if let Some(ref cap) = capture {
-                                let mut buf = cap.lock().await;
-                                if buf.len() >= MAX_CAPTURED_ATTEMPT_LINES {
-                                    buf.pop_front();
-                                }
-                                buf.push_back(line.clone());
-                            }
-                            if let Some(condensed) = filter(&line) {
-                                let mut guard = state.lock().await;
-                                guard.logs.push(condensed);
-                            }
-                        }
+                        read_local_stream(err_stream, state, filter, capture, bytes, notify).await;
                     })
                 });
 
                 exit_code = None;
+                timeout_reason = None;
 
                 let sleep = tokio::time::sleep_until(overall_deadline);
                 tokio::pin!(sleep);
 
-                tokio::select! {
-                    wait_res = child.wait() => {
-                        if let Ok(status) = wait_res {
-                            exit_code = status.code();
-                        }
+                let fb_deadline = first_byte_timeout.and_then(|fb| {
+                    let dl = Instant::now() + fb;
+                    if dl < overall_deadline {
+                        Some((dl, fb))
+                    } else {
+                        None
                     }
-                    reason = &mut stop_rx => {
-                        stopped_reason = Some(reason.unwrap_or_else(|_| "stopped".into()));
-                        let _ = child.kill().await;
-                        if let Ok(status) = child.wait().await {
-                            exit_code = status.code();
-                        }
+                });
+                let mut fb_armed = fb_deadline.is_some();
+
+                loop {
+                    let notified = first_byte_notify.notified();
+                    if fb_armed && attempt_raw_bytes.load(Ordering::Acquire) > 0 {
+                        fb_armed = false;
                     }
-                    _ = &mut sleep => {
-                        timed_out = true;
-                        let _ = child.kill().await;
-                        if let Ok(status) = child.wait().await {
-                            exit_code = status.code();
+                    let active_fb = if fb_armed {
+                        fb_deadline.map(|(dl, _)| dl)
+                    } else {
+                        None
+                    };
+
+                    tokio::select! {
+                        wait_res = child.wait() => {
+                            if let Ok(status) = wait_res {
+                                exit_code = status.code();
+                            }
+                            break;
+                        }
+                        reason = &mut stop_rx => {
+                            stopped_reason = Some(reason.unwrap_or_else(|_| "stopped".into()));
+                            let _ = child.kill().await;
+                            if let Ok(status) = child.wait().await {
+                                exit_code = status.code();
+                            }
+                            break;
+                        }
+                        _ = async {
+                            match active_fb {
+                                Some(dl) => tokio::time::sleep_until(dl).await,
+                                None => std::future::pending::<()>().await,
+                            }
+                        } => {
+                            if attempt_raw_bytes.load(Ordering::Acquire) == 0 {
+                                timeout_reason = Some("first_byte_timeout");
+                                let _ = child.kill().await;
+                                if let Ok(status) = child.wait().await {
+                                    exit_code = status.code();
+                                }
+                                break;
+                            }
+                            fb_armed = false;
+                        }
+                        _ = notified, if fb_armed => {
+                            fb_armed = false;
+                        }
+                        _ = &mut sleep => {
+                            timeout_reason = Some("max_runtime");
+                            let _ = child.kill().await;
+                            if let Ok(status) = child.wait().await {
+                                exit_code = status.code();
+                            }
+                            break;
                         }
                     }
                 }
 
-                let forced_termination = stopped_reason.is_some() || timed_out;
+                let forced_termination = stopped_reason.is_some() || timeout_reason.is_some();
                 if let Some(handle) = stdout_task {
                     if forced_termination {
                         let _ = tokio::time::timeout(Duration::from_millis(100), handle).await;
@@ -270,16 +309,13 @@ impl CoderProcessSpawner for LocalTestSupervisor {
                     }
                 }
 
-                let captured_lines: Vec<String> = if let Some(ref cap) = raw_capture {
-                    cap.lock().await.iter().cloned().collect()
-                } else {
-                    Vec::new()
-                };
+                final_raw_bytes = attempt_raw_bytes.load(Ordering::Acquire);
+                final_captured_lines = raw_capture.lock().await.iter().cloned().collect();
 
                 if !forced_termination {
                     if exit_code == Some(0) {
                         if let Some(ref hook) = attempt_outcome_hook {
-                            hook(&current_label, exit_code, &captured_lines, false);
+                            hook(&current_label, exit_code, &final_captured_lines, false);
                         }
                     } else {
                         if let Ok(reason) = stop_rx.try_recv() {
@@ -289,11 +325,11 @@ impl CoderProcessSpawner for LocalTestSupervisor {
 
                         let is_quota = retry_on_failure
                             .as_ref()
-                            .map(|pred| pred(exit_code, &captured_lines))
+                            .map(|pred| pred(exit_code, &final_captured_lines))
                             .unwrap_or(false);
 
                         if let Some(ref hook) = attempt_outcome_hook {
-                            hook(&current_label, exit_code, &captured_lines, is_quota);
+                            hook(&current_label, exit_code, &final_captured_lines, is_quota);
                         }
 
                         let should_retry = is_quota
@@ -368,13 +404,36 @@ impl CoderProcessSpawner for LocalTestSupervisor {
                     json!(audit.violations),
                 );
             }
+            guard
+                .snapshot
+                .metadata
+                .insert("raw_output_bytes".into(), json!(final_raw_bytes));
+            if let Some(tr) = timeout_reason {
+                guard
+                    .snapshot
+                    .metadata
+                    .insert("timeout_reason".into(), json!(tr));
+                if tr == "first_byte_timeout" {
+                    if let Some(fb) = first_byte_timeout {
+                        guard.snapshot.metadata.insert(
+                            "first_byte_timeout_ms".into(),
+                            json!(fb.as_millis() as u64),
+                        );
+                        guard.snapshot.metadata.insert(
+                            "first_byte_timeout_seconds".into(),
+                            json!(fb.as_secs()),
+                        );
+                    }
+                }
+            }
+
             if let Some(reason) = stopped_reason {
                 guard
                     .snapshot
                     .metadata
                     .insert("stop_reason".into(), json!(reason));
                 guard.snapshot.status = JobStatus::Stopped;
-            } else if timed_out {
+            } else if timeout_reason.is_some() {
                 guard.snapshot.status = JobStatus::TimedOut;
             } else if !audit.passed {
                 guard.snapshot.status = JobStatus::Failed;
@@ -382,6 +441,22 @@ impl CoderProcessSpawner for LocalTestSupervisor {
                 guard.snapshot.status = JobStatus::Succeeded;
             } else {
                 guard.snapshot.status = JobStatus::Failed;
+            }
+
+            if let Some(hook) = diagnostic_hook {
+                let ctx = CoderPostExitContext {
+                    provisional_status: guard.snapshot.status,
+                    exit_code,
+                    raw_output_bytes: final_raw_bytes,
+                    timeout_reason: timeout_reason.map(ToOwned::to_owned),
+                    captured_raw_lines: final_captured_lines,
+                };
+                if let Some(diag) = hook(&ctx) {
+                    if let Ok(val) = serde_json::to_value(&diag) {
+                        guard.snapshot.metadata.insert("coder_diagnostic".into(), val);
+                    }
+                    guard.logs.push(diag.to_log_line());
+                }
             }
         });
 
@@ -679,4 +754,85 @@ fn now_unix_timestamp() -> String {
         .map(|d| d.as_secs())
         .unwrap_or(0);
     format!("unix:{secs}")
+}
+
+async fn read_local_stream<R: tokio::io::AsyncRead + Unpin>(
+    reader: R,
+    state: Arc<Mutex<LocalJobState>>,
+    filter: CoderLineFilter,
+    capture: Arc<Mutex<VecDeque<String>>>,
+    byte_counter: Arc<AtomicU64>,
+    first_byte_notify: Arc<tokio::sync::Notify>,
+) {
+    const MAX_CHUNK: usize = 64 * 1024;
+    let mut buf_reader = BufReader::new(reader);
+    let mut chunk = Vec::with_capacity(4096);
+
+    loop {
+        chunk.clear();
+        let mut saw_newline = false;
+        let mut reached_eof = false;
+
+        while chunk.len() < MAX_CHUNK {
+            let available = match buf_reader.fill_buf().await {
+                Ok([]) | Err(_) => {
+                    reached_eof = true;
+                    break;
+                }
+                Ok(buf) => buf,
+            };
+            let cap = MAX_CHUNK - chunk.len();
+            let slice = &available[..available.len().min(cap)];
+            let consumed = if let Some(pos) = slice.iter().position(|&b| b == b'\n') {
+                chunk.extend_from_slice(&slice[..=pos]);
+                let c = pos + 1;
+                buf_reader.consume(c);
+                saw_newline = true;
+                c
+            } else {
+                let len = slice.len();
+                chunk.extend_from_slice(slice);
+                buf_reader.consume(len);
+                len
+            };
+            if consumed > 0 {
+                let prev = byte_counter.fetch_add(consumed as u64, Ordering::AcqRel);
+                if prev == 0 {
+                    first_byte_notify.notify_one();
+                }
+            }
+            if saw_newline {
+                break;
+            }
+        }
+
+        if chunk.is_empty() && reached_eof {
+            break;
+        }
+
+        let decoded = String::from_utf8_lossy(&chunk);
+        let line = if saw_newline {
+            let no_nl = decoded.strip_suffix('\n').unwrap_or(&decoded);
+            no_nl.strip_suffix('\r').unwrap_or(no_nl)
+        } else {
+            decoded.strip_suffix('\r').unwrap_or(&decoded)
+        };
+
+        {
+            let mut buf = capture.lock().await;
+            if buf.len() >= MAX_CAPTURED_ATTEMPT_LINES {
+                buf.pop_front();
+            }
+            buf.push_back(line.to_owned());
+        }
+
+        if let Some(condensed) = filter(line) {
+            let mut guard = state.lock().await;
+            guard.logs.push(condensed);
+        }
+
+        if reached_eof {
+            break;
+        }
+    }
 }
