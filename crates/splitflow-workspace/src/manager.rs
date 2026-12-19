@@ -729,6 +729,47 @@ impl GitWorkspaceManager {
             }
         }
 
+        // Stage E: Historical First-Parent Squash-Tree Equivalence (`DD-73-03`)
+        let log_out = self
+            .run_git(
+                canonical_repo,
+                [
+                    "log",
+                    "--first-parent",
+                    "-n",
+                    "20",
+                    "--format=%H:%P:%T",
+                    default_base_ref,
+                ],
+            )
+            .await?;
+        if log_out.success() {
+            for line in log_out.stdout.lines() {
+                let mut parts = line.trim().split(':');
+                let (Some(_commit_sha), Some(parent_sha), Some(tree_sha), None) =
+                    (parts.next(), parts.next(), parts.next(), parts.next())
+                else {
+                    continue;
+                };
+                if !is_valid_40_hex(parent_sha) || !is_valid_40_hex(tree_sha) {
+                    continue;
+                }
+                let mt_out = self
+                    .run_git(
+                        canonical_repo,
+                        ["merge-tree", "--write-tree", parent_sha, tip],
+                    )
+                    .await?;
+                if mt_out.success() {
+                    if let Some(merged_tree) = mt_out.stdout.lines().next().map(str::trim) {
+                        if merged_tree == tree_sha {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+
         Err(SplitFlowError::Worktree(format!(
             "refusing cleanup: commit '{tip}' is not merged into '{default_base_ref}'"
         )))
@@ -1054,6 +1095,194 @@ impl GitWorkspaceManager {
             Some(head_sha),
             true,
         ))
+    }
+
+    async fn cleanup_inner(
+        &self,
+        repo_name: &str,
+        issue_number: u64,
+        sync_main: bool,
+        verified_merged_head_sha: Option<&str>,
+    ) -> SplitFlowResult<serde_json::Value> {
+        let resolved = self.resolve_allowlisted_repo_with_timeout(repo_name).await?;
+        let repo_lock = self.repo_mutex(&resolved.canonical_repo);
+        let _repo_guard = repo_lock.lock().await;
+
+        self.verify_primary_git_repo(&resolved.canonical_repo)
+            .await?;
+        let target_path = resolve_issue_worktree_path(
+            &resolved,
+            repo_name,
+            issue_number,
+            self.config.worktree_prefix(),
+        )?;
+
+        self.run_git_ok(
+            &resolved.canonical_repo,
+            ["fetch", "--prune", "origin"],
+            "git fetch --prune origin",
+        )
+        .await?;
+        let (default_base_ref, default_branch) = self
+            .resolve_default_base_ref(&resolved.canonical_repo)
+            .await?;
+
+        let entries = self.list_worktrees(&resolved.canonical_repo).await?;
+        if entries
+            .first()
+            .is_some_and(|primary| primary.canonical_path == target_path)
+        {
+            return Err(SplitFlowError::ContractViolation(format!(
+                "refusing to delete primary repository worktree '{}'",
+                target_path.display()
+            )));
+        }
+
+        let mut worktree_removed = false;
+        let mut deleted_branch: Option<String> = None;
+
+        if target_path.exists() {
+            let linked = entries
+                .iter()
+                .skip(1)
+                .find(|e| e.canonical_path == target_path)
+                .ok_or_else(|| {
+                    SplitFlowError::Worktree(format!(
+                        "refusing cleanup: '{}' is not a registered linked worktree of '{}'",
+                        target_path.display(),
+                        resolved.canonical_repo.display()
+                    ))
+                })?
+                .clone();
+
+            let status = self
+                .run_git_ok(&target_path, ["status", "--porcelain"], "git status")
+                .await?;
+            if !status.trim().is_empty() {
+                return Err(SplitFlowError::Worktree(format!(
+                    "refusing cleanup: worktree '{}' has uncommitted or untracked changes",
+                    target_path.display()
+                )));
+            }
+
+            let tip = assert_40_hex(
+                &self
+                    .run_git_ok(
+                        &target_path,
+                        ["rev-parse", "--verify", "HEAD^{commit}"],
+                        "git rev-parse HEAD",
+                    )
+                    .await?,
+                "HEAD",
+            )?;
+
+            let verified_by_pr_head = verified_merged_head_sha
+                .map(str::trim)
+                .filter(|sha| is_valid_40_hex(sha))
+                .is_some_and(|expected| tip.eq_ignore_ascii_case(expected));
+            if !verified_by_pr_head {
+                self.verify_merged_into_remote_base(
+                    &resolved.canonical_repo,
+                    &default_base_ref,
+                    &tip,
+                )
+                .await?;
+            }
+
+            // Non-forced removal preserves Git's native clean-tree guard as defense-in-depth.
+            let remove_args: Vec<OsString> = vec![
+                "worktree".into(),
+                "remove".into(),
+                "--".into(),
+                target_path.as_os_str().into(),
+            ];
+            self.run_git_ok(
+                &resolved.canonical_repo,
+                remove_args,
+                "git worktree remove",
+            )
+            .await?;
+            worktree_removed = true;
+
+            self.run_git_ok(
+                &resolved.canonical_repo,
+                ["worktree", "prune"],
+                "git worktree prune",
+            )
+            .await?;
+
+            if let Some(branch) = linked.branch_short() {
+                let primary_branch = self.current_branch_opt(&resolved.canonical_repo).await?;
+                let is_protected = branch == default_branch
+                    || branch == "main"
+                    || branch == "master"
+                    || primary_branch.as_deref() == Some(branch);
+                if !is_protected {
+                    self.run_git_ok(
+                        &resolved.canonical_repo,
+                        ["branch", "-D", "--", branch],
+                        "git branch -D",
+                    )
+                    .await?;
+                    deleted_branch = Some(branch.to_string());
+                }
+            }
+        } else {
+            self.run_git_ok(
+                &resolved.canonical_repo,
+                ["worktree", "prune"],
+                "git worktree prune",
+            )
+            .await?;
+        }
+
+        if sync_main {
+            let primary_branch = self
+                .current_branch_opt(&resolved.canonical_repo)
+                .await?
+                .ok_or_else(|| {
+                    SplitFlowError::Worktree(format!(
+                        "cannot sync_main: primary repository '{}' is in detached HEAD state",
+                        resolved.canonical_repo.display()
+                    ))
+                })?;
+            if primary_branch != default_branch {
+                return Err(SplitFlowError::Worktree(format!(
+                    "cannot sync_main: primary repository '{}' is on '{}', expected default branch '{}'",
+                    resolved.canonical_repo.display(),
+                    primary_branch,
+                    default_branch
+                )));
+            }
+            self.run_git_ok(
+                &resolved.canonical_repo,
+                ["pull", "--ff-only", "origin", &primary_branch],
+                "git pull --ff-only",
+            )
+            .await?;
+        }
+
+        let main_head_commit = assert_40_hex(
+            &self
+                .run_git_ok(
+                    &resolved.canonical_repo,
+                    ["rev-parse", "--verify", "HEAD^{commit}"],
+                    "git rev-parse HEAD",
+                )
+                .await?,
+            "main_head_commit",
+        )?;
+
+        Ok(serde_json::json!({
+            "repo_name": repo_name,
+            "issue_number": issue_number,
+            "worktree_path": target_path.to_string_lossy(),
+            "worktree_removed": worktree_removed,
+            "deleted_branch": deleted_branch,
+            "pruned": true,
+            "synced_main": sync_main,
+            "main_head_commit": main_head_commit,
+        }))
     }
 }
 
@@ -1468,175 +1697,24 @@ impl WorkspaceManagerAdapter for GitWorkspaceManager {
         issue_number: u64,
         sync_main: bool,
     ) -> SplitFlowResult<serde_json::Value> {
-        let resolved = self.resolve_allowlisted_repo_with_timeout(repo_name).await?;
-        let repo_lock = self.repo_mutex(&resolved.canonical_repo);
-        let _repo_guard = repo_lock.lock().await;
+        self.cleanup_inner(repo_name, issue_number, sync_main, None)
+            .await
+    }
 
-        self.verify_primary_git_repo(&resolved.canonical_repo)
-            .await?;
-        let target_path = resolve_issue_worktree_path(
-            &resolved,
+    async fn cleanup_verified_pr_merge(
+        &self,
+        repo_name: &str,
+        issue_number: u64,
+        sync_main: bool,
+        verified_merged_head_sha: Option<&str>,
+    ) -> SplitFlowResult<serde_json::Value> {
+        self.cleanup_inner(
             repo_name,
             issue_number,
-            self.config.worktree_prefix(),
-        )?;
-
-        self.run_git_ok(
-            &resolved.canonical_repo,
-            ["fetch", "--prune", "origin"],
-            "git fetch --prune origin",
+            sync_main,
+            verified_merged_head_sha,
         )
-        .await?;
-        let (default_base_ref, default_branch) = self
-            .resolve_default_base_ref(&resolved.canonical_repo)
-            .await?;
-
-        let entries = self.list_worktrees(&resolved.canonical_repo).await?;
-        if entries
-            .first()
-            .is_some_and(|primary| primary.canonical_path == target_path)
-        {
-            return Err(SplitFlowError::ContractViolation(format!(
-                "refusing to delete primary repository worktree '{}'",
-                target_path.display()
-            )));
-        }
-
-        let mut worktree_removed = false;
-        let mut deleted_branch: Option<String> = None;
-
-        if target_path.exists() {
-            let linked = entries
-                .iter()
-                .skip(1)
-                .find(|e| e.canonical_path == target_path)
-                .ok_or_else(|| {
-                    SplitFlowError::Worktree(format!(
-                        "refusing cleanup: '{}' is not a registered linked worktree of '{}'",
-                        target_path.display(),
-                        resolved.canonical_repo.display()
-                    ))
-                })?
-                .clone();
-
-            let status = self
-                .run_git_ok(&target_path, ["status", "--porcelain"], "git status")
-                .await?;
-            if !status.trim().is_empty() {
-                return Err(SplitFlowError::Worktree(format!(
-                    "refusing cleanup: worktree '{}' has uncommitted or untracked changes",
-                    target_path.display()
-                )));
-            }
-
-            let tip = assert_40_hex(
-                &self
-                    .run_git_ok(
-                        &target_path,
-                        ["rev-parse", "--verify", "HEAD^{commit}"],
-                        "git rev-parse HEAD",
-                    )
-                    .await?,
-                "HEAD",
-            )?;
-
-            self.verify_merged_into_remote_base(&resolved.canonical_repo, &default_base_ref, &tip)
-                .await?;
-
-            // Non-forced removal preserves Git's native clean-tree guard as defense-in-depth.
-            let remove_args: Vec<OsString> = vec![
-                "worktree".into(),
-                "remove".into(),
-                "--".into(),
-                target_path.as_os_str().into(),
-            ];
-            self.run_git_ok(
-                &resolved.canonical_repo,
-                remove_args,
-                "git worktree remove",
-            )
-            .await?;
-            worktree_removed = true;
-
-            self.run_git_ok(
-                &resolved.canonical_repo,
-                ["worktree", "prune"],
-                "git worktree prune",
-            )
-            .await?;
-
-            if let Some(branch) = linked.branch_short() {
-                let primary_branch = self.current_branch_opt(&resolved.canonical_repo).await?;
-                let is_protected = branch == default_branch
-                    || branch == "main"
-                    || branch == "master"
-                    || primary_branch.as_deref() == Some(branch);
-                if !is_protected {
-                    self.run_git_ok(
-                        &resolved.canonical_repo,
-                        ["branch", "-D", "--", branch],
-                        "git branch -D",
-                    )
-                    .await?;
-                    deleted_branch = Some(branch.to_string());
-                }
-            }
-        } else {
-            self.run_git_ok(
-                &resolved.canonical_repo,
-                ["worktree", "prune"],
-                "git worktree prune",
-            )
-            .await?;
-        }
-
-        if sync_main {
-            let primary_branch = self
-                .current_branch_opt(&resolved.canonical_repo)
-                .await?
-                .ok_or_else(|| {
-                    SplitFlowError::Worktree(format!(
-                        "cannot sync_main: primary repository '{}' is in detached HEAD state",
-                        resolved.canonical_repo.display()
-                    ))
-                })?;
-            if primary_branch != default_branch {
-                return Err(SplitFlowError::Worktree(format!(
-                    "cannot sync_main: primary repository '{}' is on '{}', expected default branch '{}'",
-                    resolved.canonical_repo.display(),
-                    primary_branch,
-                    default_branch
-                )));
-            }
-            self.run_git_ok(
-                &resolved.canonical_repo,
-                ["pull", "--ff-only", "origin", &primary_branch],
-                "git pull --ff-only",
-            )
-            .await?;
-        }
-
-        let main_head_commit = assert_40_hex(
-            &self
-                .run_git_ok(
-                    &resolved.canonical_repo,
-                    ["rev-parse", "--verify", "HEAD^{commit}"],
-                    "git rev-parse HEAD",
-                )
-                .await?,
-            "main_head_commit",
-        )?;
-
-        Ok(serde_json::json!({
-            "repo_name": repo_name,
-            "issue_number": issue_number,
-            "worktree_path": target_path.to_string_lossy(),
-            "worktree_removed": worktree_removed,
-            "deleted_branch": deleted_branch,
-            "pruned": true,
-            "synced_main": sync_main,
-            "main_head_commit": main_head_commit,
-        }))
+        .await
     }
 }
 
@@ -1740,6 +1818,11 @@ fn parse_worktree_list_porcelain(stdout: &str) -> Vec<WorktreeEntry> {
     );
 
     entries
+}
+
+fn is_valid_40_hex(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.len() == 40 && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn assert_40_hex(raw: &str, label: &str) -> SplitFlowResult<String> {

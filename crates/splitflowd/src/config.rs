@@ -180,6 +180,7 @@ pub struct DaemonConfig {
     pub gh_bin: PathBuf,
     pub github_default_owner: Option<String>,
     pub allowed_github_owners: Vec<String>,
+    pub auto_cleanup_on_merge: bool,
 
     // Section 9: Local Ops Tools (Railway Deploy & LiveKit CLI)
     pub enable_railway_tools: bool,
@@ -533,6 +534,12 @@ impl DaemonConfig {
             }
         }
 
+        let auto_cleanup_on_merge = parse_bool(
+            get_nonempty(&get, "SPLITFLOW_AUTO_CLEANUP_ON_MERGE").as_deref(),
+            "SPLITFLOW_AUTO_CLEANUP_ON_MERGE",
+            true,
+        )?;
+
         // Section 9: Local Ops Tools (Railway Deploy & LiveKit CLI)
         let enable_railway_tools = parse_bool(
             get_nonempty(&get, "SPLITFLOW_ENABLE_RAILWAY_TOOLS").as_deref(),
@@ -618,6 +625,7 @@ impl DaemonConfig {
             gh_bin,
             github_default_owner,
             allowed_github_owners,
+            auto_cleanup_on_merge,
             enable_railway_tools,
             railway_bin,
             railway_timeout_seconds,
@@ -1000,5 +1008,24 @@ mod tests {
             DaemonConfig::from_lookup(|k| codex_default_blocked.get(k).cloned()).unwrap();
         assert!(codex_enabled_cfg.enable_codex_engine);
         assert_eq!(codex_enabled_cfg.default_coder_engine, CoderEngineKind::Codex);
+    }
+
+    #[test]
+    fn tc_73_05_auto_cleanup_on_merge_config_parsing() {
+        let base = minimal_local_env();
+        let default_cfg = DaemonConfig::from_lookup(|k| base.get(k).cloned()).unwrap();
+        assert!(default_cfg.auto_cleanup_on_merge);
+
+        let mut disabled = minimal_local_env();
+        disabled.insert("SPLITFLOW_AUTO_CLEANUP_ON_MERGE".into(), "false".into());
+        let disabled_cfg = DaemonConfig::from_lookup(|k| disabled.get(k).cloned()).unwrap();
+        assert!(!disabled_cfg.auto_cleanup_on_merge);
+
+        let mut invalid = minimal_local_env();
+        invalid.insert("SPLITFLOW_AUTO_CLEANUP_ON_MERGE".into(), "invalid".into());
+        assert!(matches!(
+            DaemonConfig::from_lookup(|k| invalid.get(k).cloned()),
+            Err(SplitFlowError::ContractViolation(_))
+        ));
     }
 }

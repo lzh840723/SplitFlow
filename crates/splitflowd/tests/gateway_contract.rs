@@ -1074,6 +1074,10 @@ async fn tc_06_tools_list_matches_frozen_contract_schema_1_to_1() {
             .map(String::as_str)
             .collect();
         assert_eq!(act_props, exp_props, "properties mismatch for tool '{name}'");
+        assert_eq!(
+            actual["annotations"], expected["annotations"],
+            "annotations mismatch for tool '{name}'"
+        );
     }
 
     // Explicitly verify dispatch_coder_job.properties.engine.enum == ["agy", "claude", "codex"]
@@ -1754,6 +1758,8 @@ async fn tc_34_01_initialize_returns_workflow_instructions() {
         "allowed_paths",
         "wait_seconds",
         "gh_*",
+        "gh_pr_merge",
+        "close_issue=true",
     ] {
         assert!(
             instructions.contains(required_token),
@@ -4345,4 +4351,170 @@ async fn tc_44_07_workspace_prepare_lockfile_sync_wire_cache_and_first_byte_asse
             .iter()
             .any(|l| l.contains("[splitflow:diagnostic] stdin_or_interactive_blocked:")));
     }
+}
+
+// ---------------------------------------------------------------------------
+// TC-73-01: All 26 MCP Tools Expose Explicit ToolAnnotations & 1:1 Contract Parity
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn tc_73_01_all_26_tools_expose_explicit_annotations_and_contract_parity() {
+    let schema_path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../contracts/mcp-tools.schema.json");
+    let contract_raw = std::fs::read_to_string(&schema_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", schema_path.display()));
+    let contract_json: Value = serde_json::from_str(&contract_raw).unwrap();
+
+    let expected_core = contract_json["tools"].as_array().unwrap();
+    let expected_gh = contract_json["optionalGithubTools"].as_array().unwrap();
+    let expected_railway = contract_json["optionalRailwayTools"].as_array().unwrap();
+    let expected_livekit = contract_json["optionalLivekitTools"].as_array().unwrap();
+    assert_eq!(expected_core.len(), 9);
+    assert_eq!(expected_gh.len(), 10);
+    assert_eq!(expected_railway.len(), 4);
+    assert_eq!(expected_livekit.len(), 3);
+
+    let mut env = full_env_map();
+    env.insert("SPLITFLOW_ENABLE_BUILTIN_GITHUB_TOOLS".into(), "true".into());
+    env.insert("SPLITFLOW_ENABLE_RAILWAY_TOOLS".into(), "true".into());
+    env.insert("SPLITFLOW_ENABLE_LIVEKIT_TOOLS".into(), "true".into());
+    let cfg = DaemonConfig::from_lookup(|k| env.get(k).cloned()).unwrap();
+    let server = TestServer::spawn(cfg, Arc::new(MockAuthGuard::default_users())).await;
+
+    let (session_id, _) = server.mcp_initialize("tok-lzh").await;
+    let (status, resp) = server
+        .mcp_rpc(
+            "tok-lzh",
+            &session_id,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 7301,
+                "method": "tools/list",
+                "params": {}
+            }),
+        )
+        .await;
+    assert_eq!(status, 200);
+
+    let actual_tools = resp["result"]["tools"]
+        .as_array()
+        .expect("tools/list must return result.tools array");
+    assert_eq!(actual_tools.len(), 26, "expected 9+10+4+3=26 tools");
+
+    let read_only_set: BTreeSet<&str> = BTreeSet::from([
+        "workspace_inspect",
+        "poll_job",
+        "gh_issue_list",
+        "gh_issue_read",
+        "gh_repo_read",
+        "gh_pr_read",
+        "gh_pr_wait_review",
+        "railway_status",
+        "railway_variables_list",
+        "livekit_project_list",
+        "livekit_room_list",
+    ]);
+    let dev_workflow_set: BTreeSet<&str> = BTreeSet::from([
+        "workspace_prepare",
+        "workspace_cleanup",
+        "run_integration_probe",
+        "dispatch_agy_qa",
+        "dispatch_local_gemini_gui",
+        "dispatch_coder_job",
+        "stop_job",
+        "gh_issue_write",
+        "gh_issue_comment",
+        "gh_branch_push",
+        "gh_pr_create",
+        "gh_pr_merge",
+    ]);
+    let destructive_ops_set: BTreeSet<&str> =
+        BTreeSet::from(["railway_deploy", "railway_variables", "livekit_room"]);
+
+    assert_eq!(read_only_set.len(), 11);
+    assert_eq!(dev_workflow_set.len(), 12);
+    assert_eq!(destructive_ops_set.len(), 3);
+
+    let mut actual_by_name: BTreeMap<&str, &Value> = BTreeMap::new();
+    for tool in actual_tools {
+        let name = tool["name"].as_str().expect("tool.name must be string");
+        actual_by_name.insert(name, tool);
+
+        let ann = tool["annotations"]
+            .as_object()
+            .unwrap_or_else(|| panic!("tool '{name}' missing annotations object: {tool}"));
+        let title = ann
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or_else(|| panic!("tool '{name}' missing annotations.title: {ann:?}"));
+        assert!(
+            !title.trim().is_empty(),
+            "tool '{name}' annotations.title must be non-empty"
+        );
+
+        for hint in [
+            "readOnlyHint",
+            "destructiveHint",
+            "idempotentHint",
+            "openWorldHint",
+        ] {
+            assert!(
+                ann.get(hint).is_some_and(Value::is_boolean),
+                "tool '{name}' must expose explicit boolean '{hint}': {ann:?}"
+            );
+        }
+
+        let ro = ann["readOnlyHint"].as_bool().unwrap();
+        let dest = ann["destructiveHint"].as_bool().unwrap();
+        let idem = ann["idempotentHint"].as_bool().unwrap();
+        let ow = ann["openWorldHint"].as_bool().unwrap();
+
+        if read_only_set.contains(name) {
+            assert!(
+                ro && !dest && idem && !ow,
+                "read-only tier mismatch for '{name}': {ann:?}"
+            );
+        } else if dev_workflow_set.contains(name) {
+            assert!(
+                !ro && !dest && !ow,
+                "dev-workflow tier mismatch for '{name}': {ann:?}"
+            );
+        } else if destructive_ops_set.contains(name) {
+            let expected_ow = name == "railway_deploy";
+            assert!(
+                !ro && dest && ow == expected_ow,
+                "destructive-ops tier mismatch for '{name}': {ann:?}"
+            );
+        } else {
+            panic!("unexpected tool '{name}' not classified in 3-tier matrix");
+        }
+    }
+
+    let expected_all: Vec<&Value> = expected_core
+        .iter()
+        .chain(expected_gh.iter())
+        .chain(expected_railway.iter())
+        .chain(expected_livekit.iter())
+        .collect();
+    assert_eq!(expected_all.len(), 26);
+
+    for expected in expected_all {
+        let name = expected["name"].as_str().unwrap();
+        let actual = actual_by_name
+            .get(name)
+            .unwrap_or_else(|| panic!("missing tool '{name}' in tools/list"));
+        assert_eq!(
+            actual["description"], expected["description"],
+            "description mismatch for '{name}'"
+        );
+        assert_eq!(
+            actual["inputSchema"], expected["inputSchema"],
+            "inputSchema mismatch for '{name}'"
+        );
+        assert_eq!(
+            actual["annotations"], expected["annotations"],
+            "annotations mismatch for '{name}'"
+        );
+    }
+
+    server.shutdown().await.unwrap();
 }

@@ -17,15 +17,17 @@ use url::Url;
 
 use crate::config::DaemonConfig;
 use crate::github_tools::{validate_repo_name, GitHubToolError};
+use crate::tools::build_annotations;
 
-/// Exact list of the 3 built-in Railway ops MCP tool names (`DD-45-2`).
-pub const RAILWAY_TOOL_NAMES: [&str; 3] = [
+/// Exact list of the 4 built-in Railway ops MCP tool names (`DD-45-2`, `DD-73-02`).
+pub const RAILWAY_TOOL_NAMES: [&str; 4] = [
     "railway_deploy",
     "railway_status",
+    "railway_variables_list",
     "railway_variables",
 ];
 
-/// Returns `true` if `name` is one of the 3 built-in Railway ops tools.
+/// Returns `true` if `name` is one of the 4 built-in Railway ops tools.
 pub fn is_railway_tool_name(name: &str) -> bool {
     RAILWAY_TOOL_NAMES.contains(&name)
 }
@@ -400,6 +402,64 @@ impl RailwayCliOps {
         }))
     }
 
+    async fn list_variable_keys(
+        &self,
+        repo: &str,
+        service: Option<&str>,
+        environment: Option<&str>,
+    ) -> Result<Value, RailwayToolError> {
+        let repo_dir = self.resolve_repo_dir(repo)?;
+        let mut cmd_args = vec!["variables".to_owned(), "--json".to_owned()];
+        if let Some(svc) = service {
+            cmd_args.push("--service".to_owned());
+            cmd_args.push(svc.to_owned());
+        }
+        if let Some(env) = environment {
+            cmd_args.push("--environment".to_owned());
+            cmd_args.push(env.to_owned());
+        }
+
+        let out = self
+            .run_command(&self.railway_bin, &cmd_args, &repo_dir, &[])
+            .await
+            .map_err(RailwayToolError::Domain)?;
+        if !out.success {
+            return Err(RailwayToolError::Domain(
+                SplitFlowError::ProcessSupervision(format!(
+                    "railway variables --json failed with code {:?}: {}",
+                    out.exit_code,
+                    summarize_cmd_error(&out, &[])
+                )),
+            ));
+        }
+
+        let keys = extract_variable_keys_only(&out.stdout);
+        let count = keys.len();
+        Ok(json!({
+            "repo": repo,
+            "keys": keys,
+            "count": count,
+        }))
+    }
+
+    async fn handle_variables_list(&self, raw: Value) -> Result<Value, RailwayToolError> {
+        let args: RailwayVariablesListArgs = parse_args(raw)?;
+        let repo = validate_repo_name(&args.repo).map_err(map_gh_err)?;
+        let service = args
+            .service
+            .as_deref()
+            .map(|s| validate_railway_identifier(s, "service"))
+            .transpose()?;
+        let environment = args
+            .environment
+            .as_deref()
+            .map(|s| validate_railway_identifier(s, "environment"))
+            .transpose()?;
+
+        self.list_variable_keys(&repo, service.as_deref(), environment.as_deref())
+            .await
+    }
+
     async fn handle_variables(&self, raw: Value) -> Result<Value, RailwayToolError> {
         let args: RailwayVariablesArgs = parse_args(raw)?;
         let repo = validate_repo_name(&args.repo).map_err(map_gh_err)?;
@@ -416,38 +476,8 @@ impl RailwayCliOps {
 
         match args.action.as_str() {
             "list" => {
-                let repo_dir = self.resolve_repo_dir(&repo)?;
-                let mut cmd_args = vec!["variables".to_owned(), "--json".to_owned()];
-                if let Some(ref svc) = service {
-                    cmd_args.push("--service".to_owned());
-                    cmd_args.push(svc.clone());
-                }
-                if let Some(ref env) = environment {
-                    cmd_args.push("--environment".to_owned());
-                    cmd_args.push(env.clone());
-                }
-
-                let out = self
-                    .run_command(&self.railway_bin, &cmd_args, &repo_dir, &[])
+                self.list_variable_keys(&repo, service.as_deref(), environment.as_deref())
                     .await
-                    .map_err(RailwayToolError::Domain)?;
-                if !out.success {
-                    return Err(RailwayToolError::Domain(
-                        SplitFlowError::ProcessSupervision(format!(
-                            "railway variables --json failed with code {:?}: {}",
-                            out.exit_code,
-                            summarize_cmd_error(&out, &[])
-                        )),
-                    ));
-                }
-
-                let keys = extract_variable_keys_only(&out.stdout);
-                let count = keys.len();
-                Ok(json!({
-                    "repo": repo,
-                    "keys": keys,
-                    "count": count,
-                }))
             }
             "set" => {
                 let variables = args.variables.ok_or_else(|| {
@@ -529,6 +559,7 @@ impl RailwayOpsAdapter for RailwayCliOps {
         match tool_name {
             "railway_deploy" => self.handle_deploy(args).await,
             "railway_status" => self.handle_status(args).await,
+            "railway_variables_list" => self.handle_variables_list(args).await,
             "railway_variables" => self.handle_variables(args).await,
             unknown => Err(RailwayToolError::InvalidParams(format!(
                 "unknown Railway MCP tool '{unknown}'"
@@ -647,6 +678,13 @@ struct RailwayStatusArgs {
     environment: Option<String>,
     #[serde(default = "default_tail_lines")]
     tail_lines: usize,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct RailwayVariablesListArgs {
+    repo: String,
+    service: Option<String>,
+    environment: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -929,7 +967,7 @@ fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// 3 Built-in Railway Ops MCP Tool Definitions
+// 4 Built-in Railway Ops MCP Tool Definitions
 // ---------------------------------------------------------------------------
 
 fn schema_object(value: Value) -> Arc<JsonObject> {
@@ -940,7 +978,7 @@ fn schema_object(value: Value) -> Arc<JsonObject> {
     Arc::new(map)
 }
 
-/// Build the 3 opt-in Railway ops MCP tool definitions (`DD-45-2`).
+/// Build the 4 opt-in Railway ops MCP tool definitions (`DD-45-2`, `DD-73-01`, `DD-73-02`).
 pub fn build_railway_tool_definitions() -> Vec<Tool> {
     vec![
         Tool::new(
@@ -959,7 +997,14 @@ pub fn build_railway_tool_definitions() -> Vec<Tool> {
                 },
                 "required": ["repo"]
             })),
-        ),
+        )
+        .with_annotations(build_annotations(
+            "Deploy Railway Service",
+            false,
+            true,
+            false,
+            true,
+        )),
         Tool::new(
             Cow::Borrowed("railway_status"),
             Cow::Borrowed("Read-only inspection of Railway project/service status and optional bounded secret-redacted log tail for a confined local repository."),
@@ -974,7 +1019,34 @@ pub fn build_railway_tool_definitions() -> Vec<Tool> {
                 },
                 "required": ["repo"]
             })),
-        ),
+        )
+        .with_annotations(build_annotations(
+            "Inspect Railway Status",
+            true,
+            false,
+            true,
+            false,
+        )),
+        Tool::new(
+            Cow::Borrowed("railway_variables_list"),
+            Cow::Borrowed("Read-only listing of Railway variable key names only (values are never returned) for a confined local repository."),
+            schema_object(json!({
+                "type": "object",
+                "properties": {
+                    "repo": { "type": "string", "description": "Local repository directory name inside configured repo_roots." },
+                    "service": { "type": "string", "description": "Optional Railway service name." },
+                    "environment": { "type": "string", "description": "Optional Railway environment name." }
+                },
+                "required": ["repo"]
+            })),
+        )
+        .with_annotations(build_annotations(
+            "List Railway Variable Keys",
+            true,
+            false,
+            true,
+            false,
+        )),
         Tool::new(
             Cow::Borrowed("railway_variables"),
             Cow::Borrowed("Secret-redacted Railway variable management: list variable key names only (never values) or set variables with all submitted values scrubbed from outputs and errors."),
@@ -994,6 +1066,13 @@ pub fn build_railway_tool_definitions() -> Vec<Tool> {
                 },
                 "required": ["repo", "action"]
             })),
-        ),
+        )
+        .with_annotations(build_annotations(
+            "Manage Railway Variables",
+            false,
+            true,
+            true,
+            false,
+        )),
     ]
 }
