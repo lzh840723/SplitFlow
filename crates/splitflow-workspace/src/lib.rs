@@ -1514,4 +1514,108 @@ mod tests {
             .is_empty());
         }
     }
+
+    #[tokio::test]
+    async fn tc_73_04_multi_commit_squash_merge_after_main_advanced_and_verified_pr_head() {
+        let fx = GitFixture::new();
+        let mgr = fx.manager();
+
+        // 1. Prepare linked issue worktree on feat/73 and commit 2 separate commits (c1, c2)
+        let ctx = mgr
+            .prepare("DemoRepo", 73, "feat/73", false)
+            .await
+            .expect("prepare feat/73");
+        std::fs::create_dir_all(ctx.worktree_path.join("src")).unwrap();
+        std::fs::write(ctx.worktree_path.join("src/part1.rs"), "pub fn p1() -> i32 { 1 }\n")
+            .unwrap();
+        git_ok(&ctx.worktree_path, &["add", "src/part1.rs"]);
+        git_ok(&ctx.worktree_path, &["commit", "-m", "feat/73 commit c1"]);
+
+        std::fs::write(ctx.worktree_path.join("src/part2.rs"), "pub fn p2() -> i32 { 2 }\n")
+            .unwrap();
+        git_ok(&ctx.worktree_path, &["add", "src/part2.rs"]);
+        git_ok(&ctx.worktree_path, &["commit", "-m", "feat/73 commit c2"]);
+        let _tip_73 = git_rev_parse(&ctx.worktree_path, "HEAD");
+        git_ok(&ctx.worktree_path, &["push", "-u", "origin", "feat/73"]);
+
+        // Advance origin/main with unrelated commit m1, then squash-merge feat/73 as s1,
+        // then advance origin/main again with m2 (simulating busy main before & after squash).
+        let merger = fx.fresh_clone("merger-73");
+        std::fs::write(merger.join("UNRELATED_BEFORE.md"), "commit m1\n").unwrap();
+        git_ok(&merger, &["add", "UNRELATED_BEFORE.md"]);
+        git_ok(&merger, &["commit", "-m", "unrelated m1 on main"]);
+
+        git_ok(&merger, &["merge", "--squash", "origin/feat/73"]);
+        git_ok(&merger, &["commit", "-m", "squash merge feat/73 (#73)"]);
+
+        std::fs::write(merger.join("UNRELATED_AFTER.md"), "commit m2\n").unwrap();
+        git_ok(&merger, &["add", "UNRELATED_AFTER.md"]);
+        git_ok(&merger, &["commit", "-m", "unrelated m2 after squash"]);
+        let m2 = git_rev_parse(&merger, "HEAD");
+        git_ok(&merger, &["push", "origin", "main"]);
+
+        // 2. Standalone cleanup("DemoRepo", 73, true) (verified_merged_head_sha = None)
+        // must succeed via Stage E historical first-parent squash-tree equivalence.
+        let cleanup_res = mgr
+            .cleanup("DemoRepo", 73, true)
+            .await
+            .expect("standalone cleanup must succeed via Stage E");
+        assert_eq!(cleanup_res["worktree_removed"], serde_json::json!(true));
+        assert_eq!(cleanup_res["deleted_branch"], serde_json::json!("feat/73"));
+        assert_eq!(cleanup_res["main_head_commit"], serde_json::json!(m2));
+        assert!(!ctx.worktree_path.exists());
+        assert_eq!(git_rev_parse(&fx.repo_dir, "HEAD"), m2);
+
+        // 3. cleanup_verified_pr_merge: accepts matching verified_merged_head_sha,
+        // but still fails closed on dirty worktree or mismatched unmerged SHA.
+        let ctx74 = mgr
+            .prepare("DemoRepo", 74, "feat/74-verified-head", false)
+            .await
+            .expect("prepare feat/74-verified-head");
+        std::fs::write(
+            ctx74.worktree_path.join("src/unmerged.rs"),
+            "pub fn unmerged() {}\n",
+        )
+        .unwrap();
+        git_ok(&ctx74.worktree_path, &["add", "src/unmerged.rs"]);
+        git_ok(&ctx74.worktree_path, &["commit", "-m", "feat/74 tip"]);
+        let tip_74 = git_rev_parse(&ctx74.worktree_path, "HEAD");
+
+        // Dirty untracked file -> MUST fail closed even when verified_merged_head_sha matches tip
+        std::fs::write(ctx74.worktree_path.join("dirty.tmp"), "untracked\n").unwrap();
+        let dirty_err = mgr
+            .cleanup_verified_pr_merge("DemoRepo", 74, true, Some(&tip_74))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(dirty_err, SplitFlowError::Worktree(_)),
+            "dirty worktree must fail closed with Worktree error, got {dirty_err:?}"
+        );
+        assert!(ctx74.worktree_path.exists());
+
+        // Clean dirty file; mismatched SHA against unmerged tip -> MUST fail closed
+        std::fs::remove_file(ctx74.worktree_path.join("dirty.tmp")).unwrap();
+        let wrong_sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let mismatch_err = mgr
+            .cleanup_verified_pr_merge("DemoRepo", 74, true, Some(wrong_sha))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(mismatch_err, SplitFlowError::Worktree(_)),
+            "mismatched verified_merged_head_sha on unmerged tip must fail closed, got {mismatch_err:?}"
+        );
+        assert!(ctx74.worktree_path.exists());
+
+        // Matching verified_merged_head_sha on clean worktree -> succeeds!
+        let verified_res = mgr
+            .cleanup_verified_pr_merge("DemoRepo", 74, true, Some(&tip_74))
+            .await
+            .expect("cleanup_verified_pr_merge must succeed when tip matches verified_merged_head_sha");
+        assert_eq!(verified_res["worktree_removed"], serde_json::json!(true));
+        assert_eq!(
+            verified_res["deleted_branch"],
+            serde_json::json!("feat/74-verified-head")
+        );
+        assert!(!ctx74.worktree_path.exists());
+    }
 }

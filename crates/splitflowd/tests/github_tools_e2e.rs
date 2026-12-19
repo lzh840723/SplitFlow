@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -51,7 +51,18 @@ impl AuthGuardAdapter for StubAuthGuard {
     }
 }
 
-struct StubWorkspace;
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RecordedCleanupCall {
+    repo: String,
+    issue_number: u64,
+    sync_main: bool,
+    verified_merged_head_sha: Option<String>,
+}
+
+#[derive(Default)]
+struct StubWorkspace {
+    cleanup_calls: Mutex<Vec<RecordedCleanupCall>>,
+}
 
 #[async_trait]
 impl WorkspaceManagerAdapter for StubWorkspace {
@@ -95,7 +106,30 @@ impl WorkspaceManagerAdapter for StubWorkspace {
         issue_number: u64,
         sync_main: bool,
     ) -> SplitFlowResult<Value> {
-        Ok(json!({ "repo": repo_name, "issue_number": issue_number, "sync_main": sync_main }))
+        self.cleanup_verified_pr_merge(repo_name, issue_number, sync_main, None)
+            .await
+    }
+
+    async fn cleanup_verified_pr_merge(
+        &self,
+        repo_name: &str,
+        issue_number: u64,
+        sync_main: bool,
+        verified_merged_head_sha: Option<&str>,
+    ) -> SplitFlowResult<Value> {
+        self.cleanup_calls.lock().unwrap().push(RecordedCleanupCall {
+            repo: repo_name.to_owned(),
+            issue_number,
+            sync_main,
+            verified_merged_head_sha: verified_merged_head_sha.map(ToOwned::to_owned),
+        });
+        Ok(json!({
+            "repo": repo_name,
+            "issue_number": issue_number,
+            "sync_main": sync_main,
+            "worktree_removed": true,
+            "verified_merged_head_sha": verified_merged_head_sha,
+        }))
     }
 }
 
@@ -401,7 +435,7 @@ EOF
           printf '{"number":41,"title":"feat: slow subsequent poll PR","state":"open","merged":false,"mergeable":true,"mergeable_state":"clean","head":{"ref":"feat/41","sha":"head-sha-41","repo":{"full_name":"lzh840723/SplitFlow"}},"base":{"ref":"main"},"additions":1,"deletions":0,"changed_files":1,"html_url":"https://github.com/lzh840723/SplitFlow/pull/41","body":"Slow poll 2 test"}\n'
           exit 0
         else
-          exec sleep 5
+          exec sleep 8
         fi
         ;;
       GET:repos/lzh840723/SplitFlow/pulls/41/reviews)
@@ -480,21 +514,31 @@ struct GhTestServer {
     client: Client,
     shutdown_tx: Option<oneshot::Sender<()>>,
     server_task: tokio::task::JoinHandle<SplitFlowResult<()>>,
+    workspace: Arc<StubWorkspace>,
 }
 
 impl GhTestServer {
     async fn spawn(gh_bin: &Path) -> Self {
-        Self::spawn_with_options(gh_bin, None, None).await
+        Self::spawn_with_full_options(gh_bin, None, None, None).await
     }
 
     async fn spawn_with_gh_timeout(gh_bin: &Path, gh_timeout: Option<Duration>) -> Self {
-        Self::spawn_with_options(gh_bin, gh_timeout, None).await
+        Self::spawn_with_full_options(gh_bin, gh_timeout, None, None).await
     }
 
     async fn spawn_with_options(
         gh_bin: &Path,
         gh_timeout: Option<Duration>,
         max_inline_wait_seconds: Option<u64>,
+    ) -> Self {
+        Self::spawn_with_full_options(gh_bin, gh_timeout, max_inline_wait_seconds, None).await
+    }
+
+    async fn spawn_with_full_options(
+        gh_bin: &Path,
+        gh_timeout: Option<Duration>,
+        max_inline_wait_seconds: Option<u64>,
+        auto_cleanup_on_merge: Option<bool>,
     ) -> Self {
         let mut env: BTreeMap<String, String> = BTreeMap::from([
             ("HOME".into(), "/Users/tester".into()),
@@ -525,6 +569,12 @@ impl GhTestServer {
                 cap.to_string(),
             );
         }
+        if let Some(auto_cleanup) = auto_cleanup_on_merge {
+            env.insert(
+                "SPLITFLOW_AUTO_CLEANUP_ON_MERGE".into(),
+                auto_cleanup.to_string(),
+            );
+        }
 
         let cfg = DaemonConfig::from_lookup(|k| env.get(k).cloned()).unwrap();
         let mut plane = GhCliControlPlane::new(&cfg);
@@ -532,10 +582,11 @@ impl GhTestServer {
             plane = plane.with_timeout(timeout);
         }
         let gh_plane: Arc<dyn GitHubControlPlaneAdapter> = Arc::new(plane);
+        let workspace = Arc::new(StubWorkspace::default());
 
         let adapters = GatewayAdapters {
             auth_guard: Arc::new(StubAuthGuard),
-            workspace_manager: Arc::new(StubWorkspace),
+            workspace_manager: Arc::clone(&workspace) as Arc<dyn WorkspaceManagerAdapter>,
             qa_workspace_manager: None,
             probe_verifier: Arc::new(StubVerifier),
             gui_verifier: Arc::new(StubVerifier),
@@ -565,6 +616,7 @@ impl GhTestServer {
             client: Client::new(),
             shutdown_tx: Some(tx),
             server_task,
+            workspace,
         }
     }
 
@@ -797,6 +849,10 @@ async fn tc_34_05_17_tools_registration_and_schema_parity() {
         assert_eq!(
             actual["inputSchema"], expected["inputSchema"],
             "inputSchema mismatch for '{name}'"
+        );
+        assert_eq!(
+            actual["annotations"], expected["annotations"],
+            "annotations mismatch for '{name}'"
         );
     }
 
@@ -1594,9 +1650,9 @@ async fn tc_56_08_gh_pr_wait_review_bounds_subsequent_poll_by_remaining_budget()
     let server = GhTestServer::spawn(&harness.gh_bin).await;
     let session_id = server.mcp_initialize().await;
 
-    // 1. Poll #1 succeeds quickly with an unmatched review; poll #2 sleeps 5s.
-    //    With wait_seconds=2 and poll_interval_seconds=1, poll #2 must abort at
-    //    the 2s deadline and return last_fetched with timed_out=true.
+    // 1. Poll #1 succeeds quickly with an unmatched review; poll #2 sleeps 8s.
+    //    With wait_seconds=4 and poll_interval_seconds=1, poll #2 must abort at
+    //    the 4s deadline and return last_fetched with timed_out=true.
     let started = Instant::now();
     let res = unwrap_tool_ok_json(
         &server
@@ -1608,7 +1664,7 @@ async fn tc_56_08_gh_pr_wait_review_bounds_subsequent_poll_by_remaining_budget()
                     "repo": "SplitFlow",
                     "pull_number": 41,
                     "reviewer": "chatgpt-codex-connector",
-                    "wait_seconds": 2,
+                    "wait_seconds": 4,
                     "poll_interval_seconds": 1
                 }),
             )
@@ -1627,8 +1683,8 @@ async fn tc_56_08_gh_pr_wait_review_bounds_subsequent_poll_by_remaining_budget()
     assert_eq!(saved_reviews.len(), 1);
     assert_eq!(saved_reviews[0]["id"], json!(941));
     assert!(
-        elapsed >= Duration::from_millis(1800) && elapsed < Duration::from_millis(3800),
-        "expected gh_pr_wait_review to return near 2s budget instead of blocking 5s+, elapsed={elapsed:?}"
+        elapsed >= Duration::from_millis(3700) && elapsed < Duration::from_millis(6500),
+        "expected gh_pr_wait_review to return near 4s budget instead of blocking 8s+, elapsed={elapsed:?}"
     );
 
     let logs = harness.read_log_lines();
@@ -1658,7 +1714,7 @@ async fn tc_56_08_gh_pr_wait_review_bounds_subsequent_poll_by_remaining_budget()
             json!({
                 "repo": "SplitFlow",
                 "pull_number": 42,
-                "wait_seconds": 2,
+                "wait_seconds": 4,
                 "poll_interval_seconds": 1
             }),
         )
@@ -1745,4 +1801,245 @@ async fn tc_62_07_gh_pr_wait_review_clamps_wait_seconds_server_side() {
     );
 
     server.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// TC-73-03: Opaque-ID gh_pr_merge One-Step Closeout (Auto Cleanup & Issue Close)
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn tc_73_03_opaque_id_pr_merge_auto_worktree_cleanup_and_issue_close() {
+    let harness = FakeGhHarness::new();
+    let server = GhTestServer::spawn(&harness.gh_bin).await;
+    let session_id = server.mcp_initialize().await;
+
+    // 1. Upfront fail-closed validation (JSON-RPC -32602 with 0 gh invocations)
+    let log_before_validation = harness.read_log_lines().len();
+    let missing_issue_resp = server
+        .call_tool(
+            &session_id,
+            73030,
+            "gh_pr_merge",
+            json!({
+                "repo": "SplitFlow",
+                "pull_number": 35,
+                "close_issue": true
+            }),
+        )
+        .await;
+    assert_eq!(
+        missing_issue_resp["error"]["code"],
+        json!(-32602),
+        "close_issue=true without issue_number must return -32602: {missing_issue_resp}"
+    );
+
+    let zero_issue_resp = server
+        .call_tool(
+            &session_id,
+            73031,
+            "gh_pr_merge",
+            json!({
+                "repo": "SplitFlow",
+                "pull_number": 35,
+                "issue_number": 0
+            }),
+        )
+        .await;
+    assert_eq!(
+        zero_issue_resp["error"]["code"],
+        json!(-32602),
+        "issue_number=0 must return -32602: {zero_issue_resp}"
+    );
+    assert_eq!(
+        harness.read_log_lines().len(),
+        log_before_validation,
+        "fail-closed validation must spawn 0 gh subprocesses"
+    );
+
+    // 2. Pure Opaque-ID one-step closeout: prepare worktree first to verify cache eviction
+    let _ = unwrap_tool_ok_json(
+        &server
+            .call_tool(
+                &session_id,
+                73032,
+                "workspace_prepare",
+                json!({
+                    "repo": "SplitFlow",
+                    "issue_number": 99,
+                    "branch": "docs/34-dplan"
+                }),
+            )
+            .await,
+        "workspace_prepare",
+    );
+
+    let log_before_merge = harness.read_log_lines().len();
+    let merge_res = unwrap_tool_ok_json(
+        &server
+            .call_tool(
+                &session_id,
+                73033,
+                "gh_pr_merge",
+                json!({
+                    "repo": "SplitFlow",
+                    "pull_number": 35,
+                    "issue_number": 99,
+                    "close_issue": true
+                }),
+            )
+            .await,
+        "gh_pr_merge(opaque-id-closeout)",
+    );
+
+    assert_eq!(merge_res["merged"], json!(true));
+    assert_eq!(merge_res["pull_number"], json!(35));
+    assert_eq!(merge_res["pr_head_sha"], json!("commit-sha-34"));
+    assert_eq!(merge_res["issue_number"], json!(99));
+    assert_eq!(merge_res["issue_closed"], json!(true));
+    assert_eq!(
+        merge_res["workspace_cleanup"]["worktree_removed"],
+        json!(true)
+    );
+    assert!(merge_res.get("workspace_cleanup_error").is_none());
+
+    let merge_logs = &harness.read_log_lines()[log_before_merge..];
+    let get_idx = merge_logs
+        .iter()
+        .position(|l| l.contains("repos/lzh840723/SplitFlow/pulls/35 ") && l.contains("--method GET"))
+        .unwrap_or_else(|| panic!("expected pre-merge GET pulls/35 in {merge_logs:?}"));
+    let put_idx = merge_logs
+        .iter()
+        .position(|l| {
+            l.contains("repos/lzh840723/SplitFlow/pulls/35/merge")
+                && l.contains("--method PUT")
+                && l.contains("\"merge_method\":\"squash\"")
+        })
+        .unwrap_or_else(|| panic!("expected PUT pulls/35/merge in {merge_logs:?}"));
+    assert!(
+        get_idx < put_idx,
+        "GET pulls/35 must execute before PUT pulls/35/merge: {merge_logs:?}"
+    );
+    assert!(
+        merge_logs
+            .iter()
+            .any(|l| l.contains("git/refs/heads/docs/34-dplan") && l.contains("--method DELETE")),
+        "expected automatic DELETE git/refs/heads/docs/34-dplan: {merge_logs:?}"
+    );
+    assert!(
+        merge_logs.iter().any(|l| {
+            l.contains("repos/lzh840723/SplitFlow/issues/99")
+                && l.contains("--method PATCH")
+                && l.contains("\"state\":\"closed\"")
+                && l.contains("\"state_reason\":\"completed\"")
+        }),
+        "expected PATCH issues/99 closed/completed: {merge_logs:?}"
+    );
+
+    let cleanup_calls = server.workspace.cleanup_calls.lock().unwrap().clone();
+    assert_eq!(
+        cleanup_calls,
+        vec![RecordedCleanupCall {
+            repo: "SplitFlow".to_owned(),
+            issue_number: 99,
+            sync_main: true,
+            verified_merged_head_sha: Some("commit-sha-34".to_owned()),
+        }]
+    );
+
+    // Verify (SplitFlow, 99) was evicted from GatewayState prepared_worktrees
+    let probe_after_evict = server
+        .call_tool(
+            &session_id,
+            73034,
+            "run_integration_probe",
+            json!({
+                "repo": "SplitFlow",
+                "issue_number": 99,
+                "runtime_kind": "cli"
+            }),
+        )
+        .await;
+    assert_eq!(
+        probe_after_evict["result"]["isError"],
+        json!(true),
+        "prepared worktree (SplitFlow, 99) must be evicted after auto-cleanup: {probe_after_evict}"
+    );
+
+    server.shutdown().await;
+
+    // 3. SPLITFLOW_AUTO_CLEANUP_ON_MERGE=false disables default remote branch delete & local auto-cleanup
+    let server_disabled =
+        GhTestServer::spawn_with_full_options(&harness.gh_bin, None, None, Some(false)).await;
+    let session_disabled = server_disabled.mcp_initialize().await;
+
+    let log_before_disabled = harness.read_log_lines().len();
+    let disabled_merge_res = unwrap_tool_ok_json(
+        &server_disabled
+            .call_tool(
+                &session_disabled,
+                73035,
+                "gh_pr_merge",
+                json!({
+                    "repo": "SplitFlow",
+                    "pull_number": 35,
+                    "issue_number": 99
+                }),
+            )
+            .await,
+        "gh_pr_merge(auto_cleanup=false)",
+    );
+    assert_eq!(disabled_merge_res["merged"], json!(true));
+    assert!(disabled_merge_res.get("workspace_cleanup").is_none());
+    assert!(
+        server_disabled
+            .workspace
+            .cleanup_calls
+            .lock()
+            .unwrap()
+            .is_empty(),
+        "auto_cleanup_on_merge=false must skip automatic workspace_cleanup"
+    );
+    let disabled_logs = &harness.read_log_lines()[log_before_disabled..];
+    assert!(
+        !disabled_logs
+            .iter()
+            .any(|l| l.contains("git/refs/heads/") && l.contains("--method DELETE")),
+        "auto_cleanup_on_merge=false without delete_branch=true must skip DELETE branch ref: {disabled_logs:?}"
+    );
+
+    // Explicit delete_branch=true still deletes remote branch ref when auto_cleanup_on_merge=false
+    let log_before_explicit = harness.read_log_lines().len();
+    let _ = unwrap_tool_ok_json(
+        &server_disabled
+            .call_tool(
+                &session_disabled,
+                73036,
+                "gh_pr_merge",
+                json!({
+                    "repo": "SplitFlow",
+                    "pull_number": 35,
+                    "issue_number": 99,
+                    "delete_branch": true
+                }),
+            )
+            .await,
+        "gh_pr_merge(explicit-delete_branch=true)",
+    );
+    let explicit_logs = &harness.read_log_lines()[log_before_explicit..];
+    assert!(
+        explicit_logs
+            .iter()
+            .any(|l| l.contains("git/refs/heads/docs/34-dplan") && l.contains("--method DELETE")),
+        "explicit delete_branch=true must still delete remote branch ref: {explicit_logs:?}"
+    );
+    assert!(
+        server_disabled
+            .workspace
+            .cleanup_calls
+            .lock()
+            .unwrap()
+            .is_empty(),
+        "auto_cleanup_on_merge=false must still skip automatic local workspace_cleanup"
+    );
+
+    server_disabled.shutdown().await;
 }

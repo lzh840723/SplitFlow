@@ -7,6 +7,13 @@
       "name": "workspace_prepare",
       "channel": "workspace_deterministic",
       "description": "Create or reuse an isolated sibling git worktree for an issue, optionally sync and push allowlisted dependency lockfiles on the feature branch (update_lockfile / push_lockfile, default false), install frozen dependencies, and verify pre-coding readiness (0 AI tokens).",
+      "annotations": {
+        "title": "Prepare Issue Worktree",
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -32,6 +39,13 @@
       "name": "workspace_inspect",
       "channel": "workspace_deterministic",
       "description": "Read-only inspection of local worktrees, git diff summary, or specific local log files.",
+      "annotations": {
+        "title": "Inspect Workspace",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -46,7 +60,14 @@
     {
       "name": "workspace_cleanup",
       "channel": "workspace_deterministic",
-      "description": "Remove the isolated issue worktree and temporary local branch after remote PR merge, then fast-forward local main.",
+      "description": "Reclaim an already-merged isolated issue worktree cache directory and fast-forward local main.",
+      "annotations": {
+        "title": "Sync & Reclaim Merged Worktree",
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -61,6 +82,13 @@
       "name": "run_integration_probe",
       "channel": "local_verification",
       "description": "Asynchronously run 0-Agy-token verification in the issue worktree: Stage 4a CLI test/build gates (runtime_kind='cli') or Stage 4b real application hosts (Tauri 2 loopback driver, Electron + CDP, Web, Backend) with optional visible foreground mode (headless=false), dual-instance peers (instances=1..=2), and interactive action steps, collecting logs, error assertions, and screenshots. Returns job_id immediately when wait_seconds=0, or waits up to wait_seconds (0..=180) and returns the JobSnapshot JSON directly.",
+      "annotations": {
+        "title": "Run Integration Probe",
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+      },
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -118,6 +146,13 @@
       "name": "dispatch_agy_qa",
       "channel": "local_verification",
       "description": "Delegate live foreground application launch, interactive QA walkthrough, macOS screenshot capture, and structured bug/verification reporting directly to local Mac Antigravity (`agy`) inside an isolated read-only worktree—without requiring `dplan` frozen specs or target-repo code modifications first. Captured PNG screenshots can be retrieved inline via `poll_job(include_screenshots=true)`.",
+      "annotations": {
+        "title": "Dispatch Live QA",
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+      },
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -149,6 +184,13 @@
       "name": "dispatch_local_gemini_gui",
       "channel": "local_verification",
       "description": "Optional GUI bridge: dispatch an exploratory integration/UI verification prompt to the local Gemini for macOS app and watch for its structured report file. Returns job_id immediately.",
+      "annotations": {
+        "title": "Dispatch macOS GUI Playbook",
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+      },
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -163,6 +205,13 @@
       "name": "dispatch_coder_job",
       "channel": "focused_coding",
       "description": "Asynchronously invoke the headless coding engine (default: Antigravity `agy -p`) inside the isolated issue worktree to author code and unit-test files only (full test suites and builds belong in run_integration_probe). Requires a frozen spec and explicit allowed_paths. Returns job_id immediately when wait_seconds=0, or waits up to wait_seconds (0..=180) with optional Stage 4a CLI probe chaining (auto_run_cli_probe) and returns JobSnapshot JSON directly.",
+      "annotations": {
+        "title": "Dispatch Focused Coder Job",
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+      },
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -214,6 +263,13 @@
       "name": "poll_job",
       "channel": "job_control",
       "description": "Poll the current status, modified files, error assertions, screenshots (optionally attached inline as MCP ImageContent on terminal snapshots), and log tail of an asynchronous coding or verification job.",
+      "annotations": {
+        "title": "Poll Job Snapshot",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -246,6 +302,13 @@
       "name": "stop_job",
       "channel": "job_control",
       "description": "Immediately terminate a running or runaway background job process group to conserve coding tokens and clean up spawned local servers.",
+      "annotations": {
+        "title": "Stop Active Job",
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -261,6 +324,13 @@
       "name": "gh_issue_list",
       "channel": "github_control_plane",
       "description": "List or search repository issues with compact fields (number, title, state, labels, updatedAt, url).",
+      "annotations": {
+        "title": "List Issues",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -277,6 +347,13 @@
       "name": "gh_issue_read",
       "channel": "github_control_plane",
       "description": "Read a single GitHub issue's metadata, body, labels, and optional comments.",
+      "annotations": {
+        "title": "Read Issue",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -292,6 +369,13 @@
       "name": "gh_issue_write",
       "channel": "github_control_plane",
       "description": "Create a new GitHub issue or update an existing issue's title, body, state, state_reason, or labels.",
+      "annotations": {
+        "title": "Create or Update Issue",
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+      },
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -312,6 +396,13 @@
       "name": "gh_issue_comment",
       "channel": "github_control_plane",
       "description": "Post a comment on a GitHub issue or pull request.",
+      "annotations": {
+        "title": "Post Issue Comment",
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+      },
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -327,6 +418,13 @@
       "name": "gh_repo_read",
       "channel": "github_control_plane",
       "description": "Read a repository text file (decoded UTF-8 inline), list a directory, or batch-read up to 20 files via 'paths' at an optional git ref.",
+      "annotations": {
+        "title": "Read Repository Files",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -350,6 +448,13 @@
       "name": "gh_branch_push",
       "channel": "github_control_plane",
       "description": "Atomically commit one or more UTF-8 files to a new or existing remote branch via the GitHub Git Data API in one call.",
+      "annotations": {
+        "title": "Commit Files to Branch",
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -379,6 +484,13 @@
       "name": "gh_pr_create",
       "channel": "github_control_plane",
       "description": "Create a GitHub pull request.",
+      "annotations": {
+        "title": "Create Pull Request",
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+      },
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -397,6 +509,13 @@
       "name": "gh_pr_read",
       "channel": "github_control_plane",
       "description": "Inspect a pull request in one call: metadata, mergeability, reviews, review comments, and optional bounded diff.",
+      "annotations": {
+        "title": "Read Pull Request",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -413,7 +532,14 @@
     {
       "name": "gh_pr_merge",
       "channel": "github_control_plane",
-      "description": "Merge a pull request (squash default) and optionally delete the head branch ref.",
+      "description": "Land an approved pull request into its base branch (squash default), with optional server-side local issue workspace sync and issue completion.",
+      "annotations": {
+        "title": "Land Pull Request",
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+      },
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -424,7 +550,26 @@
           "commit_title": { "type": "string" },
           "commit_message": { "type": "string" },
           "expected_head_sha": { "type": "string" },
-          "delete_branch": { "type": "boolean", "default": true }
+          "delete_branch": {
+            "type": "boolean",
+            "default": true,
+            "description": "Optional server-side head ref cleanup override (defaults to SPLITFLOW_AUTO_CLEANUP_ON_MERGE; omit for standard workflows)."
+          },
+          "issue_number": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Optional associated issue number for automatic server-side local worktree sync/reclamation upon merge."
+          },
+          "close_issue": {
+            "type": "boolean",
+            "default": false,
+            "description": "When true (requires issue_number), automatically mark the associated issue closed (completed) after merge succeeds."
+          },
+          "sync_main": {
+            "type": "boolean",
+            "default": true,
+            "description": "When issue_number is provided, fast-forward local primary branch after worktree reclamation."
+          }
         },
         "required": ["repo", "pull_number"]
       }
@@ -433,6 +578,13 @@
       "name": "gh_pr_wait_review",
       "channel": "github_control_plane",
       "description": "Block server-side up to wait_seconds (0..=180) polling a pull request for new reviews or inline review comments with optional reviewer and cursor filters, emitting MCP progress heartbeats between polls.",
+      "annotations": {
+        "title": "Wait for PR Review",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -473,6 +625,165 @@
           }
         },
         "required": ["repo", "pull_number"]
+      }
+    }
+  ],
+  "optionalRailwayTools": [
+    {
+      "name": "railway_deploy",
+      "channel": "ops_railway",
+      "description": "Deploy a confined local repository to Railway via `railway up --detach`, with fail-closed clean-worktree main sync and optional /health polling verification.",
+      "annotations": {
+        "title": "Deploy Railway Service",
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": true
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "repo": { "type": "string", "description": "Local repository directory name inside configured repo_roots." },
+          "sync_main": { "type": "boolean", "default": true, "description": "When true, fail closed on dirty worktree, checkout main, and fast-forward pull origin main before deploying." },
+          "service": { "type": "string", "description": "Optional Railway service name." },
+          "environment": { "type": "string", "description": "Optional Railway environment name." },
+          "health_url": { "type": "string", "description": "Optional http(s):// health endpoint URL to poll after deploy." },
+          "expected_git_sha": { "type": "string", "description": "Optional expected gitSha prefix to verify in the /health JSON payload." },
+          "health_timeout_seconds": { "type": "integer", "minimum": 5, "maximum": 300, "default": 90 }
+        },
+        "required": ["repo"]
+      }
+    },
+    {
+      "name": "railway_status",
+      "channel": "ops_railway",
+      "description": "Read-only inspection of Railway project/service status and optional bounded secret-redacted log tail for a confined local repository.",
+      "annotations": {
+        "title": "Inspect Railway Status",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "repo": { "type": "string", "description": "Local repository directory name inside configured repo_roots." },
+          "include_logs": { "type": "boolean", "default": false, "description": "When true, also fetch bounded `railway logs --lines <tail_lines>`." },
+          "service": { "type": "string", "description": "Optional Railway service name." },
+          "environment": { "type": "string", "description": "Optional Railway environment name." },
+          "tail_lines": { "type": "integer", "minimum": 1, "maximum": 200, "default": 40 }
+        },
+        "required": ["repo"]
+      }
+    },
+    {
+      "name": "railway_variables_list",
+      "channel": "ops_railway",
+      "description": "Read-only listing of Railway variable key names only (values are never returned) for a confined local repository.",
+      "annotations": {
+        "title": "List Railway Variable Keys",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "repo": { "type": "string", "description": "Local repository directory name inside configured repo_roots." },
+          "service": { "type": "string", "description": "Optional Railway service name." },
+          "environment": { "type": "string", "description": "Optional Railway environment name." }
+        },
+        "required": ["repo"]
+      }
+    },
+    {
+      "name": "railway_variables",
+      "channel": "ops_railway",
+      "description": "Secret-redacted Railway variable management: list variable key names only (never values) or set variables with all submitted values scrubbed from outputs and errors.",
+      "annotations": {
+        "title": "Manage Railway Variables",
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "repo": { "type": "string", "description": "Local repository directory name inside configured repo_roots." },
+          "action": { "type": "string", "enum": ["list", "set"] },
+          "variables": {
+            "type": "object",
+            "additionalProperties": { "type": "string" },
+            "description": "Key-value map of variables to set (required non-empty when action='set')."
+          },
+          "service": { "type": "string", "description": "Optional Railway service name." },
+          "environment": { "type": "string", "description": "Optional Railway environment name." },
+          "skip_deploys": { "type": "boolean", "default": false }
+        },
+        "required": ["repo", "action"]
+      }
+    }
+  ],
+  "optionalLivekitTools": [
+    {
+      "name": "livekit_project_list",
+      "channel": "ops_livekit",
+      "description": "List configured local LiveKit CLI projects (`lk project list`) with API secrets and sensitive tokens redacted.",
+      "annotations": {
+        "title": "List LiveKit Projects",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {}
+      }
+    },
+    {
+      "name": "livekit_room_list",
+      "channel": "ops_livekit",
+      "description": "Read-only inspection of LiveKit rooms or room participants via local `lk room` CLI (`list` or `participants`) with strict identifier validation and secret redaction.",
+      "annotations": {
+        "title": "Inspect LiveKit Rooms",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "action": { "type": "string", "enum": ["list", "participants"], "default": "list" },
+          "project": { "type": "string", "description": "Optional LiveKit project name passed via --project." },
+          "room": { "type": "string", "description": "Target LiveKit room name (required when action is 'participants')." }
+        },
+        "required": []
+      }
+    },
+    {
+      "name": "livekit_room",
+      "channel": "ops_livekit",
+      "description": "Inspect or delete LiveKit rooms via local `lk room` CLI (`list`, `participants`, `delete`) with strict identifier validation and secret redaction.",
+      "annotations": {
+        "title": "Manage LiveKit Room",
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "action": { "type": "string", "enum": ["list", "participants", "delete"] },
+          "project": { "type": "string", "description": "Optional LiveKit project name passed via --project." },
+          "room": { "type": "string", "description": "Target LiveKit room name (required when action is 'participants' or 'delete')." }
+        },
+        "required": ["action"]
       }
     }
   ]

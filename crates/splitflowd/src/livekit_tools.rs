@@ -12,11 +12,16 @@ use splitflow_core::SplitFlowError;
 use tokio::process::Command;
 
 use crate::config::DaemonConfig;
+use crate::tools::build_annotations;
 
-/// Exact list of the 2 built-in LiveKit ops MCP tool names (`DD-45-3`).
-pub const LIVEKIT_TOOL_NAMES: [&str; 2] = ["livekit_project_list", "livekit_room"];
+/// Exact list of the 3 built-in LiveKit ops MCP tool names (`DD-45-3`, `DD-73-02`).
+pub const LIVEKIT_TOOL_NAMES: [&str; 3] = [
+    "livekit_project_list",
+    "livekit_room_list",
+    "livekit_room",
+];
 
-/// Returns `true` if `name` is one of the 2 built-in LiveKit ops tools.
+/// Returns `true` if `name` is one of the 3 built-in LiveKit ops tools.
 pub fn is_livekit_tool_name(name: &str) -> bool {
     LIVEKIT_TOOL_NAMES.contains(&name)
 }
@@ -125,21 +130,21 @@ impl LiveKitCliOps {
         }))
     }
 
-    async fn handle_room(&self, raw: Value) -> Result<Value, LiveKitToolError> {
-        let args: LiveKitRoomArgs = parse_args(raw)?;
-
-        let project = args
-            .project
-            .as_deref()
+    async fn execute_room_action(
+        &self,
+        action: &str,
+        raw_project: Option<&str>,
+        raw_room: Option<&str>,
+        allow_delete: bool,
+    ) -> Result<Value, LiveKitToolError> {
+        let project = raw_project
             .map(|p| validate_livekit_identifier(p, "project"))
             .transpose()?;
-        let room = args
-            .room
-            .as_deref()
+        let room = raw_room
             .map(|r| validate_livekit_identifier(r, "room"))
             .transpose()?;
 
-        let mut cmd_args = match args.action.as_str() {
+        let mut cmd_args = match action {
             "list" => vec!["room".to_owned(), "list".to_owned()],
             "participants" => {
                 let room_name = room.as_ref().ok_or_else(|| {
@@ -154,7 +159,7 @@ impl LiveKitCliOps {
                     room_name.clone(),
                 ]
             }
-            "delete" => {
+            "delete" if allow_delete => {
                 let room_name = room.as_ref().ok_or_else(|| {
                     LiveKitToolError::InvalidParams(
                         "parameter 'room' is required when action='delete'".into(),
@@ -163,8 +168,13 @@ impl LiveKitCliOps {
                 vec!["room".to_owned(), "delete".to_owned(), room_name.clone()]
             }
             other => {
+                let expected = if allow_delete {
+                    "list, participants, delete"
+                } else {
+                    "list, participants"
+                };
                 return Err(LiveKitToolError::InvalidParams(format!(
-                    "parameter 'action' must be one of: list, participants, delete; got '{other}'"
+                    "parameter 'action' must be one of: {expected}; got '{other}'"
                 )));
             }
         };
@@ -181,8 +191,7 @@ impl LiveKitCliOps {
         if !out.success {
             return Err(LiveKitToolError::Domain(
                 SplitFlowError::ProcessSupervision(format!(
-                    "lk room {} failed with code {:?}: {}",
-                    args.action,
+                    "lk room {action} failed with code {:?}: {}",
                     out.exit_code,
                     summarize_lk_error(&out)
                 )),
@@ -191,11 +200,33 @@ impl LiveKitCliOps {
 
         let scrubbed_output = redact_sensitive_lines(&out.stdout);
         Ok(json!({
-            "action": args.action,
+            "action": action,
             "project": project,
             "room": room,
             "output": scrubbed_output,
         }))
+    }
+
+    async fn handle_room_list(&self, raw: Value) -> Result<Value, LiveKitToolError> {
+        let args: LiveKitRoomListArgs = parse_args(raw)?;
+        self.execute_room_action(
+            &args.action,
+            args.project.as_deref(),
+            args.room.as_deref(),
+            false,
+        )
+        .await
+    }
+
+    async fn handle_room(&self, raw: Value) -> Result<Value, LiveKitToolError> {
+        let args: LiveKitRoomArgs = parse_args(raw)?;
+        self.execute_room_action(
+            &args.action,
+            args.project.as_deref(),
+            args.room.as_deref(),
+            true,
+        )
+        .await
     }
 }
 
@@ -208,6 +239,7 @@ impl LiveKitOpsAdapter for LiveKitCliOps {
     ) -> Result<Value, LiveKitToolError> {
         match tool_name {
             "livekit_project_list" => self.handle_project_list(args).await,
+            "livekit_room_list" => self.handle_room_list(args).await,
             "livekit_room" => self.handle_room(args).await,
             unknown => Err(LiveKitToolError::InvalidParams(format!(
                 "unknown LiveKit MCP tool '{unknown}'"
@@ -227,8 +259,20 @@ struct LkCommandOutput {
 // Argument Structs & Validators
 // ---------------------------------------------------------------------------
 
+fn default_room_list_action() -> String {
+    "list".to_owned()
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct LiveKitProjectListArgs {}
+
+#[derive(Debug, Clone, Deserialize)]
+struct LiveKitRoomListArgs {
+    #[serde(default = "default_room_list_action")]
+    action: String,
+    project: Option<String>,
+    room: Option<String>,
+}
 
 #[derive(Debug, Clone, Deserialize)]
 struct LiveKitRoomArgs {
@@ -432,7 +476,7 @@ fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// 2 Built-in LiveKit Ops MCP Tool Definitions
+// 3 Built-in LiveKit Ops MCP Tool Definitions
 // ---------------------------------------------------------------------------
 
 fn schema_object(value: Value) -> Arc<JsonObject> {
@@ -443,7 +487,7 @@ fn schema_object(value: Value) -> Arc<JsonObject> {
     Arc::new(map)
 }
 
-/// Build the 2 opt-in LiveKit ops MCP tool definitions (`DD-45-3`).
+/// Build the 3 opt-in LiveKit ops MCP tool definitions (`DD-45-3`, `DD-73-01`, `DD-73-02`).
 pub fn build_livekit_tool_definitions() -> Vec<Tool> {
     vec![
         Tool::new(
@@ -453,7 +497,34 @@ pub fn build_livekit_tool_definitions() -> Vec<Tool> {
                 "type": "object",
                 "properties": {}
             })),
-        ),
+        )
+        .with_annotations(build_annotations(
+            "List LiveKit Projects",
+            true,
+            false,
+            true,
+            false,
+        )),
+        Tool::new(
+            Cow::Borrowed("livekit_room_list"),
+            Cow::Borrowed("Read-only inspection of LiveKit rooms or room participants via local `lk room` CLI (`list` or `participants`) with strict identifier validation and secret redaction."),
+            schema_object(json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["list", "participants"], "default": "list" },
+                    "project": { "type": "string", "description": "Optional LiveKit project name passed via --project." },
+                    "room": { "type": "string", "description": "Target LiveKit room name (required when action is 'participants')." }
+                },
+                "required": []
+            })),
+        )
+        .with_annotations(build_annotations(
+            "Inspect LiveKit Rooms",
+            true,
+            false,
+            true,
+            false,
+        )),
         Tool::new(
             Cow::Borrowed("livekit_room"),
             Cow::Borrowed("Inspect or delete LiveKit rooms via local `lk room` CLI (`list`, `participants`, `delete`) with strict identifier validation and secret redaction."),
@@ -466,6 +537,13 @@ pub fn build_livekit_tool_definitions() -> Vec<Tool> {
                 },
                 "required": ["action"]
             })),
-        ),
+        )
+        .with_annotations(build_annotations(
+            "Manage LiveKit Room",
+            false,
+            true,
+            false,
+            false,
+        )),
     ]
 }

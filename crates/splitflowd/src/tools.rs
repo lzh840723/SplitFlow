@@ -37,20 +37,20 @@ use crate::railway_tools::{
 use crate::state::GatewayState;
 
 /// Concise SplitFlow 5-stage workflow instructions injected via MCP
-/// `InitializeResult.instructions` (`DD-34-1`, `DD-38-3`, `DD-39-4`, `DD-56-1`, `DD-59-5`, `DD-62-4`, <= 1,200 bytes).
+/// `InitializeResult.instructions` (`DD-34-1`, `DD-38-3`, `DD-39-4`, `DD-56-1`, `DD-59-5`, `DD-62-4`, `DD-73-04`, <= 1,200 bytes).
 pub const SPLITFLOW_MCP_INSTRUCTIONS: &str = "\
 SplitFlow 5-stage workflow (Cloud Brain + local macOS splitflowd):
 1. Issue: align scope & AC, open structured GitHub Issue.
-2. dplan: freeze docs/design/issue-<N>/{design.md,test-design.md,traceability.json,review.md} via docs-only PR (Refs #<N>) & merge.
-3. dtask: workspace_prepare, then dispatch_coder_job (frozen spec_path + allowed_paths; supports wait_seconds & auto_run_cli_probe) for code/unit-test files only (no full tests/builds in agy); open PR.
-4. DAccept: review PR (gh_pr_wait_review), run Stage 4a run_integration_probe(cli) gate -> Stage 4b real-host probe (tauri/electron/web) or dispatch_agy_qa (live Mac Agy QA) + poll_job(include_screenshots=true); hotfix on fail.
-5. dclose: squash-merge PR, workspace_cleanup, post summary, close Issue.
+2. dplan: freeze docs/design/issue-<N>/{design.md,test-design.md,traceability.json,review.md} via docs PR (Refs #<N>) & merge.
+3. dtask: workspace_prepare, then dispatch_coder_job (spec_path + allowed_paths; wait_seconds & auto_run_cli_probe) for code/unit-tests only (no full tests/builds in agy); open PR.
+4. DAccept: review PR (gh_pr_wait_review), run Stage 4a run_integration_probe(cli) -> Stage 4b real-host probe (tauri/electron/web) or dispatch_agy_qa + poll_job(include_screenshots=true); hotfix on fail.
+5. dclose: post summary, then gh_pr_merge(repo, pull_number, issue_number, close_issue=true) for one-step merge, cleanup & close.
 
 Hard invariants:
 - Frozen spec_path & allowed_paths (no docs/design/) required for dispatch_coder_job; use dispatch_agy_qa for zero-mod live app QA.
 - Loop poll_job(wait_seconds=25, tail_lines=10) in-turn until terminal; never use timer subagents.
 - Never merge/close until probes pass (uncaught_exceptions==[], console_errors==[]) & reviews resolve.
-- Use built-in gh_* tools directly when listed in tools/list.";
+- Use built-in gh_* tools directly when listed.";
 
 const _: () = assert!(SPLITFLOW_MCP_INSTRUCTIONS.len() <= 1200);
 
@@ -256,6 +256,24 @@ pub struct StopJobArgs {
     pub reason: String,
 }
 
+/// Build explicit MCP `ToolAnnotations` with all four boolean hint fields serialized (`DD-73-01`).
+pub(crate) fn build_annotations(
+    title: &'static str,
+    read_only: bool,
+    destructive: bool,
+    idempotent: bool,
+    open_world: bool,
+) -> rmcp::model::ToolAnnotations {
+    serde_json::from_value(serde_json::json!({
+        "title": title,
+        "readOnlyHint": read_only,
+        "destructiveHint": destructive,
+        "idempotentHint": idempotent,
+        "openWorldHint": open_world,
+    }))
+    .expect("static ToolAnnotations JSON must deserialize cleanly")
+}
+
 fn schema_object(value: Value) -> Arc<JsonObject> {
     let map = value
         .as_object()
@@ -291,7 +309,14 @@ pub fn build_tool_definitions() -> Vec<Tool> {
                 },
                 "required": ["repo", "issue_number", "branch"]
             })),
-        ),
+        )
+        .with_annotations(build_annotations(
+            "Prepare Issue Worktree",
+            false,
+            false,
+            true,
+            false,
+        )),
         Tool::new(
             Cow::Borrowed("workspace_inspect"),
             Cow::Borrowed("Read-only inspection of local worktrees, git diff summary, or specific local log files."),
@@ -305,10 +330,17 @@ pub fn build_tool_definitions() -> Vec<Tool> {
                 },
                 "required": ["repo"]
             })),
-        ),
+        )
+        .with_annotations(build_annotations(
+            "Inspect Workspace",
+            true,
+            false,
+            true,
+            false,
+        )),
         Tool::new(
             Cow::Borrowed("workspace_cleanup"),
-            Cow::Borrowed("Remove the isolated issue worktree and temporary local branch after remote PR merge, then fast-forward local main."),
+            Cow::Borrowed("Reclaim an already-merged isolated issue worktree cache directory and fast-forward local main."),
             schema_object(json!({
                 "type": "object",
                 "properties": {
@@ -318,7 +350,14 @@ pub fn build_tool_definitions() -> Vec<Tool> {
                 },
                 "required": ["repo", "issue_number"]
             })),
-        ),
+        )
+        .with_annotations(build_annotations(
+            "Sync & Reclaim Merged Worktree",
+            false,
+            false,
+            true,
+            false,
+        )),
         Tool::new(
             Cow::Borrowed("run_integration_probe"),
             Cow::Borrowed("Asynchronously run 0-Agy-token verification in the issue worktree: Stage 4a CLI test/build gates (runtime_kind='cli') or Stage 4b real application hosts (Tauri 2 loopback driver, Electron + CDP, Web, Backend) with optional visible foreground mode (headless=false), dual-instance peers (instances=1..=2), and interactive action steps, collecting logs, error assertions, and screenshots. Returns job_id immediately when wait_seconds=0, or waits up to wait_seconds (0..=180) and returns the JobSnapshot JSON directly."),
@@ -374,7 +413,14 @@ pub fn build_tool_definitions() -> Vec<Tool> {
                 },
                 "required": ["repo", "issue_number", "runtime_kind"]
             })),
-        ),
+        )
+        .with_annotations(build_annotations(
+            "Run Integration Probe",
+            false,
+            false,
+            false,
+            false,
+        )),
         Tool::new(
             Cow::Borrowed("dispatch_agy_qa"),
             Cow::Borrowed("Delegate live foreground application launch, interactive QA walkthrough, macOS screenshot capture, and structured bug/verification reporting directly to local Mac Antigravity (`agy`) inside an isolated read-only worktree—without requiring `dplan` frozen specs or target-repo code modifications first. Captured PNG screenshots can be retrieved inline via `poll_job(include_screenshots=true)`."),
@@ -404,7 +450,14 @@ pub fn build_tool_definitions() -> Vec<Tool> {
                 },
                 "required": ["repo", "test_playbook"]
             })),
-        ),
+        )
+        .with_annotations(build_annotations(
+            "Dispatch Live QA",
+            false,
+            false,
+            false,
+            false,
+        )),
         Tool::new(
             Cow::Borrowed("dispatch_local_gemini_gui"),
             Cow::Borrowed("Optional GUI bridge: dispatch an exploratory integration/UI verification prompt to the local Gemini for macOS app and watch for its structured report file. Returns job_id immediately."),
@@ -417,7 +470,14 @@ pub fn build_tool_definitions() -> Vec<Tool> {
                 },
                 "required": ["repo", "issue_number", "test_playbook"]
             })),
-        ),
+        )
+        .with_annotations(build_annotations(
+            "Dispatch macOS GUI Playbook",
+            false,
+            false,
+            false,
+            false,
+        )),
         Tool::new(
             Cow::Borrowed("dispatch_coder_job"),
             Cow::Borrowed("Asynchronously invoke the headless coding engine (default: Antigravity `agy -p`) inside the isolated issue worktree to author code and unit-test files only (full test suites and builds belong in run_integration_probe). Requires a frozen spec and explicit allowed_paths. Returns job_id immediately when wait_seconds=0, or waits up to wait_seconds (0..=180) with optional Stage 4a CLI probe chaining (auto_run_cli_probe) and returns JobSnapshot JSON directly."),
@@ -467,7 +527,14 @@ pub fn build_tool_definitions() -> Vec<Tool> {
                 },
                 "required": ["repo", "issue_number", "spec_path", "allowed_paths", "instruction"]
             })),
-        ),
+        )
+        .with_annotations(build_annotations(
+            "Dispatch Focused Coder Job",
+            false,
+            false,
+            false,
+            false,
+        )),
         Tool::new(
             Cow::Borrowed("poll_job"),
             Cow::Borrowed("Poll the current status, modified files, error assertions, screenshots (optionally attached inline as MCP ImageContent on terminal snapshots), and log tail of an asynchronous coding or verification job."),
@@ -498,7 +565,14 @@ pub fn build_tool_definitions() -> Vec<Tool> {
                 },
                 "required": ["job_id"]
             })),
-        ),
+        )
+        .with_annotations(build_annotations(
+            "Poll Job Snapshot",
+            true,
+            false,
+            true,
+            false,
+        )),
         Tool::new(
             Cow::Borrowed("stop_job"),
             Cow::Borrowed("Immediately terminate a running or runaway background job process group to conserve coding tokens and clean up spawned local servers."),
@@ -510,7 +584,14 @@ pub fn build_tool_definitions() -> Vec<Tool> {
                 },
                 "required": ["job_id"]
             })),
-        ),
+        )
+        .with_annotations(build_annotations(
+            "Stop Active Job",
+            false,
+            false,
+            true,
+            false,
+        )),
     ]
 }
 
@@ -1380,6 +1461,27 @@ impl SplitFlowMcpHandler {
                         None,
                     ));
                 };
+                let merge_cleanup_ctx = if tool_name == "gh_pr_merge" {
+                    let repo = raw_args
+                        .get("repo")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned);
+                    let issue_number = raw_args.get("issue_number").and_then(Value::as_u64);
+                    let sync_main = raw_args
+                        .get("sync_main")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true);
+                    match (repo, issue_number) {
+                        (Some(repo), Some(issue_num)) if issue_num >= 1 => {
+                            Some((repo, issue_num, sync_main))
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
                 let gh_progress: Option<GhProgressCallback> = if progress.has_token() {
                     let reporter = progress.clone();
                     Some(Arc::new(move |prog: f64, total: Option<f64>, msg: String| {
@@ -1395,7 +1497,88 @@ impl SplitFlowMcpHandler {
                     .execute_gh_tool_with_progress(tool_name, raw_args, gh_progress)
                     .await
                 {
-                    Ok(val) => ok_json(&val),
+                    Ok(mut val) => {
+                        if let Some((repo, issue_num, sync_main)) = merge_cleanup_ctx {
+                            if val.get("merged").and_then(Value::as_bool) == Some(true)
+                                && self.state.config.auto_cleanup_on_merge
+                            {
+                                let mut busy_error: Option<String> = None;
+                                for tracked_id in
+                                    self.state.active_jobs_for_worktree(&repo, issue_num)
+                                {
+                                    match self
+                                        .state
+                                        .adapters
+                                        .job_supervisor
+                                        .poll(&tracked_id, 0)
+                                        .await
+                                    {
+                                        Ok(snap) if is_terminal_status(snap.status) => {
+                                            self.state.untrack_active_job(&tracked_id);
+                                        }
+                                        Ok(_) => {
+                                            busy_error = Some(format!(
+                                                "cannot cleanup worktree repo='{repo}' issue={issue_num} while job '{tracked_id}' is still running"
+                                            ));
+                                            break;
+                                        }
+                                        Err(SplitFlowError::JobNotFound(_)) => {
+                                            self.state.untrack_active_job(&tracked_id);
+                                        }
+                                        Err(err) => {
+                                            busy_error = Some(err.to_string());
+                                            break;
+                                        }
+                                    }
+                                }
+
+                                if let Some(err_msg) = busy_error {
+                                    if let Some(obj) = val.as_object_mut() {
+                                        obj.insert(
+                                            "workspace_cleanup_error".to_owned(),
+                                            json!(err_msg),
+                                        );
+                                    }
+                                } else {
+                                    let verified_head_sha = val
+                                        .get("pr_head_sha")
+                                        .and_then(Value::as_str)
+                                        .map(ToOwned::to_owned);
+                                    match self
+                                        .state
+                                        .adapters
+                                        .workspace_manager
+                                        .cleanup_verified_pr_merge(
+                                            &repo,
+                                            issue_num,
+                                            sync_main,
+                                            verified_head_sha.as_deref(),
+                                        )
+                                        .await
+                                    {
+                                        Ok(cleanup_payload) => {
+                                            self.state.remove_prepared_worktree(&repo, issue_num);
+                                            if let Some(obj) = val.as_object_mut() {
+                                                obj.insert(
+                                                    "workspace_cleanup".to_owned(),
+                                                    cleanup_payload,
+                                                );
+                                            }
+                                        }
+                                        Err(err) => {
+                                            if let Some(obj) = val.as_object_mut() {
+                                                obj.insert(
+                                                    "workspace_cleanup_error".to_owned(),
+                                                    json!(err.to_string()),
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        ok_json(&val)
+                    }
                     Err(GitHubToolError::InvalidParams(msg)) => {
                         Err(ErrorData::invalid_params(msg, None))
                     }

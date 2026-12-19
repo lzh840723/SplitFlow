@@ -145,7 +145,17 @@ flowchart TB
 
 - **Issue 管理**：`gh_issue_list`、`gh_issue_read`、`gh_issue_write`、`gh_issue_comment`
 - **仓库与原子推送**：`gh_repo_read`（直接内联解码 UTF-8 文本、列目录，或通过 `paths` 批量一次读取最多 20 个文件并共享 `max_bytes` 累积预算与单文件错误隔离）、`gh_branch_push`（单次调用通过 Git Data API 原子建分支并提交多文件）
-- **PR 评审与合并**：`gh_pr_create`、`gh_pr_read`（一次聚合元数据 + Review + 截断保护 Diff）、`gh_pr_wait_review`（服务端本地阻塞轮询 PR 新 Review / 行内评论，支持 `reviewer` 过滤（兼容 `[bot]` 后缀）、`since_review_id` / `since_comment_id` / `since_timestamp` 游标与 15s MCP 进度心跳，最长 `wait_seconds=180`）、`gh_pr_merge`（默认 Squash 并可选清理远端分支）
+- **PR 评审与一步原子收尾**：`gh_pr_create`、`gh_pr_read`（一次聚合元数据 + Review + 截断保护 Diff）、`gh_pr_wait_review`（服务端本地阻塞轮询 PR 新 Review / 行内评论，支持 `reviewer` 过滤（兼容 `[bot]` 后缀）、`since_review_id` / `since_comment_id` / `since_timestamp` 游标与 15s MCP 进度心跳，最长 `wait_seconds=180`）、`gh_pr_merge`（默认 Squash，支持纯标识符一步原子收尾 `gh_pr_merge(repo, pull_number, issue_number, close_issue=true)`：在 `SPLITFLOW_AUTO_CLEANUP_ON_MERGE=true` 下自动清理同仓远端分支、按预捕获 `pr_head_sha` 回收本机已合并 worktree 并快进 `main`、关闭关联 Issue）
+
+### 5.1.2 26 工具显式 `ToolAnnotations` 安全矩阵与只读运维工具
+
+`splitflowd` 在 `tools/list` 中为全部 **26 个 MCP 工具**（9 核心 + 10 GitHub + 4 Railway + 3 LiveKit）显式输出完整 `annotations`（`title`、`readOnlyHint`、`destructiveHint`、`idempotentHint`、`openWorldHint`），消除客户端因缺失布尔提示字段引发的误判弹窗，并拆分独立只读运维工具 `railway_variables_list` 与 `livekit_room_list`：
+
+| 风险分级 | `ToolAnnotations` 标志 | 工具清单 |
+| :--- | :--- | :--- |
+| **只读查询与长轮询（11 个）** | `readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`, `openWorldHint: false` | `workspace_inspect`、`poll_job`、`gh_issue_list`、`gh_issue_read`、`gh_repo_read`、`gh_pr_read`、`gh_pr_wait_review`、`railway_status`、`railway_variables_list`、`livekit_project_list`、`livekit_room_list` |
+| **闭域可逆研发流程（12 个）** | `readOnlyHint: false`, `destructiveHint: false`, `openWorldHint: false` | `workspace_prepare`、`workspace_cleanup`、`run_integration_probe`、`dispatch_agy_qa`、`dispatch_local_gemini_gui`、`dispatch_coder_job`、`stop_job`、`gh_issue_write`、`gh_issue_comment`、`gh_branch_push`、`gh_pr_create`、`gh_pr_merge` |
+| **生产 / 破坏性运维（3 个）** | `readOnlyHint: false`, `destructiveHint: true`（仅 `railway_deploy` 标 `openWorldHint: true`） | `railway_deploy`、`railway_variables`、`livekit_room` |
 
 ### 5.2 核心可插拔 Rust Traits (`splitflow-core::traits`)
 

@@ -71,6 +71,17 @@ pub trait WorkspaceManagerAdapter: Send + Sync {
         issue_number: u64,
         sync_main: bool,
     ) -> SplitFlowResult<serde_json::Value>;
+
+    /// Safely remove the temporary issue worktree/branch after a verified PR merge (`DD-73-03`).
+    async fn cleanup_verified_pr_merge(
+        &self,
+        repo_name: &str,
+        issue_number: u64,
+        sync_main: bool,
+        _verified_merged_head_sha: Option<&str>,
+    ) -> SplitFlowResult<serde_json::Value> {
+        self.cleanup(repo_name, issue_number, sync_main).await
+    }
 }
 
 /// 3. Local Integration Verifier & Gemini GUI Bridge Interface (Channel 2 — 0 Agy Tokens).

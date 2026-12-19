@@ -1060,14 +1060,14 @@ done
         cfg.kill_grace_period = Duration::from_millis(80);
         let supervisor = UnixProcessSupervisor::with_noop_notifier(cfg).unwrap();
 
-        // 1. Active stream outlives single idle_timeout window (4 * 80ms = 320ms > 180ms idle_timeout),
+        // 1. Active stream outlives single idle_timeout window (4 * 160ms = 640ms > 550ms idle_timeout),
         //    even when line_transform filters out intermediate lines!
         let mut req_active = sh_request(
             &work_dir,
-            "for i in 1 2 3 4; do printf 'delta-%s\\n' \"$i\"; sleep 0.08; done; printf 'DONE\\n'",
+            "for i in 1 2 3 4; do printf 'delta-%s\\n' \"$i\"; sleep 0.16; done; printf 'DONE\\n'",
             Duration::from_secs(3),
         );
-        req_active.idle_timeout = Some(Duration::from_millis(200));
+        req_active.idle_timeout = Some(Duration::from_millis(550));
         req_active.line_transform = Some(Arc::new(|line| {
             if line.starts_with("delta-") {
                 None
@@ -1077,8 +1077,21 @@ done
         }));
         let job_active = supervisor.spawn_job(req_active).await.unwrap();
         // Verify mid-run RUNNING snapshot exposes live raw_output_bytes and RFC 3339 last_activity_at (`TC-62-01`).
-        tokio::time::sleep(Duration::from_millis(120)).await;
-        let mid_active = supervisor.poll(&job_active, 10).await.unwrap();
+        let mid_deadline = Instant::now() + Duration::from_millis(500);
+        let mid_active = loop {
+            let snap = supervisor.poll(&job_active, 10).await.unwrap();
+            if snap
+                .metadata
+                .get("raw_output_bytes")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                > 0
+                || Instant::now() >= mid_deadline
+            {
+                break snap;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        };
         assert_eq!(mid_active.status, JobStatus::Running);
         assert!(
             mid_active
@@ -1172,17 +1185,17 @@ done
         // 4. Same-job_id fallback resets idle_timeout timer for the next candidate.
         let mut req_fb = sh_request(
             &work_dir,
-            "sleep 0.12; echo 'RESOURCE_EXHAUSTED' >&2; exit 1",
+            "sleep 0.25; echo 'RESOURCE_EXHAUSTED' >&2; exit 1",
             Duration::from_secs(3),
         );
-        req_fb.idle_timeout = Some(Duration::from_millis(200));
+        req_fb.idle_timeout = Some(Duration::from_millis(650));
         req_fb.attempt_label = Some("primary-m".into());
         req_fb.fallback_candidates = vec![FallbackCommandCandidate {
             label: "fallback-m".into(),
             program: OsString::from("/bin/sh"),
             args: vec![
                 OsString::from("-c"),
-                OsString::from("sleep 0.12; echo 'fallback-ok'; exit 0"),
+                OsString::from("sleep 0.25; echo 'fallback-ok'; exit 0"),
             ],
         }];
         req_fb.retry_on_failure = Some(Arc::new(|_code, lines: &[String]| {

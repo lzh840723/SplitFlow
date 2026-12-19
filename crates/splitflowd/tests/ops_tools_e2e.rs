@@ -300,7 +300,7 @@ fn tc_45_02_mcp_tool_registration_and_dispatch_gating() {
         );
     }
 
-    // Both enabled -> includes all 5 ops tools
+    // Both enabled -> includes all 7 ops tools (4 Railway + 3 LiveKit)
     let mut enabled_env = base_env;
     enabled_env.insert("SPLITFLOW_ENABLE_RAILWAY_TOOLS".into(), "true".into());
     enabled_env.insert("SPLITFLOW_ENABLE_LIVEKIT_TOOLS".into(), "true".into());
@@ -316,8 +316,10 @@ fn tc_45_02_mcp_tool_registration_and_dispatch_gating() {
     for tool_name in [
         "railway_deploy",
         "railway_status",
+        "railway_variables_list",
         "railway_variables",
         "livekit_project_list",
+        "livekit_room_list",
         "livekit_room",
     ] {
         assert!(
@@ -883,5 +885,142 @@ async fn tc_45_08_doctor_check_integration() {
         lk_toolchain.detail.to_ascii_lowercase().contains("lk"),
         "expected detail to mention lk, got: {}",
         lk_toolchain.detail
+    );
+}
+
+// ---------------------------------------------------------------------------
+// TC-73-02: Decoupled Read-Only Ops Tools railway_variables_list & livekit_room_list
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn tc_73_02_readonly_ops_tools_decoupled_and_redacted() {
+    let tmp = TempDir::new().unwrap();
+    let roots_dir = tmp.path().join("roots");
+    fs::create_dir_all(&roots_dir).unwrap();
+    init_temp_git_repo(&roots_dir, "demo-app");
+
+    // 1. Disabled flags -> neither railway_variables_list nor livekit_room_list is registered
+    let disabled_env = minimal_local_env(&roots_dir, &tmp.path().join("state-disabled"));
+    let disabled_cfg = DaemonConfig::from_lookup(|k| disabled_env.get(k).cloned()).unwrap();
+    let disabled_handler = SplitFlowMcpHandler::new(Arc::new(GatewayState::new(
+        disabled_cfg,
+        build_stub_adapters(None, None),
+    )));
+    assert!(disabled_handler.get_tool("railway_variables_list").is_none());
+    assert!(disabled_handler.get_tool("livekit_room_list").is_none());
+
+    // 2. railway_variables_list returns sorted keys only with zero secret values leaked
+    let railway_args_log = tmp.path().join("railway_vars_list_args.log");
+    let railway_stub = tmp.path().join("railway-vars-list-stub");
+    write_executable(
+        &railway_stub,
+        &format!(
+            r#"#!/bin/sh
+: > '{}'
+for arg in "$@"; do printf '%s\n' "$arg" >> '{}'; done
+printf '%s\n' '{{"LIVEKIT_API_SECRET":"super-secret-val","PORT":"3000"}}'
+exit 0
+"#,
+            railway_args_log.display(),
+            railway_args_log.display()
+        ),
+    );
+
+    let lk_args_log = tmp.path().join("lk_room_list_args.log");
+    let lk_marker = tmp.path().join("lk_called.marker");
+    let lk_stub = tmp.path().join("lk-room-list-stub");
+    write_executable(
+        &lk_stub,
+        &format!(
+            r#"#!/bin/sh
+echo called >> '{}'
+: > '{}'
+for arg in "$@"; do printf '%s\n' "$arg" >> '{}'; done
+printf 'room-1  api_secret: super_lk_secret_73\n'
+exit 0
+"#,
+            lk_marker.display(),
+            lk_args_log.display(),
+            lk_args_log.display()
+        ),
+    );
+
+    let mut env = minimal_local_env(&roots_dir, &tmp.path().join("state-enabled"));
+    env.insert("SPLITFLOW_ENABLE_RAILWAY_TOOLS".into(), "true".into());
+    env.insert(
+        "SPLITFLOW_RAILWAY_BIN".into(),
+        railway_stub.display().to_string(),
+    );
+    env.insert("SPLITFLOW_ENABLE_LIVEKIT_TOOLS".into(), "true".into());
+    env.insert("SPLITFLOW_LIVEKIT_BIN".into(), lk_stub.display().to_string());
+    let cfg = DaemonConfig::from_lookup(|k| env.get(k).cloned()).unwrap();
+
+    let railway_ops = RailwayCliOps::new(&cfg);
+    let vars_res = railway_ops
+        .execute_railway_tool("railway_variables_list", json!({ "repo": "demo-app" }))
+        .await
+        .expect("railway_variables_list should succeed");
+    assert_eq!(vars_res["repo"], "demo-app");
+    assert_eq!(vars_res["keys"], json!(["LIVEKIT_API_SECRET", "PORT"]));
+    assert_eq!(vars_res["count"], 2);
+    assert_eq!(
+        read_logged_args(&railway_args_log),
+        vec!["variables", "--json"]
+    );
+    let vars_serialized = serde_json::to_string(&vars_res).unwrap();
+    assert!(
+        !vars_serialized.contains("super-secret-val"),
+        "secret value leaked in railway_variables_list: {vars_serialized}"
+    );
+
+    // 3. livekit_room_list defaults action to "list" and supports "participants" with redaction
+    let livekit_ops = LiveKitCliOps::new(&cfg);
+    let list_res = livekit_ops
+        .execute_livekit_tool("livekit_room_list", json!({}))
+        .await
+        .expect("livekit_room_list({}) should default to action=list");
+    assert_eq!(list_res["action"], "list");
+    assert_eq!(read_logged_args(&lk_args_log), vec!["room", "list"]);
+    let list_serialized = serde_json::to_string(&list_res).unwrap();
+    assert!(
+        !list_serialized.contains("super_lk_secret_73"),
+        "secret leaked in livekit_room_list(list): {list_serialized}"
+    );
+
+    let part_res = livekit_ops
+        .execute_livekit_tool(
+            "livekit_room_list",
+            json!({ "action": "participants", "room": "room-1" }),
+        )
+        .await
+        .expect("livekit_room_list(participants) should succeed");
+    assert_eq!(part_res["action"], "participants");
+    assert_eq!(part_res["room"], "room-1");
+    assert_eq!(
+        read_logged_args(&lk_args_log),
+        vec!["room", "participants", "list", "room-1"]
+    );
+    let part_serialized = serde_json::to_string(&part_res).unwrap();
+    assert!(
+        !part_serialized.contains("super_lk_secret_73"),
+        "secret leaked in livekit_room_list(participants): {part_serialized}"
+    );
+
+    // 4. livekit_room_list rejects "delete" with InvalidParams and 0 lk subprocess spawns
+    let _ = fs::remove_file(&lk_marker);
+    let del_err = livekit_ops
+        .execute_livekit_tool(
+            "livekit_room_list",
+            json!({ "action": "delete", "room": "room-1" }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(del_err, LiveKitToolError::InvalidParams(_)),
+        "livekit_room_list(delete) must fail with InvalidParams, got {del_err:?}"
+    );
+    assert!(
+        !lk_marker.exists(),
+        "livekit_room_list(delete) must spawn 0 lk subprocesses"
     );
 }

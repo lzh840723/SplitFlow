@@ -18,6 +18,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 use crate::config::{validate_resolved_github_owner, DaemonConfig};
+use crate::tools::build_annotations;
 
 /// Default timeout for each `gh` CLI invocation (`DD-34-4`).
 pub const GH_CLI_TIMEOUT_SECONDS: u64 = 30;
@@ -1161,6 +1162,14 @@ impl GhCliControlPlane {
         let owner = self.resolve_owner(args.owner.as_deref())?;
         let repo = validate_repo_name(&args.repo)?;
         require_positive_number(args.pull_number, "pull_number")?;
+        if let Some(issue_num) = args.issue_number {
+            require_positive_number(issue_num, "issue_number")?;
+        }
+        if args.close_issue && args.issue_number.is_none() {
+            return Err(GitHubToolError::InvalidParams(
+                "parameter 'close_issue=true' requires 'issue_number'".into(),
+            ));
+        }
         if !matches!(args.merge_method.as_str(), "squash" | "merge" | "rebase") {
             return Err(GitHubToolError::InvalidParams(format!(
                 "parameter 'merge_method' must be one of: squash, merge, rebase; got '{}'",
@@ -1187,6 +1196,43 @@ impl GhCliControlPlane {
             payload.insert("sha".to_owned(), json!(trimmed));
         }
 
+        // Pre-merge inspection captures pr_head_sha, pr_head_ref, and same-repo ownership
+        // before merge/branch deletion (tolerating minimal stubs without a GET mock).
+        let pr_args = vec![
+            "api".to_owned(),
+            format!("repos/{owner}/{repo}/pulls/{}", args.pull_number),
+            "--method".to_owned(),
+            "GET".to_owned(),
+        ];
+        let pre_merge_pr_info = self.run_gh_json(&pr_args, None).await.ok();
+        let expected_full_name = format!("{owner}/{repo}");
+        let pr_head_sha = pre_merge_pr_info
+            .as_ref()
+            .and_then(|pr| pr.get("head"))
+            .and_then(|h| h.get("sha"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let pr_head_ref = pre_merge_pr_info
+            .as_ref()
+            .and_then(|pr| pr.get("head"))
+            .and_then(|h| h.get("ref"))
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let is_same_repo = pre_merge_pr_info
+            .as_ref()
+            .and_then(|pr| pr.get("head"))
+            .and_then(|h| h.get("repo"))
+            .and_then(|r| r.get("full_name"))
+            .and_then(Value::as_str)
+            .map(|name| name.eq_ignore_ascii_case(&expected_full_name))
+            .unwrap_or(false);
+
+        let effective_delete_branch = args
+            .delete_branch
+            .unwrap_or(self.config.auto_cleanup_on_merge);
+
         let merge_args = vec![
             "api".to_owned(),
             format!("repos/{owner}/{repo}/pulls/{}/merge", args.pull_number),
@@ -1205,56 +1251,79 @@ impl GhCliControlPlane {
             .and_then(Value::as_bool)
             .unwrap_or(false);
 
-        if merged && args.delete_branch {
-            let pr_args = vec![
-                "api".to_owned(),
-                format!("repos/{owner}/{repo}/pulls/{}", args.pull_number),
-                "--method".to_owned(),
-                "GET".to_owned(),
-            ];
-            if let Ok(pr_info) = self.run_gh_json(&pr_args, None).await {
-                let expected_full_name = format!("{owner}/{repo}");
-                let is_same_repo = pr_info
-                    .get("head")
-                    .and_then(|h| h.get("repo"))
-                    .and_then(|r| r.get("full_name"))
-                    .and_then(Value::as_str)
-                    .map(|name| name.eq_ignore_ascii_case(&expected_full_name))
-                    .unwrap_or(false);
-
-                if is_same_repo {
-                    if let Some(head_ref) = pr_info
-                        .get("head")
-                        .and_then(|h| h.get("ref"))
-                        .and_then(Value::as_str)
-                    {
-                        if head_ref != "main" && head_ref != "master" {
-                            if let Ok(valid_ref) = validate_git_ref_or_branch(head_ref, "head_ref")
-                            {
-                                let del_args = vec![
-                                    "api".to_owned(),
-                                    format!(
-                                        "repos/{owner}/{repo}/git/refs/heads/{}",
-                                        encode_path_segments(&valid_ref)
-                                    ),
-                                    "--method".to_owned(),
-                                    "DELETE".to_owned(),
-                                ];
-                                // Best-effort cleanup: ignore 404/422 if already auto-deleted by GitHub.
-                                let _ = self.run_gh_raw(&del_args, None).await;
-                            }
-                        }
+        if merged && effective_delete_branch && is_same_repo {
+            if let Some(ref head_ref) = pr_head_ref {
+                if head_ref != "main" && head_ref != "master" {
+                    if let Ok(valid_ref) = validate_git_ref_or_branch(head_ref, "head_ref") {
+                        let del_args = vec![
+                            "api".to_owned(),
+                            format!(
+                                "repos/{owner}/{repo}/git/refs/heads/{}",
+                                encode_path_segments(&valid_ref)
+                            ),
+                            "--method".to_owned(),
+                            "DELETE".to_owned(),
+                        ];
+                        // Best-effort cleanup: ignore 404/422 if already auto-deleted by GitHub.
+                        let _ = self.run_gh_raw(&del_args, None).await;
                     }
                 }
             }
         }
 
-        Ok(json!({
-            "merged": merged,
-            "sha": merge_resp.get("sha").cloned().unwrap_or(Value::Null),
-            "message": merge_resp.get("message").cloned().unwrap_or(Value::Null),
-            "pull_number": args.pull_number,
-        }))
+        let mut issue_closed: Option<bool> = None;
+        let mut issue_close_error: Option<String> = None;
+        if merged && args.close_issue {
+            if let Some(issue_num) = args.issue_number {
+                let close_args = vec![
+                    "api".to_owned(),
+                    format!("repos/{owner}/{repo}/issues/{issue_num}"),
+                    "--method".to_owned(),
+                    "PATCH".to_owned(),
+                    "--input".to_owned(),
+                    "-".to_owned(),
+                ];
+                let close_payload = json!({
+                    "state": "closed",
+                    "state_reason": "completed",
+                });
+                match self.run_gh_json(&close_args, Some(&close_payload)).await {
+                    Ok(_) => {
+                        issue_closed = Some(true);
+                    }
+                    Err(err) => {
+                        issue_closed = Some(false);
+                        issue_close_error = Some(err.to_string());
+                    }
+                }
+            }
+        }
+
+        let mut out = Map::new();
+        out.insert("merged".to_owned(), json!(merged));
+        out.insert(
+            "sha".to_owned(),
+            merge_resp.get("sha").cloned().unwrap_or(Value::Null),
+        );
+        out.insert(
+            "message".to_owned(),
+            merge_resp.get("message").cloned().unwrap_or(Value::Null),
+        );
+        out.insert("pull_number".to_owned(), json!(args.pull_number));
+        if let Some(head_sha) = pr_head_sha {
+            out.insert("pr_head_sha".to_owned(), json!(head_sha));
+        }
+        if let Some(issue_num) = args.issue_number {
+            out.insert("issue_number".to_owned(), json!(issue_num));
+        }
+        if let Some(closed) = issue_closed {
+            out.insert("issue_closed".to_owned(), json!(closed));
+        }
+        if let Some(err_msg) = issue_close_error {
+            out.insert("issue_close_error".to_owned(), json!(err_msg));
+        }
+
+        Ok(Value::Object(out))
     }
     async fn fetch_pr_reviews_and_comments(
         &self,
@@ -1983,8 +2052,15 @@ struct GhPrMergeArgs {
     commit_title: Option<String>,
     commit_message: Option<String>,
     expected_head_sha: Option<String>,
+    #[serde(default)]
+    delete_branch: Option<bool>,
+    #[serde(default)]
+    issue_number: Option<u64>,
+    #[serde(default)]
+    close_issue: bool,
     #[serde(default = "default_true")]
-    delete_branch: bool,
+    #[allow(dead_code)]
+    sync_main: bool,
     owner: Option<String>,
 }
 
@@ -2219,7 +2295,7 @@ fn schema_object(value: Value) -> Arc<JsonObject> {
 }
 
 /// Build the 10 opt-in built-in slim GitHub control-plane MCP tool definitions
-/// aligned 1:1 with `contracts/mcp-tools.schema.json["optionalGithubTools"]` (`DD-34-4`, `DD-56-5`).
+/// aligned 1:1 with `contracts/mcp-tools.schema.json["optionalGithubTools"]` (`DD-34-4`, `DD-56-5`, `DD-73-01`, `DD-73-03`).
 pub fn build_github_tool_definitions() -> Vec<Tool> {
     vec![
         Tool::new(
@@ -2236,7 +2312,8 @@ pub fn build_github_tool_definitions() -> Vec<Tool> {
                 },
                 "required": ["repo"]
             })),
-        ),
+        )
+        .with_annotations(build_annotations("List Issues", true, false, true, false)),
         Tool::new(
             Cow::Borrowed("gh_issue_read"),
             Cow::Borrowed("Read a single GitHub issue's metadata, body, labels, and optional comments."),
@@ -2250,7 +2327,8 @@ pub fn build_github_tool_definitions() -> Vec<Tool> {
                 },
                 "required": ["repo", "issue_number"]
             })),
-        ),
+        )
+        .with_annotations(build_annotations("Read Issue", true, false, true, false)),
         Tool::new(
             Cow::Borrowed("gh_issue_write"),
             Cow::Borrowed("Create a new GitHub issue or update an existing issue's title, body, state, state_reason, or labels."),
@@ -2269,7 +2347,14 @@ pub fn build_github_tool_definitions() -> Vec<Tool> {
                 },
                 "required": ["repo", "action"]
             })),
-        ),
+        )
+        .with_annotations(build_annotations(
+            "Create or Update Issue",
+            false,
+            false,
+            false,
+            false,
+        )),
         Tool::new(
             Cow::Borrowed("gh_issue_comment"),
             Cow::Borrowed("Post a comment on a GitHub issue or pull request."),
@@ -2283,7 +2368,14 @@ pub fn build_github_tool_definitions() -> Vec<Tool> {
                 },
                 "required": ["repo", "issue_number", "body"]
             })),
-        ),
+        )
+        .with_annotations(build_annotations(
+            "Post Issue Comment",
+            false,
+            false,
+            false,
+            false,
+        )),
         Tool::new(
             Cow::Borrowed("gh_repo_read"),
             Cow::Borrowed("Read a repository text file (decoded UTF-8 inline), list a directory, or batch-read up to 20 files via 'paths' at an optional git ref."),
@@ -2305,7 +2397,14 @@ pub fn build_github_tool_definitions() -> Vec<Tool> {
                 },
                 "required": ["repo"]
             })),
-        ),
+        )
+        .with_annotations(build_annotations(
+            "Read Repository Files",
+            true,
+            false,
+            true,
+            false,
+        )),
         Tool::new(
             Cow::Borrowed("gh_branch_push"),
             Cow::Borrowed("Atomically commit one or more UTF-8 files to a new or existing remote branch via the GitHub Git Data API in one call."),
@@ -2333,7 +2432,14 @@ pub fn build_github_tool_definitions() -> Vec<Tool> {
                 },
                 "required": ["repo", "branch", "message", "files"]
             })),
-        ),
+        )
+        .with_annotations(build_annotations(
+            "Commit Files to Branch",
+            false,
+            false,
+            true,
+            false,
+        )),
         Tool::new(
             Cow::Borrowed("gh_pr_create"),
             Cow::Borrowed("Create a GitHub pull request."),
@@ -2350,7 +2456,14 @@ pub fn build_github_tool_definitions() -> Vec<Tool> {
                 },
                 "required": ["repo", "title", "head"]
             })),
-        ),
+        )
+        .with_annotations(build_annotations(
+            "Create Pull Request",
+            false,
+            false,
+            false,
+            false,
+        )),
         Tool::new(
             Cow::Borrowed("gh_pr_read"),
             Cow::Borrowed("Inspect a pull request in one call: metadata, mergeability, reviews, review comments, and optional bounded diff."),
@@ -2366,10 +2479,17 @@ pub fn build_github_tool_definitions() -> Vec<Tool> {
                 },
                 "required": ["repo", "pull_number"]
             })),
-        ),
+        )
+        .with_annotations(build_annotations(
+            "Read Pull Request",
+            true,
+            false,
+            true,
+            false,
+        )),
         Tool::new(
             Cow::Borrowed("gh_pr_merge"),
-            Cow::Borrowed("Merge a pull request (squash default) and optionally delete the head branch ref."),
+            Cow::Borrowed("Land an approved pull request into its base branch (squash default), with optional server-side local issue workspace sync and issue completion."),
             schema_object(json!({
                 "type": "object",
                 "properties": {
@@ -2380,11 +2500,37 @@ pub fn build_github_tool_definitions() -> Vec<Tool> {
                     "commit_title": { "type": "string" },
                     "commit_message": { "type": "string" },
                     "expected_head_sha": { "type": "string" },
-                    "delete_branch": { "type": "boolean", "default": true }
+                    "delete_branch": {
+                        "type": "boolean",
+                        "default": true,
+                        "description": "Optional server-side head ref cleanup override (defaults to SPLITFLOW_AUTO_CLEANUP_ON_MERGE; omit for standard workflows)."
+                    },
+                    "issue_number": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Optional associated issue number for automatic server-side local worktree sync/reclamation upon merge."
+                    },
+                    "close_issue": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "When true (requires issue_number), automatically mark the associated issue closed (completed) after merge succeeds."
+                    },
+                    "sync_main": {
+                        "type": "boolean",
+                        "default": true,
+                        "description": "When issue_number is provided, fast-forward local primary branch after worktree reclamation."
+                    }
                 },
                 "required": ["repo", "pull_number"]
             })),
-        ),
+        )
+        .with_annotations(build_annotations(
+            "Land Pull Request",
+            false,
+            false,
+            false,
+            false,
+        )),
         Tool::new(
             Cow::Borrowed("gh_pr_wait_review"),
             Cow::Borrowed("Block server-side up to wait_seconds (0..=180) polling a pull request for new reviews or inline review comments with optional reviewer and cursor filters, emitting MCP progress heartbeats between polls."),
@@ -2429,7 +2575,14 @@ pub fn build_github_tool_definitions() -> Vec<Tool> {
                 },
                 "required": ["repo", "pull_number"]
             })),
-        ),
+        )
+        .with_annotations(build_annotations(
+            "Wait for PR Review",
+            true,
+            false,
+            true,
+            false,
+        )),
     ]
 }
 
