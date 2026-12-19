@@ -1,0 +1,104 @@
+{
+  "schema_version": 1,
+  "issue": 73,
+  "repo": "lzh840723/SplitFlow",
+  "base_commit": "bfb4d58a29a171364193afb1386ef37bed32b70e",
+  "units": [
+    {
+      "id": "U-73-01",
+      "parent_unit_id": null,
+      "task_kind": "bounded",
+      "risk": "medium",
+      "requirements": [
+        "REQ-73-01",
+        "REQ-73-02",
+        "REQ-73-03",
+        "REQ-73-04"
+      ],
+      "designs": [
+        "DD-73-01",
+        "DD-73-02",
+        "DD-73-03",
+        "DD-73-04"
+      ],
+      "tests": [
+        "TC-73-01",
+        "TC-73-02",
+        "TC-73-03",
+        "TC-73-04",
+        "TC-73-05"
+      ],
+      "inputs": [
+        "docs/design/issue-73/design.md",
+        "docs/design/issue-73/test-design.md",
+        "contracts/mcp-tools.schema.json",
+        "crates/splitflow-core/src/traits.rs",
+        "crates/splitflow-workspace/src/manager.rs",
+        "crates/splitflowd/src/config.rs",
+        "crates/splitflowd/src/tools.rs",
+        "crates/splitflowd/src/github_tools.rs",
+        "crates/splitflowd/src/railway_tools.rs",
+        "crates/splitflowd/src/livekit_tools.rs"
+      ],
+      "outputs": [
+        "crates/splitflow-core/src/traits.rs",
+        "crates/splitflow-workspace/src/manager.rs",
+        "crates/splitflowd/src/config.rs",
+        "crates/splitflowd/src/tools.rs",
+        "crates/splitflowd/src/github_tools.rs",
+        "crates/splitflowd/src/railway_tools.rs",
+        "crates/splitflowd/src/livekit_tools.rs",
+        "crates/splitflowd/tests/gateway_contract.rs",
+        "crates/splitflowd/tests/github_tools_e2e.rs",
+        "crates/splitflowd/tests/ops_tools_e2e.rs",
+        "contracts/mcp-tools.schema.json",
+        "skills/splitflow-orchestrator/SKILL.md",
+        ".env.example",
+        "README.md"
+      ],
+      "read_paths": [
+        "docs/design/issue-73/design.md",
+        "docs/design/issue-73/test-design.md",
+        "contracts/mcp-tools.schema.json",
+        "crates/splitflow-core/src/traits.rs",
+        "crates/splitflow-workspace/src/manager.rs",
+        "crates/splitflowd/src/",
+        "crates/splitflowd/tests/"
+      ],
+      "write_paths": [
+        "crates/splitflow-core/src/traits.rs",
+        "crates/splitflow-workspace/",
+        "crates/splitflowd/",
+        "contracts/mcp-tools.schema.json",
+        "skills/splitflow-orchestrator/SKILL.md",
+        ".env.example",
+        "README.md"
+      ],
+      "allowed_paths": [
+        "crates/splitflow-core/",
+        "crates/splitflow-workspace/",
+        "crates/splitflowd/",
+        "contracts/mcp-tools.schema.json",
+        "skills/splitflow-orchestrator/",
+        ".env.example",
+        "README.md"
+      ],
+      "oracle": "All 26 MCP tools expose explicit non-null ToolAnnotations matching contracts/mcp-tools.schema.json 1:1, railway_variables_list and livekit_room_list operate read-only with secret redaction, gh_pr_merge completes Opaque-ID merge + branch/worktree cleanup + optional issue close including multi-commit squash merges on advanced main, and cargo test --workspace exits 0.",
+      "oracle_command": [
+        "cargo",
+        "test",
+        "--workspace"
+      ],
+      "starting_evidence": "All 24 tools in crates/splitflowd currently omit ToolAnnotations (None), ops read/write tools are coupled, and dclose sends delete_branch=true + free-text commit_title across 4 separate mutating calls.",
+      "completion_conditions": [
+        "TC-73-01..05 pass",
+        "cargo test --workspace exits 0"
+      ],
+      "depends_on": [],
+      "exclusive_resources": [
+        "cargo-workspace"
+      ],
+      "status": "pending"
+    }
+  ]
+}
