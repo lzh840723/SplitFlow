@@ -435,7 +435,7 @@ EOF
           printf '{"number":41,"title":"feat: slow subsequent poll PR","state":"open","merged":false,"mergeable":true,"mergeable_state":"clean","head":{"ref":"feat/41","sha":"head-sha-41","repo":{"full_name":"lzh840723/SplitFlow"}},"base":{"ref":"main"},"additions":1,"deletions":0,"changed_files":1,"html_url":"https://github.com/lzh840723/SplitFlow/pull/41","body":"Slow poll 2 test"}\n'
           exit 0
         else
-          exec sleep 5
+          exec sleep 8
         fi
         ;;
       GET:repos/lzh840723/SplitFlow/pulls/41/reviews)
@@ -1650,9 +1650,9 @@ async fn tc_56_08_gh_pr_wait_review_bounds_subsequent_poll_by_remaining_budget()
     let server = GhTestServer::spawn(&harness.gh_bin).await;
     let session_id = server.mcp_initialize().await;
 
-    // 1. Poll #1 succeeds quickly with an unmatched review; poll #2 sleeps 5s.
-    //    With wait_seconds=2 and poll_interval_seconds=1, poll #2 must abort at
-    //    the 2s deadline and return last_fetched with timed_out=true.
+    // 1. Poll #1 succeeds quickly with an unmatched review; poll #2 sleeps 8s.
+    //    With wait_seconds=4 and poll_interval_seconds=1, poll #2 must abort at
+    //    the 4s deadline and return last_fetched with timed_out=true.
     let started = Instant::now();
     let res = unwrap_tool_ok_json(
         &server
@@ -1664,7 +1664,7 @@ async fn tc_56_08_gh_pr_wait_review_bounds_subsequent_poll_by_remaining_budget()
                     "repo": "SplitFlow",
                     "pull_number": 41,
                     "reviewer": "chatgpt-codex-connector",
-                    "wait_seconds": 2,
+                    "wait_seconds": 4,
                     "poll_interval_seconds": 1
                 }),
             )
@@ -1683,8 +1683,8 @@ async fn tc_56_08_gh_pr_wait_review_bounds_subsequent_poll_by_remaining_budget()
     assert_eq!(saved_reviews.len(), 1);
     assert_eq!(saved_reviews[0]["id"], json!(941));
     assert!(
-        elapsed >= Duration::from_millis(1800) && elapsed < Duration::from_millis(3800),
-        "expected gh_pr_wait_review to return near 2s budget instead of blocking 5s+, elapsed={elapsed:?}"
+        elapsed >= Duration::from_millis(3700) && elapsed < Duration::from_millis(6500),
+        "expected gh_pr_wait_review to return near 4s budget instead of blocking 8s+, elapsed={elapsed:?}"
     );
 
     let logs = harness.read_log_lines();
@@ -1714,7 +1714,7 @@ async fn tc_56_08_gh_pr_wait_review_bounds_subsequent_poll_by_remaining_budget()
             json!({
                 "repo": "SplitFlow",
                 "pull_number": 42,
-                "wait_seconds": 2,
+                "wait_seconds": 4,
                 "poll_interval_seconds": 1
             }),
         )
