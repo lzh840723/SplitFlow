@@ -1172,17 +1172,17 @@ done
         // 4. Same-job_id fallback resets idle_timeout timer for the next candidate.
         let mut req_fb = sh_request(
             &work_dir,
-            "sleep 0.12; echo 'RESOURCE_EXHAUSTED' >&2; exit 1",
+            "sleep 0.30; echo 'RESOURCE_EXHAUSTED' >&2; exit 1",
             Duration::from_secs(3),
         );
-        req_fb.idle_timeout = Some(Duration::from_millis(200));
+        req_fb.idle_timeout = Some(Duration::from_millis(600));
         req_fb.attempt_label = Some("primary-m".into());
         req_fb.fallback_candidates = vec![FallbackCommandCandidate {
             label: "fallback-m".into(),
             program: OsString::from("/bin/sh"),
             args: vec![
                 OsString::from("-c"),
-                OsString::from("sleep 0.12; echo 'fallback-ok'; exit 0"),
+                OsString::from("sleep 0.30; echo 'fallback-ok'; exit 0"),
             ],
         }];
         req_fb.retry_on_failure = Some(Arc::new(|_code, lines: &[String]| {
